@@ -14,6 +14,33 @@ const createRunStep = (id: string): t.RunStep => ({
   usage: null,
 });
 
+describe('ContentAggregator image deltas', () => {
+  it.each([
+    'https://example.com/image.png',
+    { url: 'data:image/png;base64,AA==', detail: 'auto' },
+  ])('retains the first image URL payload %j across later updates', (image) => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    const id = 'image';
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: createRunStep(id),
+    });
+    for (const image_url of [image, 'replacement']) {
+      aggregateContent({
+        event: GraphEvents.ON_MESSAGE_DELTA,
+        data: {
+          id,
+          delta: { content: [{ type: ContentTypes.IMAGE_URL, image_url }] },
+        },
+      });
+      expect(contentParts[0]).toMatchObject({
+        type: ContentTypes.IMAGE_URL,
+        image_url: image,
+      });
+    }
+  });
+});
+
 describe('ContentAggregator empty deltas', () => {
   it('should ignore empty message delta content arrays', () => {
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});

@@ -2587,13 +2587,18 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       partType === ContentTypes.IMAGE_URL &&
       'image_url' in contentPart
     ) {
-      const currentContent = contentParts[index] as {
-        type: 'image_url';
-        image_url: string;
-      };
-      contentParts[index] = {
-        ...currentContent,
-      };
+      const current = contentParts[index];
+      if (
+        current == null ||
+        !('image_url' in current) ||
+        current.image_url == null
+      ) {
+        contentParts[index] = {
+          ...current,
+          type: partType,
+          image_url: contentPart.image_url,
+        };
+      }
     } else if (
       partType === ContentTypes.TOOL_CALL &&
       'tool_call' in contentPart
