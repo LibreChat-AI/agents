@@ -6474,6 +6474,8 @@ function getSettledServerToolCallIds(
   return settled;
 }
 
+const NO_TOOL_IDS: ReadonlySet<string> = new Set();
+
 /**
  * Whether every tool call is already settled: it is in `invokedToolIds`, or it
  * is a server call whose result block is already in the message content (see
@@ -6484,24 +6486,29 @@ function getSettledServerToolCallIds(
  * A `pause_turn` stop is excluded from the content check: Anthropic paused a
  * long server tool loop and expects the request to be repeated to continue,
  * and routing back is the only way the turn continues.
+ *
+ * The content is scanned only when `invokedToolIds` alone does not settle every
+ * call, since this runs on every routing decision.
  */
 function areToolCallsInvoked(
   message: AIMessage,
   invokedToolIds?: Set<string>
 ): boolean {
-  const settledIds = isPauseTurn(message)
-    ? new Set<string>()
-    : getSettledServerToolCallIds(message.content);
-  if ((!invokedToolIds || invokedToolIds.size === 0) && settledIds.size === 0) {
-    return false;
+  const calls = message.tool_calls;
+  if (calls == null) return false;
+  const invoked: ReadonlySet<string> = invokedToolIds ?? NO_TOOL_IDS;
+  if (
+    invoked.size > 0 &&
+    calls.every((call) => call.id != null && invoked.has(call.id))
+  ) {
+    return true;
   }
-  return (
-    message.tool_calls?.every(
-      (toolCall) =>
-        toolCall.id != null &&
-        (invokedToolIds?.has(toolCall.id) === true ||
-          settledIds.has(toolCall.id))
-    ) ?? false
+  if (isPauseTurn(message)) return false;
+  const settledIds = getSettledServerToolCallIds(message.content);
+  if (settledIds.size === 0) return false;
+  return calls.every(
+    (call) =>
+      call.id != null && (invoked.has(call.id) || settledIds.has(call.id))
   );
 }
 
