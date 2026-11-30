@@ -4,6 +4,7 @@ import type { RunnableConfig } from '@langchain/core/runnables';
 import type { RenderedCompactionSemanticIndex } from '@/summarization/semanticIndex';
 import type { StreamLimitState } from '@/llm/streamLimits';
 import type { AgentContext } from '@/agents/AgentContext';
+import type { RecencySplit } from '@/messages/recency';
 import type { EncodingName } from '@/utils/tokens';
 import type { HookRegistry } from '@/hooks';
 import type { OnChunk } from '@/llm/invoke';
@@ -1557,7 +1558,42 @@ const PRESERVATION_REASONS: Partial<
 > = {
   overflow: 'overflow recovery',
   manual: 'manual compaction',
+  queued: 'manual compaction',
 };
+
+export async function resolveSummaryRecencyWindow(
+  agentContext: AgentContext,
+  windowMessages: BaseMessage[],
+  queued: boolean
+): Promise<RecencySplit> {
+  const retainRecent = agentContext.summarizationConfig?.retainRecent;
+  const retainTurns = retainRecent?.turns ?? DEFAULT_RETAIN_RECENT_TURNS;
+  const recencyTokenCounter =
+    agentContext.contextPressureTokenCounts?.count ??
+    agentContext.tokenCounter ??
+    (await createTokenCounter(encodingForReceivingAgent(agentContext)));
+  const retainTokens =
+    retainRecent?.tokens ??
+    (retainRecent == null
+      ? Math.min(
+        DEFAULT_RETAIN_RECENT_TOKENS,
+        Math.max(
+          1,
+          Math.floor((agentContext.maxContextTokens ?? 100_000) * 0.16)
+        )
+      )
+      : undefined);
+  return splitAtRecencyBoundary(windowMessages, {
+    provider: agentContext.provider,
+    turns: queued ? Math.max(1, retainTurns) : retainTurns,
+    tokens: retainTokens,
+    tokenCounter: recencyTokenCounter,
+    intraTurnTokens: resolveIntraTurnRetainTokens({
+      tokens: retainTokens,
+      maxContextTokens: agentContext.maxContextTokens,
+    }),
+  });
+}
 
 export function createSummarizeNode({
   agentContext,
@@ -1568,12 +1604,15 @@ export function createSummarizeNode({
     state: {
       messages: BaseMessage[];
       summarizationRequest?: t.SummarizationNodeInput;
+      queuedCompactionSummary?: t.AgentSubgraphState['queuedCompactionSummary'];
     },
     config?: RunnableConfig
   ): Promise<{
     summarizationRequest: undefined;
     messages?: BaseMessage[];
     manualSummary?: string;
+    queuedCompactionApplied?: boolean;
+    queuedCompactionSummary?: t.AgentSubgraphState['queuedCompactionSummary'];
   }> => {
     /** The breaker signal is captured at node ENTRY, before dispatchRunStep,
      * ON_SUMMARIZE_START, or PreCompact awaits: a sibling's trip plus a
@@ -1706,42 +1745,27 @@ export function createSummarizeNode({
       agentContext,
       agentContext.summarizationConfig
     );
+    const queued = request.reason === 'queued';
     const windowMessages = request.windowMessages ?? state.messages;
-    const retainRecent = agentContext.summarizationConfig?.retainRecent;
-    const retainTurns = retainRecent?.turns ?? DEFAULT_RETAIN_RECENT_TURNS;
-    const recencyTokenCounter =
-      agentContext.contextPressureTokenCounts?.count ??
-      agentContext.tokenCounter ??
-      (await createTokenCounter(encodingForReceivingAgent(agentContext)));
-    const retainTokens =
-      retainRecent?.tokens ??
-      (retainRecent == null
-        ? Math.min(
-          DEFAULT_RETAIN_RECENT_TOKENS,
-          Math.max(
-            1,
-            Math.floor((agentContext.maxContextTokens ?? 100_000) * 0.16)
-          )
-        )
-        : undefined);
+    const split = request.queuedTailStartIndex;
     const { head: compactableHead, tail: projectedTail } =
-      splitAtRecencyBoundary(windowMessages, {
-        provider: agentContext.provider,
-        turns:
-          retainRecent == null
-            ? retainTurns
-            : (retainRecent.turns ?? DEFAULT_RETAIN_RECENT_TURNS),
-        tokens: retainTokens,
-        tokenCounter: recencyTokenCounter,
-        intraTurnTokens: resolveIntraTurnRetainTokens({
-          tokens: retainTokens,
-          maxContextTokens: agentContext.maxContextTokens,
-        }),
-      });
+      split == null
+        ? await resolveSummaryRecencyWindow(
+          agentContext,
+          windowMessages,
+          queued
+        )
+        : {
+          head: windowMessages.slice(0, split),
+          tail: windowMessages.slice(split),
+        };
 
     const messagesToRefine = compactableHead;
 
-    if (messagesToRefine.length === 0) {
+    if (
+      messagesToRefine.length === 0 ||
+      (queued && projectedTail.length === 0)
+    ) {
       if (request.reason === 'manual') {
         throw new ManualSummarizationSkippedError(
           'nothing_to_summarize',
@@ -1763,7 +1787,9 @@ export function createSummarizeNode({
         'Summarization skipped — recency window retains all messages',
         {
           messagesRetained: projectedTail.length,
-          retainTurns,
+          retainTurns:
+            agentContext.summarizationConfig?.retainRecent?.turns ??
+            DEFAULT_RETAIN_RECENT_TURNS,
         },
         { runId: graph.runId, agentId: request.agentId }
       );
@@ -1786,6 +1812,7 @@ export function createSummarizeNode({
 
     const placeholderSummary: t.SummaryContentBlock = {
       type: ContentTypes.SUMMARY,
+      ...(queued && { initiatedBy: 'user' as const, inline: true }),
       model: clientConfig.modelName,
       provider: clientConfig.provider,
     };
@@ -1844,7 +1871,7 @@ export function createSummarizeNode({
           executionContext: graph.getSubagentExecutionContext?.(),
           messagesBeforeCount: messagesToRefine.length,
           trigger:
-            request.reason === 'manual'
+            request.reason === 'manual' || queued
               ? 'manual'
               : (agentContext.summarizationConfig?.trigger?.type ?? 'default'),
         },
@@ -2094,6 +2121,10 @@ export function createSummarizeNode({
       summaryVersion: agentContext.summaryVersion,
     });
 
+    if (queued) {
+      summaryBlock.initiatedBy = 'user';
+      summaryBlock.inline = true;
+    }
     await dispatchCompletionEvents({
       graph,
       runnableConfig,
@@ -2128,6 +2159,16 @@ export function createSummarizeNode({
           : [createRemoveAllMessage()],
       /** The run's result, for trace roots that otherwise see no reply. */
       ...(request.reason === 'manual' ? { manualSummary: summaryText } : {}),
+      ...(queued ? { queuedCompactionApplied: true } : {}),
+      ...(queued || state.queuedCompactionSummary != null
+        ? {
+          queuedCompactionSummary: {
+            text: summaryText,
+            tokenCount,
+            precedesMessages: messagesToRetain.length > 0,
+          },
+        }
+        : {}),
     };
   };
 }

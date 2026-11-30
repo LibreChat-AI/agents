@@ -26,6 +26,7 @@ import type {
 } from '@/types/stream';
 import type {
   SummarizationNodeInput,
+  ClaimQueuedCompaction,
   SummarizeCompleteEvent,
   CompactionSemanticIndex,
   SummarizationConfig,
@@ -135,6 +136,13 @@ export type BaseGraphState = {
 
 export type AgentSubgraphState = BaseGraphState & {
   summarizationRequest?: SummarizationNodeInput;
+  queuedCompactionApplied?: boolean;
+  queuedCompactionSummary?: {
+    text: string;
+    tokenCount: number;
+    precedesMessages: boolean;
+  };
+  queuedCompactionDeferredCount?: number | null;
 };
 
 export type SubagentGraphResult = {
@@ -469,6 +477,7 @@ export type StandardGraphInput = {
    * provider-safe sealing path without targeting the top-level conversation.
    */
   preemption?: StreamPreemption;
+  claimQueuedCompaction?: ClaimQueuedCompaction;
   /**
    * Stream circuit breakers, forwarded from `RunConfig.streamLimits` and
    * resolved once at graph construction. Enforced by the stream handler on
