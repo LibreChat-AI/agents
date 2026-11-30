@@ -129,6 +129,8 @@ export interface SummarizationNodeInput {
   agentId: string;
   /** Pruned, masked provider history from the turn requesting compaction. */
   windowMessages?: BaseMessage[];
+  /** Preflighted recency cut for a queued request. */
+  queuedTailStartIndex?: number;
   /**
    * Why the detour was requested.
    *

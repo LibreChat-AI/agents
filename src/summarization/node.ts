@@ -4,6 +4,7 @@ import type { RunnableConfig } from '@langchain/core/runnables';
 import type { RenderedCompactionSemanticIndex } from '@/summarization/semanticIndex';
 import type { StreamLimitState } from '@/llm/streamLimits';
 import type { AgentContext } from '@/agents/AgentContext';
+import type { RecencySplit } from '@/messages/recency';
 import type { EncodingName } from '@/utils/tokens';
 import type { HookRegistry } from '@/hooks';
 import type { OnChunk } from '@/llm/invoke';
@@ -1560,6 +1561,40 @@ const PRESERVATION_REASONS: Partial<
   queued: 'manual compaction',
 };
 
+export async function resolveSummaryRecencyWindow(
+  agentContext: AgentContext,
+  windowMessages: BaseMessage[],
+  queued: boolean
+): Promise<RecencySplit> {
+  const retainRecent = agentContext.summarizationConfig?.retainRecent;
+  const retainTurns = retainRecent?.turns ?? DEFAULT_RETAIN_RECENT_TURNS;
+  const recencyTokenCounter =
+    agentContext.contextPressureTokenCounts?.count ??
+    agentContext.tokenCounter ??
+    (await createTokenCounter(encodingForReceivingAgent(agentContext)));
+  const retainTokens =
+    retainRecent?.tokens ??
+    (retainRecent == null
+      ? Math.min(
+        DEFAULT_RETAIN_RECENT_TOKENS,
+        Math.max(
+          1,
+          Math.floor((agentContext.maxContextTokens ?? 100_000) * 0.16)
+        )
+      )
+      : undefined);
+  return splitAtRecencyBoundary(windowMessages, {
+    provider: agentContext.provider,
+    turns: queued ? Math.max(1, retainTurns) : retainTurns,
+    tokens: retainTokens,
+    tokenCounter: recencyTokenCounter,
+    intraTurnTokens: resolveIntraTurnRetainTokens({
+      tokens: retainTokens,
+      maxContextTokens: agentContext.maxContextTokens,
+    }),
+  });
+}
+
 export function createSummarizeNode({
   agentContext,
   graph: adapterGraph,
@@ -1575,6 +1610,7 @@ export function createSummarizeNode({
     summarizationRequest: undefined;
     messages?: BaseMessage[];
     manualSummary?: string;
+    queuedCompactionApplied?: boolean;
   }> => {
     /** The breaker signal is captured at node ENTRY, before dispatchRunStep,
      * ON_SUMMARIZE_START, or PreCompact awaits: a sibling's trip plus a
@@ -1708,37 +1744,19 @@ export function createSummarizeNode({
       agentContext.summarizationConfig
     );
     const queued = request.reason === 'queued';
-    const windowMessages = queued
-      ? agentContext.getProviderProjectedMessages(state.messages)
-      : (request.windowMessages ?? state.messages);
-    const retainRecent = agentContext.summarizationConfig?.retainRecent;
-    const retainTurns = retainRecent?.turns ?? DEFAULT_RETAIN_RECENT_TURNS;
-    const recencyTokenCounter =
-      agentContext.contextPressureTokenCounts?.count ??
-      agentContext.tokenCounter ??
-      (await createTokenCounter(encodingForReceivingAgent(agentContext)));
-    const retainTokens =
-      retainRecent?.tokens ??
-      (retainRecent == null
-        ? Math.min(
-          DEFAULT_RETAIN_RECENT_TOKENS,
-          Math.max(
-            1,
-            Math.floor((agentContext.maxContextTokens ?? 100_000) * 0.16)
-          )
-        )
-        : undefined);
+    const windowMessages = request.windowMessages ?? state.messages;
+    const split = request.queuedTailStartIndex;
     const { head: compactableHead, tail: projectedTail } =
-      splitAtRecencyBoundary(windowMessages, {
-        provider: agentContext.provider,
-        turns: queued ? Math.max(1, retainTurns) : retainTurns,
-        tokens: retainTokens,
-        tokenCounter: recencyTokenCounter,
-        intraTurnTokens: resolveIntraTurnRetainTokens({
-          tokens: retainTokens,
-          maxContextTokens: agentContext.maxContextTokens,
-        }),
-      });
+      split == null
+        ? await resolveSummaryRecencyWindow(
+          agentContext,
+          windowMessages,
+          queued
+        )
+        : {
+          head: windowMessages.slice(0, split),
+          tail: windowMessages.slice(split),
+        };
 
     const messagesToRefine = compactableHead;
 
@@ -1767,7 +1785,9 @@ export function createSummarizeNode({
         'Summarization skipped — recency window retains all messages',
         {
           messagesRetained: projectedTail.length,
-          retainTurns,
+          retainTurns:
+            agentContext.summarizationConfig?.retainRecent?.turns ??
+            DEFAULT_RETAIN_RECENT_TURNS,
         },
         { runId: graph.runId, agentId: request.agentId }
       );
@@ -2137,6 +2157,7 @@ export function createSummarizeNode({
           : [createRemoveAllMessage()],
       /** The run's result, for trace roots that otherwise see no reply. */
       ...(request.reason === 'manual' ? { manualSummary: summaryText } : {}),
+      ...(queued ? { queuedCompactionApplied: true } : {}),
     };
   };
 }

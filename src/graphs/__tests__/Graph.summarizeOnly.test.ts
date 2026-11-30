@@ -683,6 +683,71 @@ describe('queued manual compaction', () => {
     }
   });
 
+  it('keeps compacted history out of the outer checkpoint', async () => {
+    const checkpointer = new MemorySaver();
+    const harness = await createHarness({
+      runId: 'queued-checkpoint',
+      summarizeOnly: false,
+      checkpointer,
+      claimQueuedCompaction: (boundary) => boundary === 'terminal',
+    });
+    try {
+      await harness.run.processStream({ messages: history() }, streamConfig);
+      const snapshot = await checkpointer.getTuple(streamConfig);
+      const messages = snapshot?.checkpoint.channel_values
+        .messages as BaseMessage[];
+      expect(messages.map((message) => message.content)).toEqual([
+        'question 2',
+        'answer 2',
+        'current question',
+        'agent answer',
+      ]);
+      expect(
+        harness.run.getRunMessages()?.map((message) => message.content)
+      ).toEqual(['agent answer']);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('rechecks a claimed compaction only when later context can make it eligible', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
+    const inspect = tool(async () => 'tool result', {
+      name: 'inspect',
+      description: 'Inspect',
+      schema: z.object({}),
+    });
+    const harness = await createHarness({
+      runId: 'queued-deferred',
+      summarizeOnly: false,
+      claimQueuedCompaction: claim,
+      tools: [inspect],
+      summarizationConfig: { retainRecent: { turns: 2, tokens: 30 } },
+      agentReply: (call) =>
+        call === 1
+          ? new AIMessageChunk({
+            content: '',
+            tool_calls: [{ id: 'call-1', name: 'inspect', args: {} }],
+          })
+          : new AIMessageChunk({ content: 'final reply' }),
+    });
+    try {
+      await harness.run.processStream(
+        {
+          messages: [...buildHistory(1), new HumanMessage('current question')],
+        },
+        streamConfig
+      );
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(harness.summarizer.calls).toHaveLength(1);
+      expect(
+        harness.agentModel.calls[1].map((message) => message.content)
+      ).not.toContain('question 0');
+    } finally {
+      harness.restore();
+    }
+  });
+
   it('does not fail the reply when there is nothing to compact', async () => {
     const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
     const harness = await createHarness({

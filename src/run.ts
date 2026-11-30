@@ -655,7 +655,7 @@ export class Run<_T extends t.BaseGraphState> {
     }
 
     /** Handle different graph types */
-    if (config.graphConfig?.type === 'multi-agent') {
+    if (config.graphConfig.type === 'multi-agent') {
       if (
         this.clientDelegatedToolNames != null &&
         this.clientDelegatedToolNames.length > 0

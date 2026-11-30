@@ -169,6 +169,10 @@ import {
   ToolResultProtectionError,
 } from '@/protection/toolResult';
 import {
+  createSummarizeNode,
+  resolveSummaryRecencyWindow,
+} from '@/summarization/node';
+import {
   appendCallbacks,
   findCallback,
   type CallbackEntry,
@@ -203,7 +207,6 @@ import { buildSubagentToolParams } from '@/tools/SubagentTool';
 import { initializeLangfuseTracing } from '@/instrumentation';
 import { isRunStepResumeState } from '@/tools/runStepResume';
 import { resolveLocalToolsForBinding } from '@/tools/local';
-import { createSummarizeNode } from '@/summarization/node';
 import { getTruncationStopReason } from '@/llm/truncation';
 import { SearchCitations } from '@/tools/search/citations';
 import { createSchemaOnlyTools } from '@/tools/schema';
@@ -1450,6 +1453,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   /** A single compaction claim per logical run, including Stop continuations. */
   private readonly claimQueuedCompaction?: t.ClaimQueuedCompaction;
   private queuedCompactionClaimed = false;
+  private queuedCompactionDeferredCount: number | null = null;
   /** Default-off mandatory provider prose release. */
   providerTextProtection?: t.StandardGraphInput['providerTextProtection'];
   /** Default-off host inspection of selected tools' result text. */
@@ -1799,6 +1803,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
 
   resetValues(keepContent?: boolean, checkpointScope?: string): void {
     this.queuedCompactionClaimed = false;
+    this.queuedCompactionDeferredCount = null;
     this.preparedSubagents.clear();
     this.resetSubagentCheckpointThreadIds();
     this.messages = [];
@@ -3466,24 +3471,27 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   private async takeQueuedCompaction(
     boundary: 'model' | 'terminal',
     agentContext: AgentContext,
+    state: t.AgentSubgraphState,
     config?: RunnableConfig
   ): Promise<t.SummarizationNodeInput | undefined> {
     const claim = this.claimQueuedCompaction;
     const signal = config?.signal ?? this.signal;
+    const deferred = state.queuedCompactionDeferredCount ?? null;
+    this.queuedCompactionDeferredCount = deferred;
     if (
       claim == null ||
-      this.queuedCompactionClaimed ||
-      agentContext.summarizeOnly ||
-      !agentContext.summarizationEnabled ||
+      (this.queuedCompactionClaimed && deferred == null) ||
+      agentContext.summarizeOnly === true ||
+      agentContext.summarizationEnabled !== true ||
       this.preemptHaltReason != null ||
       this.outputTruncatedIncomplete ||
-      signal?.aborted
+      signal?.aborted === true
     ) {
       return;
     }
-    let accepted: boolean;
+    if (deferred === state.messages.length) return;
     try {
-      accepted = await claim(boundary, signal);
+      if (deferred == null && !(await claim(boundary, signal))) return;
     } catch {
       emitAgentLog(
         config,
@@ -3493,12 +3501,28 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       );
       return;
     }
-    if (!accepted || signal?.aborted) return;
+    signal?.throwIfAborted();
     this.queuedCompactionClaimed = true;
+    const windowMessages = agentContext.getProviderProjectedMessages(
+      state.messages
+    );
+    const split = await resolveSummaryRecencyWindow(
+      agentContext,
+      windowMessages,
+      true
+    );
+    signal?.throwIfAborted();
+    if (split.head.length === 0 || split.tail.length === 0) {
+      this.queuedCompactionDeferredCount = state.messages.length;
+      return;
+    }
+    this.queuedCompactionDeferredCount = null;
     return {
       agentId: agentContext.agentId,
       remainingContextTokens: 0,
       reason: 'queued',
+      windowMessages,
+      queuedTailStartIndex: split.tailStartIndex,
     };
   }
 
@@ -3571,6 +3595,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         const request = await this.takeQueuedCompaction(
           'model',
           agentContext,
+          state,
           config
         );
         const trip = this.resolveTrippedBreakerReason(attemptBreaker.signal);
@@ -5816,6 +5841,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         state.manualSummary.length > 0;
       return {
         ...result,
+        ...(this.claimQueuedCompaction == null
+          ? {}
+          : {
+            queuedCompactionDeferredCount: this.queuedCompactionDeferredCount,
+          }),
         ...(clearsManualSummary ? { manualSummary: '' } : {}),
         runStepState: this.createRunStepResumeState(),
       };
@@ -5897,6 +5927,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         },
         default: () => [],
       }),
+      queuedCompactionApplied: Annotation<boolean | undefined>(),
+      queuedCompactionDeferredCount: Annotation<number | null>(),
       summarizationRequest: Annotation<t.SummarizationNodeInput | undefined>({
         reducer: (
           _: t.SummarizationNodeInput | undefined,
@@ -6098,7 +6130,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       .addEdge(START, agentNode)
       .addEdge(summarizeNode, agentNode);
 
-    if (this.claimQueuedCompaction == null || agentContext.summarizeOnly) {
+    if (
+      this.claimQueuedCompaction == null ||
+      agentContext.summarizeOnly === true
+    ) {
       workflow.addConditionalEdges(agentNode, routeMessage);
       workflow.addEdge(toolNode, agentContext.toolEnd ? END : agentNode);
       return workflow.compile({ name: STANDARD_GRAPH_RUN_NAME });
@@ -6112,6 +6147,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       const request = await this.takeQueuedCompaction(
         'terminal',
         agentContext,
+        state,
         config
       );
       return request == null
@@ -6122,7 +6158,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       .addNode(terminalNode, terminal)
       .addConditionalEdges(agentNode, (state, config) => {
         const next = routeMessage(state, config);
-        return next === END && !this.queuedCompactionClaimed
+        return next === END &&
+          (!this.queuedCompactionClaimed ||
+            state.queuedCompactionDeferredCount != null)
           ? terminalNode
           : next;
       })
@@ -6164,12 +6202,27 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     const compactingAgentNode = async (
       state: t.AgentSubgraphState,
       config?: RunnableConfig
-    ): Promise<Partial<t.AgentSubgraphState>> =>
-      this.propagateManualCompaction(await agentNode.invoke(state, config));
+    ): Promise<Partial<t.AgentSubgraphState>> => {
+      const result = await agentNode.invoke(state, config);
+      if (result.queuedCompactionApplied !== true) {
+        return this.propagateManualCompaction(result);
+      }
+      /** The retained suffix must replace the outer checkpoint's copy too. */
+      const inputTailId = state.messages[this.startIndex - 1]?.id;
+      this.startIndex =
+        inputTailId == null
+          ? 0
+          : result.messages.findIndex((message) => message.id === inputTailId) +
+            1;
+      return {
+        ...result,
+        messages: [createRemoveAllMessage(), ...result.messages],
+      };
+    };
     const workflow = new StateGraph(StateAnnotation)
       .addNode(
         this.defaultAgentId,
-        this.summarizeOnlyAgentId != null
+        this.summarizeOnlyAgentId != null || this.claimQueuedCompaction != null
           ? compactingAgentNode
           : (agentNode as Runnable<
               t.AgentSubgraphState,
