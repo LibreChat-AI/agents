@@ -616,9 +616,16 @@ function appendBoundedContentContribution(
   }
   const retainedContentPartIndices = new Set<number>();
   let complete = true;
+  /** Once text cannot fit, later text is dropped, but images still have their
+   *  own budget, so the scan goes on for them instead of stopping. */
+  let textExhausted = false;
   for (let index = 0; index < next.length; index++) {
     if (appendBoundedImageBlock(accumulator, next[index])) {
       retainedContentPartIndices.add(index);
+      continue;
+    }
+    if (textExhausted) {
+      complete = false;
       continue;
     }
     const projection = appendBoundedContentSegment(accumulator, [next[index]]);
@@ -628,10 +635,7 @@ function appendBoundedContentContribution(
     if (!projection.contributed) {
       const separatorChars = accumulator.hasContent ? 1 : 0;
       if (accumulator.remainingChars <= separatorChars) {
-        if (index < next.length - 1) {
-          complete = false;
-        }
-        break;
+        textExhausted = true;
       }
       continue;
     }

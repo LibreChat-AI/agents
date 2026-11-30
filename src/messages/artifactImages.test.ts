@@ -119,6 +119,40 @@ describe('tool artifact images', () => {
       expect(artifactText).toContain('truncated');
       expect(artifactText.length).toBeLessThanOrEqual(1_100);
     });
+
+    it('keeps an image that follows text the budget can no longer hold', () => {
+      const messages = screenshotTurn(SCREENSHOT);
+      const tool = messages[1];
+      tool.artifact = {
+        content: [
+          { type: ContentTypes.TEXT, text: 'x'.repeat(5_000) },
+          { type: ContentTypes.TEXT, text: 'dropped-after-exhaustion' },
+          { type: ContentTypes.IMAGE_URL, image_url: { url: SCREENSHOT } },
+        ],
+      };
+
+      const projected = project(messages, 1_000);
+
+      expect(imageUrlLengths(projected)).toEqual([SCREENSHOT.length]);
+      expect(textIn(projected)).not.toContain('dropped-after-exhaustion');
+    });
+
+    it('keeps an artifact image after the tool content used the whole text budget', () => {
+      const messages = screenshotTurn(SCREENSHOT);
+      const tool = messages[1];
+      tool.content = 'y'.repeat(5_000);
+      tool.artifact = {
+        content: [
+          { type: ContentTypes.TEXT, text: 'caption-after-exhaustion' },
+          { type: ContentTypes.IMAGE_URL, image_url: { url: SCREENSHOT } },
+        ],
+      };
+
+      const projected = project(messages, 1_000);
+
+      expect(imageUrlLengths(projected)).toEqual([SCREENSHOT.length]);
+      expect(textIn(projected)).not.toContain('caption-after-exhaustion');
+    });
   });
 
   it('shares one inline image budget across an OpenAI/Google tool batch', () => {
