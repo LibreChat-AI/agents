@@ -6158,18 +6158,23 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         ? {}
         : summarize({ ...state, summarizationRequest: request }, config);
     };
+    const routeTerminal = (state: t.AgentSubgraphState): string =>
+      !this.queuedCompactionClaimed ||
+      state.queuedCompactionDeferredCount != null
+        ? terminalNode
+        : END;
     workflow
       .addNode(terminalNode, terminal)
       .addConditionalEdges(agentNode, (state, config) => {
         const next = routeMessage(state, config);
-        return next === END &&
-          (!this.queuedCompactionClaimed ||
-            state.queuedCompactionDeferredCount != null)
-          ? terminalNode
-          : next;
+        return next === END ? routeTerminal(state) : next;
       })
-      .addEdge(toolNode, agentContext.toolEnd ? terminalNode : agentNode)
       .addEdge(terminalNode, END);
+    if (agentContext.toolEnd) {
+      workflow.addConditionalEdges(toolNode, routeTerminal);
+    } else {
+      workflow.addEdge(toolNode, agentNode);
+    }
 
     return workflow.compile({ name: STANDARD_GRAPH_RUN_NAME });
   }
