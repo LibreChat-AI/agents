@@ -942,6 +942,58 @@ describe('queued manual compaction', () => {
     }
   );
 
+  it('rechecks an empty queue read when retrying an answer', async () => {
+    const checkpointer = new MemorySaver();
+    const cfg = {
+      ...streamConfig,
+      configurable: { thread_id: 'queue-after-empty-read' },
+    };
+    let requested = false;
+    const claim = jest.fn<t.ClaimQueuedCompaction>((boundary) => {
+      if (boundary !== 'model' || !requested) return false;
+      requested = false;
+      return true;
+    });
+    const options: HarnessOptions = {
+      runId: 'queue-after-empty-read',
+      summarizeOnly: false,
+      checkpointer,
+      throughProviderBinding: true,
+      claimQueuedCompaction: claim,
+    };
+    const first = await createHarness({
+      ...options,
+      agentReply: () => {
+        requested = true;
+        throw new Error('answer failed');
+      },
+    });
+    try {
+      await expect(
+        first.run.processStream({ messages: history() }, cfg)
+      ).rejects.toThrow('answer failed');
+      expect(first.summarizer.calls).toHaveLength(0);
+    } finally {
+      first.restore();
+    }
+    const resumed = await createHarness(options);
+    try {
+      await resumed.run.resume([], cfg);
+      expect(claim.mock.calls.map(([boundary]) => boundary)).toEqual([
+        'model',
+        'model',
+      ]);
+      expect(resumed.summarizer.calls).toHaveLength(1);
+      const prompt = JSON.stringify(
+        resumed.agentModel.calls[0].map((message) => message.content)
+      );
+      expect(prompt).toContain('CHECKPOINT: everything so far');
+      expect(prompt).not.toContain('question 0');
+    } finally {
+      resumed.restore();
+    }
+  });
+
   it('keeps the compacted prompt after approval on a rebuilt run', async () => {
     const checkpointer = new MemorySaver();
     const hooks = new HookRegistry();
@@ -987,8 +1039,13 @@ describe('queued manual compaction', () => {
       paused.restore();
     }
     const resumed = await createHarness(options);
+    const context = resumed.run.Graph?.agentContexts.get('default');
+    if (context == null) throw new Error('Expected an agent context');
+    const guard = jest.spyOn(context, 'markSummarizationTriggered');
     try {
       await resumed.run.resume([{ type: 'approve' }], cfg);
+      // The checkpoint retained one previous exchange and the current question.
+      expect(guard).toHaveBeenCalledWith(3);
       expect(inspect).toHaveBeenCalledTimes(1);
       expect(resumed.summarizer.calls).toHaveLength(0);
       expect(resumed.agentModel.calls).toHaveLength(1);

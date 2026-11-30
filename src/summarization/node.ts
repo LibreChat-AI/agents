@@ -2166,6 +2166,7 @@ export function createSummarizeNode({
             text: summaryText,
             tokenCount,
             precedesMessages: messagesToRetain.length > 0,
+            retainedMessageCount: messagesToRetain.length,
           },
         }
         : {}),

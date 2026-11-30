@@ -1386,6 +1386,15 @@ export abstract class Graph<
   }
 }
 
+type SummarizeNodeResult = Awaited<
+  ReturnType<ReturnType<typeof createSummarizeNode>>
+>;
+type CheckpointedCompaction = {
+  result?: SummarizeNodeResult;
+  deferred: number | null;
+  nextContentIndex?: number;
+};
+
 export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   readonly runName: string = STANDARD_GRAPH_RUN_NAME;
   overrideModel?: t.ChatModel;
@@ -5950,12 +5959,17 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     });
 
     const summarize = summarizer ?? this.createGraphSummarizer(agentContext);
-    const checkpointedCompaction =
-      this.hasCompiledCheckpointer && this.claimQueuedCompaction != null
-        ? task('queued_compaction', async (state: t.AgentSubgraphState) => {
+    const checkpointedCompaction = async (
+      state: t.AgentSubgraphState
+    ): Promise<CheckpointedCompaction> => {
+      const execution = { ran: false };
+      const compact = task(
+        'queued_compaction',
+        async (input: t.AgentSubgraphState) => {
+          execution.ran = true;
           const result = await this.compactAtBoundary(
             'model',
-            state,
+            input,
             agentContext,
             summarize,
             getConfig(),
@@ -5965,13 +5979,19 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             result,
             deferred: this.queuedCompactionDeferredCount,
             nextContentIndex:
-                result == null ? undefined : this.nextContentIndex,
+              result == null ? undefined : this.nextContentIndex,
           };
-        })
-        : undefined;
+        }
+      );
+      for (;;) {
+        const outcome = await compact(state);
+        // A replayed miss is not a claim: check the live queue before calling the model.
+        if (execution.ran || outcome.result != null || outcome.deferred != null)
+          return outcome;
+      }
+    };
     const restoreSummary = (
-      summary: t.AgentSubgraphState['queuedCompactionSummary'],
-      count: number
+      summary: t.AgentSubgraphState['queuedCompactionSummary']
     ): void => {
       if (summary == null || this.queuedCompactionSummaryRestored) return;
       this.queuedCompactionClaimed = true;
@@ -5984,7 +6004,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           precedesMessages: summary.precedesMessages,
         });
         agentContext.rebuildTokenMapAfterSummarization({});
-        agentContext.markSummarizationTriggered(count);
+        if (summary.retainedMessageCount != null) {
+          agentContext.markSummarizationTriggered(summary.retainedMessageCount);
+        }
       }
     };
     const invokeModel = async (
@@ -5992,10 +6014,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       config?: RunnableConfig
     ): Promise<Partial<t.AgentSubgraphState>> => {
       if (this.claimQueuedCompaction == null) return callModel(state, config);
-      restoreSummary(state.queuedCompactionSummary, state.messages.length);
+      restoreSummary(state.queuedCompactionSummary);
       let compacted;
       if (
-        checkpointedCompaction != null &&
+        this.hasCompiledCheckpointer &&
         state.queuedCompactionSummary == null
       ) {
         /** Pregel saves the task result even when its enclosing answer call fails. */
@@ -6008,7 +6030,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           );
         }
         this.queuedCompactionDeferredCount = deferred;
-        if (deferred != null) this.queuedCompactionClaimed = true;
+        if (result != null || deferred != null)
+          this.queuedCompactionClaimed = true;
         compacted = result;
       } else {
         compacted = await this.compactAtBoundary(
@@ -6020,10 +6043,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         );
       }
       if (compacted?.messages == null) return callModel(state, config);
-      restoreSummary(
-        compacted.queuedCompactionSummary,
-        compacted.messages.length - 1
-      );
+      restoreSummary(compacted.queuedCompactionSummary);
 
       const messages = compacted.messages.slice(1);
       agentContext.invalidateProviderProjectionForMessageUpdates(

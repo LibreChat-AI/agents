@@ -141,6 +141,8 @@ export type AgentSubgraphState = BaseGraphState & {
     text: string;
     tokenCount: number;
     precedesMessages: boolean;
+    /** Absent on older checkpoints. */
+    retainedMessageCount?: number;
   };
   queuedCompactionDeferredCount?: number | null;
 };
