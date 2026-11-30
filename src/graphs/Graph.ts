@@ -5,7 +5,7 @@ import { tool } from '@langchain/core/tools';
 import { ToolNode } from '@langchain/langgraph/prebuilt';
 import { ContextOverflowError } from '@langchain/core/errors';
 import { Runnable, RunnableConfig } from '@langchain/core/runnables';
-import { START, END, Send, StateGraph, Annotation } from '@langchain/langgraph';
+import { START, END, StateGraph, Annotation } from '@langchain/langgraph';
 import {
   ToolMessage,
   HumanMessage,
@@ -3488,6 +3488,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       agentContext.summarizeOnly === true ||
       agentContext.summarizationEnabled !== true ||
       this.preemptHaltReason != null ||
+      this.preemptIncomplete ||
       this.outputTruncatedIncomplete ||
       signal?.aborted === true
     ) {
@@ -3507,6 +3508,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
     signal?.throwIfAborted();
     this.queuedCompactionClaimed = true;
+    if (agentContext.tokenCalculationPromise != null)
+      await agentContext.tokenCalculationPromise;
     const windowMessages = agentContext.getProviderProjectedMessages(
       state.messages
     );
@@ -3594,21 +3597,6 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         config.signal = this.signal;
       }
       this.config = config;
-
-      if (this.claimQueuedCompaction != null) {
-        const request = await this.takeQueuedCompaction(
-          'model',
-          agentContext,
-          state,
-          config
-        );
-        const trip = this.resolveTrippedBreakerReason(attemptBreaker.signal);
-        if (trip != null) throw trip;
-        config.signal?.throwIfAborted();
-        if (request != null) {
-          return { summarizationRequest: request };
-        }
-      }
 
       let contextUsage: t.ContextUsageEvent | null = null;
       /**
@@ -5537,8 +5525,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     return buildRunStepStateAnnotation();
   }
 
-  createAgentNode(agentId: string): t.CompiledAgentWorfklow {
-    const getConfig = (): RunnableConfig | undefined => this.config;
+  createAgentNode(
+    agentId: string,
+    summarizer?: ReturnType<typeof createSummarizeNode>
+  ): t.CompiledAgentWorfklow {
     const agentContext = this.agentContexts.get(agentId);
     if (!agentContext) {
       throw new Error(`Agent context not found for agentId: ${agentId}`);
@@ -5948,6 +5938,55 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       handoffState: handoffStateAnnotation(),
     });
 
+    const summarize = summarizer ?? this.createGraphSummarizer(agentContext);
+    const invokeModel = async (
+      state: t.AgentSubgraphState,
+      config?: RunnableConfig
+    ): Promise<Partial<t.AgentSubgraphState>> => {
+      if (this.claimQueuedCompaction == null) return callModel(state, config);
+      const compacted = await this.compactAtBoundary(
+        'model',
+        state,
+        agentContext,
+        summarize,
+        config
+      );
+      if (compacted?.messages == null) return callModel(state, config);
+
+      const messages = compacted.messages.slice(1);
+      agentContext.invalidateProviderProjectionForMessageUpdates(
+        compacted.messages
+      );
+      const result = await callModel({ ...state, messages }, config);
+      return {
+        ...compacted,
+        ...result,
+        messages:
+          result.messages == null
+            ? compacted.messages
+            : [
+              compacted.messages[0],
+              ...messagesStateReducer(messages, result.messages),
+            ],
+      };
+    };
+    return new StateGraph(StateAnnotation)
+      .addNode(agentNode, (state, config) =>
+        invokeWithRunStepState(state, config, () => invokeModel(state, config))
+      )
+      .addNode(toolNode, callTools)
+      .addNode(summarizeNode, summarize)
+      .addEdge(START, agentNode)
+      .addConditionalEdges(agentNode, routeMessage)
+      .addEdge(summarizeNode, agentNode)
+      .addEdge(toolNode, agentContext.toolEnd ? END : agentNode)
+      .compile({ name: STANDARD_GRAPH_RUN_NAME });
+  }
+
+  private createGraphSummarizer(
+    agentContext: AgentContext
+  ): ReturnType<typeof createSummarizeNode> {
+    const getConfig = (): RunnableConfig | undefined => this.config;
     const readChargeCredits = ():
       | WeakMap<object, Map<string, number>>
       | undefined => this.streamLimitChargeCredits;
@@ -5963,7 +6002,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       this.streamLimitChargeCredits = value;
     };
 
-    const summarize = createSummarizeNode({
+    return createSummarizeNode({
       agentContext,
       graph: {
         contentData: this.contentData,
@@ -6125,60 +6164,36 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       },
       generateStepId: (stepKey: string) => this.generateStepId(stepKey),
     });
-    const workflow = new StateGraph(StateAnnotation)
-      .addNode(agentNode, (state, config) =>
-        invokeWithRunStepState(state, config, () => callModel(state, config))
-      )
-      .addNode(toolNode, callTools)
-      .addNode(summarizeNode, summarize)
-      .addEdge(START, agentNode)
-      .addEdge(summarizeNode, agentNode);
+  }
 
-    if (
-      this.claimQueuedCompaction == null ||
-      agentContext.summarizeOnly === true
-    ) {
-      workflow.addConditionalEdges(agentNode, routeMessage);
-      workflow.addEdge(toolNode, agentContext.toolEnd ? END : agentNode);
-      return workflow.compile({ name: STANDARD_GRAPH_RUN_NAME });
-    }
-
-    const terminalNode = `summarize_terminal_${agentId}` as const;
-    const terminal = async (
-      state: t.AgentSubgraphState,
-      config?: RunnableConfig
-    ): Promise<Partial<t.AgentSubgraphState>> => ({
-      ...(await summarize(state, config)),
-      queuedCompactionDeferredCount: null,
-    });
-    const routeTerminal = async (
-      state: t.AgentSubgraphState,
-      config?: RunnableConfig
-    ): Promise<Send | typeof END> => {
-      const request = await this.takeQueuedCompaction(
-        'terminal',
-        agentContext,
-        state,
-        config
-      );
-      return request == null
-        ? END
-        : new Send(terminalNode, { ...state, summarizationRequest: request });
-    };
-    workflow
-      .addNode(terminalNode, terminal)
-      .addConditionalEdges(agentNode, (state, config) => {
-        const next = routeMessage(state, config);
-        return next === END ? routeTerminal(state, config) : next;
-      })
-      .addEdge(terminalNode, END);
-    if (agentContext.toolEnd) {
-      workflow.addConditionalEdges(toolNode, routeTerminal);
-    } else {
-      workflow.addEdge(toolNode, agentNode);
-    }
-
-    return workflow.compile({ name: STANDARD_GRAPH_RUN_NAME });
+  /** A manual request shares the existing node's step budget, but keeps summary event identity. */
+  private async compactAtBoundary(
+    boundary: 'model' | 'terminal',
+    state: t.AgentSubgraphState,
+    agentContext: AgentContext,
+    summarize: ReturnType<typeof createSummarizeNode>,
+    config?: RunnableConfig
+  ): Promise<
+    Awaited<ReturnType<ReturnType<typeof createSummarizeNode>>> | undefined
+  > {
+    const request = await this.takeQueuedCompaction(
+      boundary,
+      agentContext,
+      state,
+      config
+    );
+    if (request == null) return;
+    return summarize(
+      { messages: state.messages, summarizationRequest: request },
+      {
+        ...config,
+        signal: config?.signal ?? this.signal,
+        metadata: {
+          ...config?.metadata,
+          langgraph_node: `${SUMMARIZE}${agentContext.agentId}`,
+        },
+      }
+    );
   }
 
   createWorkflow(): t.CompiledStateWorkflow {
@@ -6189,7 +6204,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     ) {
       throw new ProviderTextProtectionError('unsupported');
     }
-    const agentNode = this.createAgentNode(this.defaultAgentId);
+    const agentContext = this.agentContexts.get(this.defaultAgentId);
+    if (agentContext == null)
+      throw new Error(
+        `Agent context not found for agentId: ${this.defaultAgentId}`
+      );
+    const summarize = this.createGraphSummarizer(agentContext);
+    const agentNode = this.createAgentNode(this.defaultAgentId, summarize);
     const StateAnnotation = Annotation.Root({
       messages: Annotation<BaseMessage[]>({
         reducer: (a, b) => {
@@ -6214,7 +6235,24 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       state: t.AgentSubgraphState,
       config?: RunnableConfig
     ): Promise<Partial<t.AgentSubgraphState>> => {
-      const result = await agentNode.invoke(state, config);
+      let result = await agentNode.invoke(state, config);
+      if (this.claimQueuedCompaction != null) {
+        const terminal = await this.compactAtBoundary(
+          'terminal',
+          result,
+          agentContext,
+          summarize,
+          config
+        );
+        if (terminal != null) {
+          result = {
+            ...result,
+            ...terminal,
+            messages: terminal.messages?.slice(1) ?? result.messages,
+            runStepState: this.createRunStepResumeState(),
+          };
+        }
+      }
       if (result.queuedCompactionApplied !== true) {
         return this.propagateManualCompaction(result);
       }

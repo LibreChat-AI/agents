@@ -812,6 +812,46 @@ describe('queued manual compaction', () => {
     }
   });
 
+  it.each(['model', 'terminal'] as const)(
+    'keeps a successful reply within its recursion limit when compacting at %s',
+    async (boundary) => {
+      let toolFinished = false;
+      const inspect = tool(
+        async () => {
+          toolFinished = true;
+          return 'tool result';
+        },
+        { name: 'inspect', description: 'Inspect', schema: z.object({}) }
+      );
+      const harness = await createHarness({
+        runId: `queue-at-limit-${boundary}`,
+        summarizeOnly: false,
+        tools: [inspect],
+        claimQueuedCompaction: (entry) => toolFinished && entry === boundary,
+        agentReply: (call) =>
+          call === 1
+            ? new AIMessageChunk({
+              content: '',
+              tool_calls: [{ id: 'call-1', name: 'inspect', args: {} }],
+            })
+            : new AIMessageChunk({ content: 'final reply' }),
+      });
+      try {
+        await harness.run.processStream(
+          { messages: history() },
+          { ...streamConfig, recursionLimit: 4 }
+        );
+        expect(harness.agentModel.calls).toHaveLength(2);
+        expect(harness.completions[0].summary?.initiatedBy).toBe('user');
+        expect(harness.run.getRunMessages()?.at(-1)?.content).toBe(
+          'final reply'
+        );
+      } finally {
+        harness.restore();
+      }
+    }
+  );
+
   it('does not extend the tool loop when nothing is queued', async () => {
     const toolCalls: number[] = [];
     for (const queuedCompaction of [false, true]) {
