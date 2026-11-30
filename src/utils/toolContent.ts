@@ -1956,6 +1956,17 @@ export type CompactToolContentResult = {
   originalChars: number;
 };
 
+/** Whether `value` has a control or space character before index `end`. */
+function hasUrlControlChars(value: string, end: number): boolean {
+  for (let i = 0; i < end; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isProviderImageUrl(value: unknown): value is string {
   if (typeof value !== 'string' || value === '') {
     return false;
@@ -1969,26 +1980,26 @@ function isProviderImageUrl(value: unknown): value is string {
   ) {
     return false;
   }
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) {
-      return false;
-    }
-  }
   if (isDataImage) {
     const separator = value.indexOf(',');
     if (
       separator < 0 ||
+      hasUrlControlChars(value, separator) ||
       !value.slice(0, separator).toLowerCase().endsWith(';base64')
     ) {
       return false;
     }
+    /** The base64 alphabet excludes every control and space character, so the
+     *  payload, up to megabytes of it, needs no separate character scan. */
     const payload = value.slice(separator + 1);
     return (
       payload.length > 0 &&
       payload.length % 4 === 0 &&
       /^[a-z0-9+/]+={0,2}$/i.test(payload)
     );
+  }
+  if (hasUrlControlChars(value, value.length)) {
+    return false;
   }
   try {
     const url = new URL(value);
@@ -2323,12 +2334,18 @@ function readImageUrlBlockUrl(
  */
 export function getToolContentImageUrl(block: unknown): string | undefined {
   try {
-    if (!isRecord(block) || hasUnsafeCallableToJSON(block)) {
+    if (!isRecord(block) || isProxy(block)) {
+      return undefined;
+    }
+    /** Every content block passes through here; settle the type from its own
+     *  data property before walking the block for serialization hooks. */
+    const type = readOwnEnumerableDataProperty(block, 'type');
+    if (type.value !== 'image_url' || hasUnsafeCallableToJSON(block)) {
       return undefined;
     }
     return readImageUrlBlockUrl(
       block,
-      readOwnEnumerableDataProperty(block, 'type'),
+      type,
       readOwnEnumerableDataProperty(block, 'image_url'),
       readOwnEnumerableDataProperty(block, 'file_id')
     );
