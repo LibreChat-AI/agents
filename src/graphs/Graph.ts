@@ -5,12 +5,19 @@ import { tool } from '@langchain/core/tools';
 import { ToolNode } from '@langchain/langgraph/prebuilt';
 import { ContextOverflowError } from '@langchain/core/errors';
 import { Runnable, RunnableConfig } from '@langchain/core/runnables';
-import { START, END, StateGraph, Annotation } from '@langchain/langgraph';
 import {
   ToolMessage,
   HumanMessage,
   AIMessageChunk,
 } from '@langchain/core/messages';
+import {
+  START,
+  END,
+  task,
+  getConfig,
+  StateGraph,
+  Annotation,
+} from '@langchain/langgraph';
 import type {
   UsageMetadata,
   BaseMessage,
@@ -1453,6 +1460,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   /** A single compaction claim per logical run, including Stop continuations. */
   private readonly claimQueuedCompaction?: t.ClaimQueuedCompaction;
   private queuedCompactionClaimed = false;
+  private queuedCompactionSummaryRestored = false;
   private queuedCompactionDeferredCount: number | null = null;
   /** Default-off mandatory provider prose release. */
   providerTextProtection?: t.StandardGraphInput['providerTextProtection'];
@@ -1804,6 +1812,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
 
   resetValues(keepContent?: boolean, checkpointScope?: string): void {
     this.queuedCompactionClaimed = false;
+    this.queuedCompactionSummaryRestored = false;
     this.queuedCompactionDeferredCount = null;
     this.preparedSubagents.clear();
     this.resetSubagentCheckpointThreadIds();
@@ -5922,6 +5931,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         default: () => [],
       }),
       queuedCompactionApplied: Annotation<boolean | undefined>(),
+      queuedCompactionSummary:
+        Annotation<t.AgentSubgraphState['queuedCompactionSummary']>(),
       queuedCompactionDeferredCount: Annotation<number | null>(),
       summarizationRequest: Annotation<t.SummarizationNodeInput | undefined>({
         reducer: (
@@ -5939,19 +5950,80 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     });
 
     const summarize = summarizer ?? this.createGraphSummarizer(agentContext);
+    const checkpointedCompaction =
+      this.hasCompiledCheckpointer && this.claimQueuedCompaction != null
+        ? task('queued_compaction', async (state: t.AgentSubgraphState) => {
+          const result = await this.compactAtBoundary(
+            'model',
+            state,
+            agentContext,
+            summarize,
+            getConfig(),
+            true
+          );
+          return {
+            result,
+            deferred: this.queuedCompactionDeferredCount,
+            nextContentIndex:
+                result == null ? undefined : this.nextContentIndex,
+          };
+        })
+        : undefined;
+    const restoreSummary = (
+      summary: t.AgentSubgraphState['queuedCompactionSummary'],
+      count: number
+    ): void => {
+      if (summary == null || this.queuedCompactionSummaryRestored) return;
+      this.queuedCompactionClaimed = true;
+      this.queuedCompactionSummaryRestored = true;
+      if (
+        agentContext.getSummaryText() !== summary.text ||
+        !agentContext.hasPendingCompactionSummary()
+      ) {
+        agentContext.setSummary(summary.text, summary.tokenCount, {
+          precedesMessages: summary.precedesMessages,
+        });
+        agentContext.rebuildTokenMapAfterSummarization({});
+        agentContext.markSummarizationTriggered(count);
+      }
+    };
     const invokeModel = async (
       state: t.AgentSubgraphState,
       config?: RunnableConfig
     ): Promise<Partial<t.AgentSubgraphState>> => {
       if (this.claimQueuedCompaction == null) return callModel(state, config);
-      const compacted = await this.compactAtBoundary(
-        'model',
-        state,
-        agentContext,
-        summarize,
-        config
-      );
+      restoreSummary(state.queuedCompactionSummary, state.messages.length);
+      let compacted;
+      if (
+        checkpointedCompaction != null &&
+        state.queuedCompactionSummary == null
+      ) {
+        /** Pregel saves the task result even when its enclosing answer call fails. */
+        const { result, deferred, nextContentIndex } =
+          await checkpointedCompaction(state);
+        if (nextContentIndex != null) {
+          this.nextContentIndex = Math.max(
+            this.nextContentIndex,
+            nextContentIndex
+          );
+        }
+        this.queuedCompactionDeferredCount = deferred;
+        if (deferred != null) this.queuedCompactionClaimed = true;
+        compacted = result;
+      } else {
+        compacted = await this.compactAtBoundary(
+          'model',
+          state,
+          agentContext,
+          summarize,
+          config
+        );
+      }
       if (compacted?.messages == null) return callModel(state, config);
+      restoreSummary(
+        compacted.queuedCompactionSummary,
+        compacted.messages.length - 1
+      );
 
       const messages = compacted.messages.slice(1);
       agentContext.invalidateProviderProjectionForMessageUpdates(
@@ -6172,7 +6244,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     state: t.AgentSubgraphState,
     agentContext: AgentContext,
     summarize: ReturnType<typeof createSummarizeNode>,
-    config?: RunnableConfig
+    config?: RunnableConfig,
+    replayableTask = false
   ): Promise<
     Awaited<ReturnType<ReturnType<typeof createSummarizeNode>>> | undefined
   > {
@@ -6183,10 +6256,20 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       config
     );
     if (request == null) return;
+    let callbacks = config?.callbacks;
+    if (replayableTask && callbacks != null && !Array.isArray(callbacks)) {
+      /** Nested task dispatch can inherit the same handlers twice. */
+      callbacks = callbacks.copy();
+      callbacks.handlers = [...new Set(callbacks.handlers)];
+      callbacks.inheritableHandlers = [
+        ...new Set(callbacks.inheritableHandlers),
+      ];
+    }
     return summarize(
       { messages: state.messages, summarizationRequest: request },
       {
         ...config,
+        callbacks,
         signal: config?.signal ?? this.signal,
         metadata: {
           ...config?.metadata,
@@ -6235,7 +6318,18 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       state: t.AgentSubgraphState,
       config?: RunnableConfig
     ): Promise<Partial<t.AgentSubgraphState>> => {
-      let result = await agentNode.invoke(state, config);
+      let agentConfig = config;
+      if (
+        this.claimQueuedCompaction != null &&
+        config?.configurable != null &&
+        'checkpoint_id' in config.configurable
+      ) {
+        const { checkpoint_id, ...configurable } = config.configurable;
+        /** LangGraph treats the presence of this key as explicit replay, even when undefined. */
+        if (checkpoint_id === undefined)
+          agentConfig = { ...config, configurable };
+      }
+      let result = await agentNode.invoke(state, agentConfig);
       if (this.claimQueuedCompaction != null) {
         const terminal = await this.compactAtBoundary(
           'terminal',

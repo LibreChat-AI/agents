@@ -1604,6 +1604,7 @@ export function createSummarizeNode({
     state: {
       messages: BaseMessage[];
       summarizationRequest?: t.SummarizationNodeInput;
+      queuedCompactionSummary?: t.AgentSubgraphState['queuedCompactionSummary'];
     },
     config?: RunnableConfig
   ): Promise<{
@@ -1611,6 +1612,7 @@ export function createSummarizeNode({
     messages?: BaseMessage[];
     manualSummary?: string;
     queuedCompactionApplied?: boolean;
+    queuedCompactionSummary?: t.AgentSubgraphState['queuedCompactionSummary'];
   }> => {
     /** The breaker signal is captured at node ENTRY, before dispatchRunStep,
      * ON_SUMMARIZE_START, or PreCompact awaits: a sibling's trip plus a
@@ -2158,6 +2160,15 @@ export function createSummarizeNode({
       /** The run's result, for trace roots that otherwise see no reply. */
       ...(request.reason === 'manual' ? { manualSummary: summaryText } : {}),
       ...(queued ? { queuedCompactionApplied: true } : {}),
+      ...(queued || state.queuedCompactionSummary != null
+        ? {
+          queuedCompactionSummary: {
+            text: summaryText,
+            tokenCount,
+            precedesMessages: messagesToRetain.length > 0,
+          },
+        }
+        : {}),
     };
   };
 }

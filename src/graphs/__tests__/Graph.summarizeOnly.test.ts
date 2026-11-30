@@ -88,6 +88,7 @@ interface Harness {
   summarizer: RecordingModel;
   snapshots: t.ContextUsageEvent[];
   completions: t.SummarizeCompleteEvent[];
+  steps: t.RunStep[];
   restore: () => void;
 }
 
@@ -108,6 +109,8 @@ interface HarnessOptions {
   hooks?: HookRegistry;
   claimQueuedCompaction?: t.ClaimQueuedCompaction;
   agentReply?: (call: number) => AIMessageChunk;
+  throughProviderBinding?: boolean;
+  humanInTheLoop?: t.RunConfig['humanInTheLoop'];
   tools?: t.GenericTool[];
   clientDelegatedToolNames?: string[];
 }
@@ -115,6 +118,7 @@ interface HarnessOptions {
 async function createHarness(options: HarnessOptions): Promise<Harness> {
   const snapshots: t.ContextUsageEvent[] = [];
   const completions: t.SummarizeCompleteEvent[] = [];
+  const steps: t.RunStep[] = [];
   const withBudget = options.withBudget !== false;
   const llmConfig = {
     provider: Providers.ANTHROPIC,
@@ -167,6 +171,7 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
     runId: options.runId,
     graphConfig,
     hooks: options.hooks,
+    humanInTheLoop: options.humanInTheLoop,
     clientDelegatedToolNames: options.clientDelegatedToolNames,
     claimQueuedCompaction: options.claimQueuedCompaction,
     returnContent: true,
@@ -176,6 +181,11 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
       ...(options.clientDelegatedToolNames && {
         [GraphEvents.ON_MODEL_RESPONSE]: { handle: (): void => {} },
       }),
+      [GraphEvents.ON_RUN_STEP]: {
+        handle: (_event: string, data: t.StreamEventData): void => {
+          steps.push(data as t.RunStep);
+        },
+      },
       [GraphEvents.ON_CONTEXT_USAGE]: {
         handle: (_event: string, data: t.StreamEventData): void => {
           snapshots.push(data as t.ContextUsageEvent);
@@ -196,18 +206,27 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
     undefined,
     options.agentReply
   );
-  run.Graph.overrideModel = agentModel;
+  if (options.throughProviderBinding !== true)
+    run.Graph.overrideModel = agentModel;
   const summarizer = new RecordingModel(
     'CHECKPOINT: everything so far',
     options.summarizerFailure
   );
-  const spy = jest.spyOn(init, 'initializeModel').mockReturnValue(summarizer);
+  const spy = jest
+    .spyOn(init, 'initializeModel')
+    .mockImplementation((params) =>
+      options.throughProviderBinding === true &&
+      params.disableToolCalling !== true
+        ? agentModel
+        : summarizer
+    );
   return {
     run,
     agentModel,
     summarizer,
     snapshots,
     completions,
+    steps,
     restore: () => spy.mockRestore(),
   };
 }
@@ -851,6 +870,138 @@ describe('queued manual compaction', () => {
       }
     }
   );
+
+  it.each([false, true])(
+    'keeps a committed compaction when retrying an answer (rebuilt: %s)',
+    async (rebuilt) => {
+      const checkpointer = new MemorySaver();
+      const cfg = {
+        ...streamConfig,
+        configurable: { thread_id: `queued-answer-retry-${rebuilt}` },
+      };
+      let accepted = false;
+      let fails = true;
+      const options: HarnessOptions = {
+        runId: `queued-answer-retry-${rebuilt}`,
+        throughProviderBinding: true,
+        summarizeOnly: false,
+        checkpointer,
+        claimQueuedCompaction: () => {
+          if (accepted) return false;
+          accepted = true;
+          return true;
+        },
+        agentReply: () => {
+          if (fails) {
+            fails = false;
+            throw new Error('one answer failure');
+          }
+          return new AIMessageChunk({ content: 'retried answer' });
+        },
+      };
+      const first = await createHarness(options);
+      let resumed = first;
+      try {
+        await expect(
+          first.run.processStream({ messages: history() }, cfg)
+        ).rejects.toThrow('one answer failure');
+        expect(first.completions).toHaveLength(1);
+        if (rebuilt) {
+          first.restore();
+          resumed = await createHarness(options);
+        }
+        await resumed.run.resume([], cfg);
+        const retryPrompt = resumed.agentModel.calls.at(-1) ?? [];
+        expect(retryPrompt.map((message) => message.content)).not.toContain(
+          'question 0'
+        );
+        expect(
+          retryPrompt.some((message) =>
+            JSON.stringify(message.content).includes(
+              'CHECKPOINT: everything so far'
+            )
+          )
+        ).toBe(true);
+        expect(resumed.summarizer.calls).toHaveLength(rebuilt ? 0 : 1);
+        if (rebuilt) {
+          const summaryIndex = first.steps.find(
+            (step) => step.summary != null
+          )?.index;
+          expect(summaryIndex).toBe(0);
+          expect(resumed.steps[0]?.index).toBeGreaterThan(summaryIndex ?? -1);
+        }
+        const checkpoint = await checkpointer.getTuple(cfg);
+        const messages = checkpoint?.checkpoint.channel_values
+          .messages as BaseMessage[];
+        expect(messages.map((message) => message.content)).not.toContain(
+          'question 0'
+        );
+      } finally {
+        resumed.restore();
+      }
+    }
+  );
+
+  it('keeps the compacted prompt after approval on a rebuilt run', async () => {
+    const checkpointer = new MemorySaver();
+    const hooks = new HookRegistry();
+    hooks.register('PreToolUse', { hooks: [() => ({ decision: 'ask' })] });
+    const inspect = jest.fn(async () => 'the approved result');
+    const options: HarnessOptions = {
+      runId: 'queued-before-approval',
+      summarizeOnly: false,
+      checkpointer,
+      hooks,
+      humanInTheLoop: { enabled: true },
+      throughProviderBinding: true,
+      claimQueuedCompaction: jest
+        .fn<t.ClaimQueuedCompaction>()
+        .mockReturnValueOnce(true)
+        .mockReturnValue(false),
+      tools: [
+        tool(inspect, {
+          name: 'inspect',
+          description: 'Inspect',
+          schema: z.object({}),
+        }),
+      ],
+    };
+    const cfg = {
+      ...streamConfig,
+      configurable: { thread_id: 'queued-before-approval', user_id: 'owner' },
+    };
+    const paused = await createHarness({
+      ...options,
+      agentReply: () =>
+        new AIMessageChunk({
+          content: '',
+          tool_calls: [{ id: 'inspect-1', name: 'inspect', args: {} }],
+        }),
+    });
+    try {
+      await paused.run.processStream({ messages: history() }, cfg);
+      expect(paused.run.getInterrupt()?.interruptId).toBeTruthy();
+      expect(paused.summarizer.calls).toHaveLength(1);
+      expect(inspect).not.toHaveBeenCalled();
+    } finally {
+      paused.restore();
+    }
+    const resumed = await createHarness(options);
+    try {
+      await resumed.run.resume([{ type: 'approve' }], cfg);
+      expect(inspect).toHaveBeenCalledTimes(1);
+      expect(resumed.summarizer.calls).toHaveLength(0);
+      expect(resumed.agentModel.calls).toHaveLength(1);
+      const prompt = JSON.stringify(
+        resumed.agentModel.calls[0].map((message) => message.content)
+      );
+      expect(prompt).toContain('CHECKPOINT: everything so far');
+      expect(prompt).toContain('the approved result');
+      expect(prompt).not.toContain('question 0');
+    } finally {
+      resumed.restore();
+    }
+  });
 
   it('does not extend the tool loop when nothing is queued', async () => {
     const toolCalls: number[] = [];

@@ -137,6 +137,11 @@ export type BaseGraphState = {
 export type AgentSubgraphState = BaseGraphState & {
   summarizationRequest?: SummarizationNodeInput;
   queuedCompactionApplied?: boolean;
+  queuedCompactionSummary?: {
+    text: string;
+    tokenCount: number;
+    precedesMessages: boolean;
+  };
   queuedCompactionDeferredCount?: number | null;
 };
 
