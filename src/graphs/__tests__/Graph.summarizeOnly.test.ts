@@ -675,7 +675,9 @@ describe('queued manual compaction', () => {
       ]);
       expect(harness.agentModel.calls).toHaveLength(1);
       expect(harness.completions[0].summary?.initiatedBy).toBe('user');
-      expect(harness.run.getRunMessages().at(-1)?.content).toBe('agent answer');
+      expect(harness.run.getRunMessages()?.at(-1)?.content).toBe(
+        'agent answer'
+      );
     } finally {
       harness.restore();
     }
