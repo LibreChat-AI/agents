@@ -26,6 +26,7 @@ import type {
 } from '@/types/stream';
 import type {
   SummarizationNodeInput,
+  ClaimQueuedCompaction,
   SummarizeCompleteEvent,
   CompactionSemanticIndex,
   SummarizationConfig,
@@ -469,6 +470,7 @@ export type StandardGraphInput = {
    * provider-safe sealing path without targeting the top-level conversation.
    */
   preemption?: StreamPreemption;
+  claimQueuedCompaction?: ClaimQueuedCompaction;
   /**
    * Stream circuit breakers, forwarded from `RunConfig.streamLimits` and
    * resolved once at graph construction. Enforced by the stream handler on

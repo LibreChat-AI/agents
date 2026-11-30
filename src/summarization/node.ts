@@ -1557,6 +1557,7 @@ const PRESERVATION_REASONS: Partial<
 > = {
   overflow: 'overflow recovery',
   manual: 'manual compaction',
+  queued: 'manual compaction',
 };
 
 export function createSummarizeNode({
@@ -1706,7 +1707,10 @@ export function createSummarizeNode({
       agentContext,
       agentContext.summarizationConfig
     );
-    const windowMessages = request.windowMessages ?? state.messages;
+    const queued = request.reason === 'queued';
+    const windowMessages = queued
+      ? agentContext.getProviderProjectedMessages(state.messages)
+      : (request.windowMessages ?? state.messages);
     const retainRecent = agentContext.summarizationConfig?.retainRecent;
     const retainTurns = retainRecent?.turns ?? DEFAULT_RETAIN_RECENT_TURNS;
     const recencyTokenCounter =
@@ -1727,10 +1731,7 @@ export function createSummarizeNode({
     const { head: compactableHead, tail: projectedTail } =
       splitAtRecencyBoundary(windowMessages, {
         provider: agentContext.provider,
-        turns:
-          retainRecent == null
-            ? retainTurns
-            : (retainRecent.turns ?? DEFAULT_RETAIN_RECENT_TURNS),
+        turns: queued ? Math.max(1, retainTurns) : retainTurns,
         tokens: retainTokens,
         tokenCounter: recencyTokenCounter,
         intraTurnTokens: resolveIntraTurnRetainTokens({
@@ -1741,7 +1742,10 @@ export function createSummarizeNode({
 
     const messagesToRefine = compactableHead;
 
-    if (messagesToRefine.length === 0) {
+    if (
+      messagesToRefine.length === 0 ||
+      (queued && projectedTail.length === 0)
+    ) {
       if (request.reason === 'manual') {
         throw new ManualSummarizationSkippedError(
           'nothing_to_summarize',
@@ -1786,6 +1790,7 @@ export function createSummarizeNode({
 
     const placeholderSummary: t.SummaryContentBlock = {
       type: ContentTypes.SUMMARY,
+      ...(queued && { initiatedBy: 'user' as const, inline: true }),
       model: clientConfig.modelName,
       provider: clientConfig.provider,
     };
@@ -1844,7 +1849,7 @@ export function createSummarizeNode({
           executionContext: graph.getSubagentExecutionContext?.(),
           messagesBeforeCount: messagesToRefine.length,
           trigger:
-            request.reason === 'manual'
+            request.reason === 'manual' || queued
               ? 'manual'
               : (agentContext.summarizationConfig?.trigger?.type ?? 'default'),
         },
@@ -2094,6 +2099,10 @@ export function createSummarizeNode({
       summaryVersion: agentContext.summaryVersion,
     });
 
+    if (queued) {
+      summaryBlock.initiatedBy = 'user';
+      summaryBlock.inline = true;
+    }
     await dispatchCompletionEvents({
       graph,
       runnableConfig,

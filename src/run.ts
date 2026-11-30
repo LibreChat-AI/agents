@@ -497,6 +497,8 @@ function getResumeUpdateMessages(
 }
 
 export class Run<_T extends t.BaseGraphState> {
+  static readonly supportsQueuedCompaction = true;
+
   id: string;
   private tokenCounter?: t.TokenCounter;
   private handlerRegistry?: HandlerRegistry;
@@ -515,6 +517,7 @@ export class Run<_T extends t.BaseGraphState> {
   private providerTextProtection?: t.StandardGraphInput['providerTextProtection'];
   private toolResultProtection?: t.StandardGraphInput['toolResultProtection'];
   private resolveAttachment?: t.StandardGraphInput['resolveAttachment'];
+  private readonly claimQueuedCompaction?: t.ClaimQueuedCompaction;
   private streamLimits?: t.StreamLimits;
   private subagentTasks?: t.SubagentTaskConfig;
   private subagentContext?: t.SubagentContextAdapter;
@@ -617,6 +620,10 @@ export class Run<_T extends t.BaseGraphState> {
     this.maxStopContinuations = resolveMaxStopContinuations(
       config.maxStopContinuations
     );
+    this.claimQueuedCompaction =
+      config.graphConfig?.type === 'multi-agent'
+        ? undefined
+        : config.claimQueuedCompaction;
     this.streamLimits = config.streamLimits;
     this.providerTextProtection = config.providerTextProtection;
     this.toolResultProtection = config.toolResultProtection;
@@ -648,7 +655,7 @@ export class Run<_T extends t.BaseGraphState> {
     }
 
     /** Handle different graph types */
-    if (config.graphConfig.type === 'multi-agent') {
+    if (config.graphConfig?.type === 'multi-agent') {
       if (
         this.clientDelegatedToolNames != null &&
         this.clientDelegatedToolNames.length > 0
@@ -733,6 +740,7 @@ export class Run<_T extends t.BaseGraphState> {
         signal,
         runId: this.id,
         agents: [agentConfig],
+        claimQueuedCompaction: this.claimQueuedCompaction,
         langfuse: this.langfuse,
         tokenCounter: this.tokenCounter,
         indexTokenCountMap: this.indexTokenCountMap,
@@ -1370,7 +1378,10 @@ export class Run<_T extends t.BaseGraphState> {
      */
     const recursionLimit =
       (callerConfig.recursionLimit ?? DEFAULT_RECURSION_LIMIT) +
-      (this.preemption != null ? resolveMaxSeals(this.preemption.maxSeals) : 0);
+      (this.preemption != null
+        ? resolveMaxSeals(this.preemption.maxSeals)
+        : 0) +
+      (this.claimQueuedCompaction != null ? 2 : 0);
 
     let config: t.RunStreamConfig = {
       ...callerConfig,

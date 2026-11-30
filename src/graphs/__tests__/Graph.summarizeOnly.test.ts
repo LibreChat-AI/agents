@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { tool } from '@langchain/core/tools';
 import { MemorySaver } from '@langchain/langgraph';
 import { Runnable } from '@langchain/core/runnables';
 import { describe, expect, it, jest } from '@jest/globals';
@@ -30,7 +32,8 @@ class RecordingModel extends Runnable<BaseMessage[], AIMessageChunk> {
 
   constructor(
     private readonly reply: string,
-    private readonly failure?: Error
+    private readonly failure?: Error,
+    private readonly respond?: (call: number) => AIMessageChunk
   ) {
     super();
   }
@@ -40,7 +43,10 @@ class RecordingModel extends Runnable<BaseMessage[], AIMessageChunk> {
     if (this.failure != null) {
       throw this.failure;
     }
-    return new AIMessageChunk({ content: this.reply });
+    return (
+      this.respond?.(this.calls.length) ??
+      new AIMessageChunk({ content: this.reply })
+    );
   }
 }
 
@@ -100,6 +106,9 @@ interface HarnessOptions {
   /** Shared across harnesses to replay a checkpointed thread. */
   checkpointer?: MemorySaver;
   hooks?: HookRegistry;
+  claimQueuedCompaction?: t.ClaimQueuedCompaction;
+  agentReply?: (call: number) => AIMessageChunk;
+  tools?: t.GenericTool[];
 }
 
 async function createHarness(options: HarnessOptions): Promise<Harness> {
@@ -147,6 +156,7 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
       : {
         type: 'standard',
         llmConfig,
+        tools: options.tools,
         ...agentFields,
       };
   if (options.checkpointer != null) {
@@ -156,6 +166,7 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
     runId: options.runId,
     graphConfig,
     hooks: options.hooks,
+    claimQueuedCompaction: options.claimQueuedCompaction,
     returnContent: true,
     skipCleanup: true,
     ...(withBudget ? { tokenCounter } : {}),
@@ -175,7 +186,11 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
   if (!run.Graph) {
     throw new Error('Expected graph to be initialized');
   }
-  const agentModel = new RecordingModel('the agent must not answer');
+  const agentModel = new RecordingModel(
+    'agent answer',
+    undefined,
+    options.agentReply
+  );
   run.Graph.overrideModel = agentModel;
   const summarizer = new RecordingModel(
     'CHECKPOINT: everything so far',
@@ -581,9 +596,106 @@ describe('summarize-only runs', () => {
 
       expect(harness.agentModel.calls).toHaveLength(1);
       expect(harness.summarizer.calls).toHaveLength(0);
-      expect(content).toEqual([
-        { type: 'text', text: 'the agent must not answer' },
+      expect(content).toEqual([{ type: 'text', text: 'agent answer' }]);
+    } finally {
+      harness.restore();
+    }
+  });
+});
+
+describe('queued manual compaction', () => {
+  const history = (): BaseMessage[] => [
+    ...buildHistory(3),
+    new HumanMessage({ id: 'current-user', content: 'current question' }),
+  ];
+
+  it('finishes the tool batch, compacts once, then continues the same reply', async () => {
+    const order: string[] = [];
+    let queued = false;
+    const inspect = tool(
+      async () => {
+        queued = true;
+        order.push('tool');
+        return 'the tool result';
+      },
+      { name: 'inspect', description: 'Inspect', schema: z.object({}) }
+    );
+    const harness = await createHarness({
+      runId: 'queued-tool',
+      summarizeOnly: false,
+      summarizationConfig: { retainRecent: { turns: 0 } },
+      tools: [inspect],
+      agentReply: (call) => {
+        order.push(`model ${call}`);
+        return call === 1
+          ? new AIMessageChunk({
+            content: '',
+            tool_calls: [{ id: 'call-1', name: 'inspect', args: {} }],
+          })
+          : new AIMessageChunk({ content: 'final reply' });
+      },
+      claimQueuedCompaction: (boundary) => {
+        order.push(boundary);
+        return queued;
+      },
+    });
+    try {
+      await harness.run.processStream({ messages: history() }, streamConfig);
+      expect(order).toEqual(['model', 'model 1', 'tool', 'model', 'model 2']);
+      expect(harness.summarizer.calls).toHaveLength(1);
+      expect(harness.completions[0].summary).toMatchObject({
+        initiatedBy: 'user',
+      });
+      const nextPrompt = harness.agentModel.calls[1];
+      expect(nextPrompt.map((message) => message.content)).toEqual(
+        expect.arrayContaining(['current question', 'the tool result'])
+      );
+      expect(nextPrompt.map((message) => message.content)).not.toContain(
+        'question 0'
+      );
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('compacts at the terminal boundary without asking the answer model again', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(
+      (boundary) => boundary === 'terminal'
+    );
+    const harness = await createHarness({
+      runId: 'queued-terminal',
+      summarizeOnly: false,
+      claimQueuedCompaction: claim,
+    });
+    try {
+      await harness.run.processStream({ messages: history() }, streamConfig);
+      expect(claim.mock.calls.map(([boundary]) => boundary)).toEqual([
+        'model',
+        'terminal',
       ]);
+      expect(harness.agentModel.calls).toHaveLength(1);
+      expect(harness.completions[0].summary?.initiatedBy).toBe('user');
+      expect(harness.run.getRunMessages().at(-1)?.content).toBe('agent answer');
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('does not fail the reply when there is nothing to compact', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
+    const harness = await createHarness({
+      runId: 'queued-no-history',
+      summarizeOnly: false,
+      claimQueuedCompaction: claim,
+    });
+    try {
+      await harness.run.processStream(
+        { messages: [new HumanMessage('first question')] },
+        streamConfig
+      );
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(harness.summarizer.calls).toHaveLength(0);
+      expect(harness.agentModel.calls).toHaveLength(1);
     } finally {
       harness.restore();
     }

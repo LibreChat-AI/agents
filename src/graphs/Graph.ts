@@ -1447,6 +1447,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
    * these on every streamed chunk event.
    */
   streamLimits: ResolvedStreamLimits;
+  /** A single compaction claim per logical run, including Stop continuations. */
+  private readonly claimQueuedCompaction?: t.ClaimQueuedCompaction;
+  private queuedCompactionClaimed = false;
   /** Default-off mandatory provider prose release. */
   providerTextProtection?: t.StandardGraphInput['providerTextProtection'];
   /** Default-off host inspection of selected tools' result text. */
@@ -1631,6 +1634,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       subagentContext,
       onSubagentResolutionFailure,
       preemption,
+      claimQueuedCompaction,
       streamLimits,
       providerTextProtection,
       toolResultProtection,
@@ -1663,6 +1667,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     this.subagentContext = subagentContext;
     this.onSubagentResolutionFailure = onSubagentResolutionFailure;
     this.preemption = preemption;
+    if (
+      !this.subagentScope &&
+      !this.isMultiAgentGraph() &&
+      !providerTextProtection
+    ) {
+      this.claimQueuedCompaction = claimQueuedCompaction;
+    }
     this.streamLimits = resolveStreamLimits(streamLimits);
     if (providerTextProtection != null)
       validateProviderTextProtection(providerTextProtection);
@@ -1787,6 +1798,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   /* Init */
 
   resetValues(keepContent?: boolean, checkpointScope?: string): void {
+    this.queuedCompactionClaimed = false;
     this.preparedSubagents.clear();
     this.resetSubagentCheckpointThreadIds();
     this.messages = [];
@@ -3451,6 +3463,45 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     return { messages: [] };
   }
 
+  private async takeQueuedCompaction(
+    boundary: 'model' | 'terminal',
+    agentContext: AgentContext,
+    config?: RunnableConfig
+  ): Promise<t.SummarizationNodeInput | undefined> {
+    const claim = this.claimQueuedCompaction;
+    const signal = config?.signal ?? this.signal;
+    if (
+      claim == null ||
+      this.queuedCompactionClaimed ||
+      agentContext.summarizeOnly ||
+      !agentContext.summarizationEnabled ||
+      this.preemptHaltReason != null ||
+      this.outputTruncatedIncomplete ||
+      signal?.aborted
+    ) {
+      return;
+    }
+    let accepted: boolean;
+    try {
+      accepted = await claim(boundary, signal);
+    } catch {
+      emitAgentLog(
+        config,
+        'warn',
+        'graph',
+        'Could not read the queued compaction request'
+      );
+      return;
+    }
+    if (!accepted || signal?.aborted) return;
+    this.queuedCompactionClaimed = true;
+    return {
+      agentId: agentContext.agentId,
+      remainingContextTokens: 0,
+      reason: 'queued',
+    };
+  }
+
   createCallModel(agentId = 'default') {
     return async (
       state: t.AgentSubgraphState,
@@ -3515,6 +3566,20 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         config.signal = this.signal;
       }
       this.config = config;
+
+      if (this.claimQueuedCompaction != null) {
+        const request = await this.takeQueuedCompaction(
+          'model',
+          agentContext,
+          config
+        );
+        const trip = this.resolveTrippedBreakerReason(attemptBreaker.signal);
+        if (trip != null) throw trip;
+        config.signal?.throwIfAborted();
+        if (request != null) {
+          return { summarizationRequest: request };
+        }
+      }
 
       let contextUsage: t.ContextUsageEvent | null = null;
       /**
@@ -5862,180 +5927,207 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       this.streamLimitChargeCredits = value;
     };
 
+    const summarize = createSummarizeNode({
+      agentContext,
+      graph: {
+        contentData: this.contentData,
+        contentIndexMap: this.contentIndexMap,
+        get config() {
+          return getConfig();
+        },
+        runId: this.runId,
+        resolveAttachment: this.resolveAttachment,
+        isMultiAgent: this.isMultiAgentGraph(),
+        getSubagentExecutionContext: () => this.subagentExecutionContext,
+        hookRegistry: this.hookRegistry,
+        getToolsForBinding: (
+          provider: t.ProviderName,
+          clientOptions: t.ClientOptions | undefined
+        ): t.GraphTools | undefined =>
+          this.getPreparedToolsForBinding(
+            agentContext,
+            provider,
+            clientOptions
+          ),
+        /**
+         * Live references (both maps are cleared in place, never
+         * replaced), so summarization streams share the run's event
+         * budget accounting under their own generation key.
+         */
+        streamLimits: this.streamLimits,
+        streamDeltaEventCounts: this.streamDeltaEventCounts,
+        streamedToolCallArgTallies: this.streamedToolCallArgTallies,
+        /** Accessor pair, not a value copy: unlike the two maps above,
+         * the credit map is REPLACED by graph resets rather than cleared
+         * in place, and the guards' lazy `??=` must install onto the
+         * graph — a copy held here would survive resets and grow one
+         * attempt-stamped entry per compaction for a retained reused
+         * chunk object. */
+        get streamLimitChargeCredits() {
+          return readChargeCredits();
+        },
+        set streamLimitChargeCredits(
+          value: WeakMap<object, Map<string, number>> | undefined
+        ) {
+          writeChargeCredits(value);
+        },
+        /** Live epoch, so summary tallies are creation-tagged and the
+         * resetValues grace sweep treats them like model-attempt
+         * entries. */
+        get breakerEpoch(): number {
+          return readBreakerEpoch();
+        },
+        /** Accessor pair like the charge credits: summary attempts
+         * lease their generations on the GRAPH's active set, and the
+         * lazy `??=` in the lease helper must install there. */
+        get activeStreamLimitGenerations(): Set<string> | undefined {
+          return readActiveGenerations();
+        },
+        set activeStreamLimitGenerations(value: Set<string> | undefined) {
+          writeActiveGenerations(value);
+        },
+        /** Read per attempt: a sibling branch tripping the run breaker
+         * must also cancel in-flight summarization model calls. */
+        getBreakerSignal: (): AbortSignal => this.breakerAbort.signal,
+        /** The node captures this at entry so its own chunk handler's
+         * breach trips the run that STARTED the summarization, not a
+         * controller installed by a later reset. */
+        getBreakerController: (): AbortController => this.breakerAbort,
+        /** Captured at node entry and stamped into the summary attempt
+         * metadata, so the wire consumer epoch-gates old-run summary
+         * chunks exactly like model-attempt chunks. */
+        getBreakerEpoch: (): number => this.breakerEpoch,
+        dispatchRunStep: async (runStep, nodeConfig) => {
+          const resolvedConfig = nodeConfig ?? this.config;
+          if (runStep.agentId != null) {
+            const groupId = this.resolveParallelGroupId(
+              runStep.agentId,
+              resolvedConfig?.metadata
+            );
+            if (groupId != null) {
+              runStep.groupId = groupId;
+            }
+          }
+          runStep.status ??= 'in_progress';
+          await this.trackDispatchedRunStep(
+            runStep,
+            resolvedConfig?.metadata,
+            false
+          );
+
+          const handler = this.handlerRegistry?.getHandler(
+            GraphEvents.ON_RUN_STEP
+          );
+          if (handler) {
+            await handler.handle(
+              GraphEvents.ON_RUN_STEP,
+              runStep,
+              resolvedConfig?.configurable,
+              this
+            );
+            this.handlerDispatchedStepIds.add(runStep.id);
+          }
+
+          const unmarkHandlerDispatchedEvent = handler
+            ? this.markHandlerDispatchedEvent(
+              GraphEvents.ON_RUN_STEP,
+              runStep.id
+            )
+            : undefined;
+          try {
+            if (resolvedConfig) {
+              await safeDispatchCustomEvent(
+                GraphEvents.ON_RUN_STEP,
+                runStep,
+                resolvedConfig
+              );
+            }
+          } finally {
+            unmarkHandlerDispatchedEvent?.();
+          }
+        },
+        closeRunStep: async (
+          stepId: string,
+          status: Exclude<t.RunStepStatus, 'in_progress'>,
+          nodeConfig?: RunnableConfig
+        ) => {
+          await this.closeRunStep(stepId, status, {
+            metadata: (nodeConfig ?? this.config)?.metadata,
+          });
+        },
+        dispatchRunStepCompleted: async (
+          stepId: string,
+          result: t.StepCompleted,
+          nodeConfig?: RunnableConfig
+        ) => {
+          const resolvedConfig = nodeConfig ?? this.config;
+          const completedAt = Date.now();
+          const runStep = this.getRunStep(stepId);
+          const handler = this.handlerRegistry?.getHandler(
+            GraphEvents.ON_RUN_STEP_COMPLETED
+          );
+          if (handler) {
+            await handler.handle(
+              GraphEvents.ON_RUN_STEP_COMPLETED,
+              {
+                result: {
+                  ...result,
+                  id: stepId,
+                  index: runStep?.index ?? 0,
+                  completed_at: completedAt,
+                },
+              },
+              resolvedConfig?.configurable,
+              this
+            );
+          }
+          await this.recordStepCompletion(stepId, {
+            metadata: resolvedConfig?.metadata,
+            at: completedAt,
+          });
+        },
+      },
+      generateStepId: (stepKey: string) => this.generateStepId(stepKey),
+    });
     const workflow = new StateGraph(StateAnnotation)
       .addNode(agentNode, (state, config) =>
         invokeWithRunStepState(state, config, () => callModel(state, config))
       )
       .addNode(toolNode, callTools)
-      .addNode(
-        summarizeNode,
-        createSummarizeNode({
-          agentContext,
-          graph: {
-            contentData: this.contentData,
-            contentIndexMap: this.contentIndexMap,
-            get config() {
-              return getConfig();
-            },
-            runId: this.runId,
-            resolveAttachment: this.resolveAttachment,
-            isMultiAgent: this.isMultiAgentGraph(),
-            getSubagentExecutionContext: () => this.subagentExecutionContext,
-            hookRegistry: this.hookRegistry,
-            getToolsForBinding: (
-              provider: t.ProviderName,
-              clientOptions: t.ClientOptions | undefined
-            ): t.GraphTools | undefined =>
-              this.getPreparedToolsForBinding(
-                agentContext,
-                provider,
-                clientOptions
-              ),
-            /**
-             * Live references (both maps are cleared in place, never
-             * replaced), so summarization streams share the run's event
-             * budget accounting under their own generation key.
-             */
-            streamLimits: this.streamLimits,
-            streamDeltaEventCounts: this.streamDeltaEventCounts,
-            streamedToolCallArgTallies: this.streamedToolCallArgTallies,
-            /** Accessor pair, not a value copy: unlike the two maps above,
-             * the credit map is REPLACED by graph resets rather than cleared
-             * in place, and the guards' lazy `??=` must install onto the
-             * graph — a copy held here would survive resets and grow one
-             * attempt-stamped entry per compaction for a retained reused
-             * chunk object. */
-            get streamLimitChargeCredits() {
-              return readChargeCredits();
-            },
-            set streamLimitChargeCredits(
-              value: WeakMap<object, Map<string, number>> | undefined
-            ) {
-              writeChargeCredits(value);
-            },
-            /** Live epoch, so summary tallies are creation-tagged and the
-             * resetValues grace sweep treats them like model-attempt
-             * entries. */
-            get breakerEpoch(): number {
-              return readBreakerEpoch();
-            },
-            /** Accessor pair like the charge credits: summary attempts
-             * lease their generations on the GRAPH's active set, and the
-             * lazy `??=` in the lease helper must install there. */
-            get activeStreamLimitGenerations(): Set<string> | undefined {
-              return readActiveGenerations();
-            },
-            set activeStreamLimitGenerations(value: Set<string> | undefined) {
-              writeActiveGenerations(value);
-            },
-            /** Read per attempt: a sibling branch tripping the run breaker
-             * must also cancel in-flight summarization model calls. */
-            getBreakerSignal: (): AbortSignal => this.breakerAbort.signal,
-            /** The node captures this at entry so its own chunk handler's
-             * breach trips the run that STARTED the summarization, not a
-             * controller installed by a later reset. */
-            getBreakerController: (): AbortController => this.breakerAbort,
-            /** Captured at node entry and stamped into the summary attempt
-             * metadata, so the wire consumer epoch-gates old-run summary
-             * chunks exactly like model-attempt chunks. */
-            getBreakerEpoch: (): number => this.breakerEpoch,
-            dispatchRunStep: async (runStep, nodeConfig) => {
-              const resolvedConfig = nodeConfig ?? this.config;
-              if (runStep.agentId != null) {
-                const groupId = this.resolveParallelGroupId(
-                  runStep.agentId,
-                  resolvedConfig?.metadata
-                );
-                if (groupId != null) {
-                  runStep.groupId = groupId;
-                }
-              }
-              runStep.status ??= 'in_progress';
-              await this.trackDispatchedRunStep(
-                runStep,
-                resolvedConfig?.metadata,
-                false
-              );
-
-              const handler = this.handlerRegistry?.getHandler(
-                GraphEvents.ON_RUN_STEP
-              );
-              if (handler) {
-                await handler.handle(
-                  GraphEvents.ON_RUN_STEP,
-                  runStep,
-                  resolvedConfig?.configurable,
-                  this
-                );
-                this.handlerDispatchedStepIds.add(runStep.id);
-              }
-
-              const unmarkHandlerDispatchedEvent = handler
-                ? this.markHandlerDispatchedEvent(
-                  GraphEvents.ON_RUN_STEP,
-                  runStep.id
-                )
-                : undefined;
-              try {
-                if (resolvedConfig) {
-                  await safeDispatchCustomEvent(
-                    GraphEvents.ON_RUN_STEP,
-                    runStep,
-                    resolvedConfig
-                  );
-                }
-              } finally {
-                unmarkHandlerDispatchedEvent?.();
-              }
-            },
-            closeRunStep: async (
-              stepId: string,
-              status: Exclude<t.RunStepStatus, 'in_progress'>,
-              nodeConfig?: RunnableConfig
-            ) => {
-              await this.closeRunStep(stepId, status, {
-                metadata: (nodeConfig ?? this.config)?.metadata,
-              });
-            },
-            dispatchRunStepCompleted: async (
-              stepId: string,
-              result: t.StepCompleted,
-              nodeConfig?: RunnableConfig
-            ) => {
-              const resolvedConfig = nodeConfig ?? this.config;
-              const completedAt = Date.now();
-              const runStep = this.getRunStep(stepId);
-              const handler = this.handlerRegistry?.getHandler(
-                GraphEvents.ON_RUN_STEP_COMPLETED
-              );
-              if (handler) {
-                await handler.handle(
-                  GraphEvents.ON_RUN_STEP_COMPLETED,
-                  {
-                    result: {
-                      ...result,
-                      id: stepId,
-                      index: runStep?.index ?? 0,
-                      completed_at: completedAt,
-                    },
-                  },
-                  resolvedConfig?.configurable,
-                  this
-                );
-              }
-              await this.recordStepCompletion(stepId, {
-                metadata: resolvedConfig?.metadata,
-                at: completedAt,
-              });
-            },
-          },
-          generateStepId: (stepKey: string) => this.generateStepId(stepKey),
-        })
-      )
+      .addNode(summarizeNode, summarize)
       .addEdge(START, agentNode)
-      .addConditionalEdges(agentNode, routeMessage)
-      .addEdge(summarizeNode, agentNode)
-      .addEdge(toolNode, agentContext.toolEnd ? END : agentNode);
+      .addEdge(summarizeNode, agentNode);
+
+    if (this.claimQueuedCompaction == null || agentContext.summarizeOnly) {
+      workflow.addConditionalEdges(agentNode, routeMessage);
+      workflow.addEdge(toolNode, agentContext.toolEnd ? END : agentNode);
+      return workflow.compile({ name: STANDARD_GRAPH_RUN_NAME });
+    }
+
+    const terminalNode = `summarize_terminal_${agentId}` as const;
+    const terminal = async (
+      state: t.AgentSubgraphState,
+      config?: RunnableConfig
+    ): Promise<Partial<t.AgentSubgraphState>> => {
+      const request = await this.takeQueuedCompaction(
+        'terminal',
+        agentContext,
+        config
+      );
+      return request == null
+        ? {}
+        : summarize({ ...state, summarizationRequest: request }, config);
+    };
+    workflow
+      .addNode(terminalNode, terminal)
+      .addConditionalEdges(agentNode, (state, config) => {
+        const next = routeMessage(state, config);
+        return next === END && !this.queuedCompactionClaimed
+          ? terminalNode
+          : next;
+      })
+      .addEdge(toolNode, agentContext.toolEnd ? terminalNode : agentNode)
+      .addEdge(terminalNode, END);
 
     return workflow.compile({ name: STANDARD_GRAPH_RUN_NAME });
   }
