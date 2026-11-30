@@ -1378,10 +1378,7 @@ export class Run<_T extends t.BaseGraphState> {
      */
     const recursionLimit =
       (callerConfig.recursionLimit ?? DEFAULT_RECURSION_LIMIT) +
-      (this.preemption != null
-        ? resolveMaxSeals(this.preemption.maxSeals)
-        : 0) +
-      (this.claimQueuedCompaction != null ? 2 : 0);
+      (this.preemption != null ? resolveMaxSeals(this.preemption.maxSeals) : 0);
 
     let config: t.RunStreamConfig = {
       ...callerConfig,

@@ -5,7 +5,7 @@ import { tool } from '@langchain/core/tools';
 import { ToolNode } from '@langchain/langgraph/prebuilt';
 import { ContextOverflowError } from '@langchain/core/errors';
 import { Runnable, RunnableConfig } from '@langchain/core/runnables';
-import { START, END, StateGraph, Annotation } from '@langchain/langgraph';
+import { START, END, Send, StateGraph, Annotation } from '@langchain/langgraph';
 import {
   ToolMessage,
   HumanMessage,
@@ -6147,7 +6147,14 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     const terminal = async (
       state: t.AgentSubgraphState,
       config?: RunnableConfig
-    ): Promise<Partial<t.AgentSubgraphState>> => {
+    ): Promise<Partial<t.AgentSubgraphState>> => ({
+      ...(await summarize(state, config)),
+      queuedCompactionDeferredCount: null,
+    });
+    const routeTerminal = async (
+      state: t.AgentSubgraphState,
+      config?: RunnableConfig
+    ): Promise<Send | typeof END> => {
       const request = await this.takeQueuedCompaction(
         'terminal',
         agentContext,
@@ -6155,19 +6162,14 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         config
       );
       return request == null
-        ? {}
-        : summarize({ ...state, summarizationRequest: request }, config);
+        ? END
+        : new Send(terminalNode, { ...state, summarizationRequest: request });
     };
-    const routeTerminal = (state: t.AgentSubgraphState): string =>
-      !this.queuedCompactionClaimed ||
-      state.queuedCompactionDeferredCount != null
-        ? terminalNode
-        : END;
     workflow
       .addNode(terminalNode, terminal)
       .addConditionalEdges(agentNode, (state, config) => {
         const next = routeMessage(state, config);
-        return next === END ? routeTerminal(state) : next;
+        return next === END ? routeTerminal(state, config) : next;
       })
       .addEdge(terminalNode, END);
     if (agentContext.toolEnd) {

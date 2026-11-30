@@ -812,6 +812,47 @@ describe('queued manual compaction', () => {
     }
   });
 
+  it('does not extend the tool loop when nothing is queued', async () => {
+    const toolCalls: number[] = [];
+    for (const queuedCompaction of [false, true]) {
+      let called = 0;
+      const inspect = tool(
+        async () => {
+          called++;
+          return 'inspect result';
+        },
+        { name: 'inspect', description: 'Inspect', schema: z.object({}) }
+      );
+      const harness = await createHarness({
+        runId: `queue-budget-${queuedCompaction}`,
+        summarizeOnly: false,
+        tools: [inspect],
+        claimQueuedCompaction: queuedCompaction ? () => false : undefined,
+        agentReply: (call) =>
+          new AIMessageChunk({
+            content: '',
+            tool_calls: [{ id: `call-${call}`, name: 'inspect', args: {} }],
+          }),
+      });
+      try {
+        await expect(
+          harness.run.processStream(
+            { messages: history() },
+            {
+              ...streamConfig,
+              recursionLimit: 4,
+            }
+          )
+        ).rejects.toThrow(/recursion limit/i);
+        toolCalls.push(called);
+      } finally {
+        harness.restore();
+      }
+    }
+    expect(toolCalls[0]).toBeGreaterThan(0);
+    expect(toolCalls[1]).toBe(toolCalls[0]);
+  });
+
   it('does not fail the reply when there is nothing to compact', async () => {
     const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
     const harness = await createHarness({
