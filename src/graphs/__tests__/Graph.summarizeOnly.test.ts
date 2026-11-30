@@ -109,6 +109,7 @@ interface HarnessOptions {
   claimQueuedCompaction?: t.ClaimQueuedCompaction;
   agentReply?: (call: number) => AIMessageChunk;
   tools?: t.GenericTool[];
+  clientDelegatedToolNames?: string[];
 }
 
 async function createHarness(options: HarnessOptions): Promise<Harness> {
@@ -166,11 +167,15 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
     runId: options.runId,
     graphConfig,
     hooks: options.hooks,
+    clientDelegatedToolNames: options.clientDelegatedToolNames,
     claimQueuedCompaction: options.claimQueuedCompaction,
     returnContent: true,
     skipCleanup: true,
     ...(withBudget ? { tokenCounter } : {}),
     customHandlers: {
+      ...(options.clientDelegatedToolNames && {
+        [GraphEvents.ON_MODEL_RESPONSE]: { handle: (): void => {} },
+      }),
       [GraphEvents.ON_CONTEXT_USAGE]: {
         handle: (_event: string, data: t.StreamEventData): void => {
           snapshots.push(data as t.ContextUsageEvent);
@@ -743,6 +748,65 @@ describe('queued manual compaction', () => {
       expect(
         harness.agentModel.calls[1].map((message) => message.content)
       ).not.toContain('question 0');
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('keeps deferred compaction across a Stop continuation without a checkpointer', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
+    const hooks = new HookRegistry();
+    hooks.register('Stop', {
+      hooks: [
+        ({ continuationCount }) =>
+          continuationCount === 0
+            ? {
+              decision: 'block',
+              injectedMessages: [{ role: 'user', content: 'follow-up' }],
+            }
+            : {},
+      ],
+    });
+    const harness = await createHarness({
+      runId: 'queued-stop-continuation',
+      summarizeOnly: false,
+      hooks,
+      claimQueuedCompaction: claim,
+      summarizationConfig: { retainRecent: { turns: 2, tokens: 40 } },
+    });
+    try {
+      await harness.run.processStream(
+        {
+          messages: [...buildHistory(1), new HumanMessage('current question')],
+        },
+        streamConfig
+      );
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(harness.agentModel.calls).toHaveLength(2);
+      expect(harness.summarizer.calls).toHaveLength(1);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('does not claim a compaction when the graph delegates tools to its caller', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
+    const harness = await createHarness({
+      runId: 'queued-client-tools',
+      summarizeOnly: false,
+      claimQueuedCompaction: claim,
+      clientDelegatedToolNames: ['host_tool'],
+      agentReply: () =>
+        new AIMessageChunk({
+          content: '',
+          tool_calls: [{ id: 'call-1', name: 'host_tool', args: {} }],
+        }),
+    });
+    try {
+      await harness.run.processStream({ messages: history() }, streamConfig);
+      expect(harness.agentModel.calls).toHaveLength(1);
+      expect(claim).not.toHaveBeenCalled();
+      expect(harness.summarizer.calls).toHaveLength(0);
     } finally {
       harness.restore();
     }

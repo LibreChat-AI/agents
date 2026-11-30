@@ -1674,7 +1674,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     if (
       !this.subagentScope &&
       !this.isMultiAgentGraph() &&
-      !providerTextProtection
+      providerTextProtection == null &&
+      (clientDelegatedToolNames?.length ?? 0) === 0
     ) {
       this.claimQueuedCompaction = claimQueuedCompaction;
     }
@@ -3476,7 +3477,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   ): Promise<t.SummarizationNodeInput | undefined> {
     const claim = this.claimQueuedCompaction;
     const signal = config?.signal ?? this.signal;
-    const deferred = state.queuedCompactionDeferredCount ?? null;
+    const deferred =
+      state.queuedCompactionDeferredCount === undefined
+        ? this.queuedCompactionDeferredCount
+        : state.queuedCompactionDeferredCount;
     this.queuedCompactionDeferredCount = deferred;
     if (
       claim == null ||
