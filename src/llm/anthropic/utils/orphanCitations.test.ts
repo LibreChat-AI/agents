@@ -1,0 +1,149 @@
+import { AIMessage, HumanMessage } from '@langchain/core/messages';
+import { describe, expect, it } from '@jest/globals';
+import { _convertMessagesToAnthropicPayload } from './message_inputs';
+import { CustomAnthropic } from '../index';
+
+/** An answer that cites the first document of the request, as Anthropic returns it. */
+const citedAnswer = (): AIMessage =>
+  new AIMessage({
+    content: [
+      {
+        type: 'text',
+        text: 'The report says revenue grew 12%.',
+        citations: [
+          {
+            type: 'char_location',
+            cited_text: 'revenue grew 12%',
+            document_index: 0,
+            document_title: 'report.txt',
+            start_char_index: 10,
+            end_char_index: 26,
+          },
+          {
+            type: 'web_search_result_location',
+            cited_text: 'growth',
+            url: 'https://example.com',
+            title: 'Example',
+            encrypted_index: 'abc',
+          },
+        ],
+      },
+    ],
+  });
+
+const documentTurn = (): HumanMessage =>
+  new HumanMessage({
+    content: [
+      {
+        type: 'document',
+        source: { type: 'text', media_type: 'text/plain', data: 'Q3: revenue grew 12%.' },
+        title: 'report.txt',
+        citations: { enabled: true },
+      },
+      { type: 'text', text: 'What does the report say?' },
+    ],
+  });
+
+type TextBlock = { type: string; text?: string; citations?: Array<{ type: string }> };
+
+function assistantText(payload: ReturnType<typeof _convertMessagesToAnthropicPayload>): TextBlock {
+  const assistant = payload.messages.find((message) => message.role === 'assistant');
+  return (assistant?.content as TextBlock[])[0];
+}
+
+describe('document citations without their documents', () => {
+  it('drops document citations when the request carries no documents, keeping the text', () => {
+    const payload = _convertMessagesToAnthropicPayload([
+      citedAnswer(),
+      new HumanMessage('Summarize the conversation so far.'),
+    ]);
+
+    const block = assistantText(payload);
+    expect(block.text).toBe('The report says revenue grew 12%.');
+    expect(block.citations?.map((citation) => citation.type)).toEqual([
+      'web_search_result_location',
+    ]);
+  });
+
+  it('keeps document citations when the cited document is in the request', () => {
+    const payload = _convertMessagesToAnthropicPayload([
+      documentTurn(),
+      citedAnswer(),
+      new HumanMessage('And the outlook?'),
+    ]);
+
+    expect(assistantText(payload).citations?.map((citation) => citation.type)).toEqual([
+      'char_location',
+      'web_search_result_location',
+    ]);
+  });
+
+  it('removes the citations field entirely when only document citations dangled', () => {
+    const answer = new AIMessage({
+      content: [
+        {
+          type: 'text',
+          text: 'Page 3 covers it.',
+          citations: [
+            {
+              type: 'page_location',
+              cited_text: 'it',
+              document_index: 2,
+              document_title: 'deck.pdf',
+              start_page_number: 3,
+              end_page_number: 4,
+            },
+          ],
+        },
+      ],
+    });
+    const payload = _convertMessagesToAnthropicPayload([
+      documentTurn(),
+      answer,
+      new HumanMessage('Thanks.'),
+    ]);
+
+    expect(assistantText(payload)).not.toHaveProperty('citations');
+    expect(assistantText(payload).text).toBe('Page 3 covers it.');
+  });
+});
+
+describe('a non-streaming request', () => {
+  it('sends the reply without the citations that point at a missing document', async () => {
+    const bodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+    const fetch = async (_url: unknown, init?: { body?: unknown }): Promise<Response> => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response(
+        JSON.stringify({
+          id: 'msg_1',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-haiku-4-5',
+          content: [{ type: 'text', text: 'Revenue grew.' }],
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 3 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+    const model = new CustomAnthropic({
+      model: 'claude-haiku-4-5',
+      anthropicApiKey: 'test-key',
+      streaming: false,
+      maxRetries: 0,
+      clientOptions: { fetch },
+    });
+
+    const reply = await model.invoke([
+      citedAnswer(),
+      new HumanMessage('Summarize the conversation so far.'),
+    ]);
+
+    expect(reply.content).toBe('Revenue grew.');
+    const assistant = bodies[0].messages.find((message) => message.role === 'assistant');
+    expect((assistant?.content as TextBlock[])[0].citations?.map((citation) => citation.type)).toEqual([
+      'web_search_result_location',
+    ]);
+  });
+});

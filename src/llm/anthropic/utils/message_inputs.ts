@@ -1219,9 +1219,104 @@ export function _convertMessagesToAnthropicPayload(
     }
   });
   return {
-    messages: mergeMessages(formattedMessages),
+    messages: dropOrphanDocumentCitations(mergeMessages(formattedMessages)),
     system,
   } as AnthropicMessageCreateParams;
+}
+
+/** Citation types that point into a `document` block of the same request by `document_index`. */
+const DOCUMENT_CITATION_TYPES: ReadonlySet<string> = new Set([
+  'char_location',
+  'page_location',
+  'content_block_location',
+]);
+
+type CitedBlock = Record<string, unknown>;
+
+const asBlock = (value: unknown): CitedBlock | undefined =>
+  value != null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as CitedBlock)
+    : undefined;
+
+const isDocumentCitation = (citation: unknown): boolean => {
+  const type = asBlock(citation)?.type;
+  return typeof type === 'string' && DOCUMENT_CITATION_TYPES.has(type);
+};
+
+/** Documents a block list carries (including inside tool results) and whether a top-level block cites one. */
+function scanDocuments(blocks: unknown): {
+  documents: number;
+  cites: boolean;
+} {
+  let documents = 0;
+  let cites = false;
+  if (!Array.isArray(blocks)) return { documents, cites };
+  for (const value of blocks) {
+    const block = asBlock(value);
+    if (block === undefined) continue;
+    if (block.type === 'document') {
+      documents++;
+    } else if (block.type === 'tool_result') {
+      documents += scanDocuments(block.content).documents;
+    } else if (
+      Array.isArray(block.citations) &&
+      block.citations.some(isDocumentCitation)
+    ) {
+      cites = true;
+    }
+  }
+  return { documents, cites };
+}
+
+/**
+ * Removes document citations whose `document_index` points past the documents this request
+ * carries. A replayed answer keeps the citations it was given, but compaction or pruning can send
+ * it without the user message that held the documents, and Anthropic rejects such a request with
+ * "Invalid document index". The answer's text stays; only the dangling citation goes.
+ */
+function dropOrphanDocumentCitations<M extends { content?: unknown }>(
+  messages: M[]
+): M[] {
+  let documentCount = 0;
+  let hasDocumentCitation = false;
+  for (const message of messages) {
+    const { documents, cites } = scanDocuments(message.content);
+    documentCount += documents;
+    hasDocumentCitation = hasDocumentCitation || cites;
+  }
+  if (!hasDocumentCitation) return messages;
+
+  const isValid = (citation: unknown): boolean => {
+    if (!isDocumentCitation(citation)) return true;
+    const index = asBlock(citation)?.document_index;
+    return typeof index === 'number' && index < documentCount;
+  };
+  const result: M[] = [];
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) {
+      result.push(message);
+      continue;
+    }
+    let changed = false;
+    const content: unknown[] = [];
+    for (const value of message.content) {
+      const block = asBlock(value);
+      if (block === undefined || !Array.isArray(block.citations)) {
+        content.push(value);
+        continue;
+      }
+      const kept = block.citations.filter(isValid);
+      if (kept.length === block.citations.length) {
+        content.push(value);
+        continue;
+      }
+      changed = true;
+      const { citations: _dropped, ...rest } = block;
+      content.push(kept.length > 0 ? { ...rest, citations: kept } : rest);
+    }
+    result.push(changed ? { ...message, content } : message);
+  }
+  return result;
 }
 
 /** Claude 4.6 and every later release (5.x, Fable, Mythos) reject a trailing assistant prefill. */
