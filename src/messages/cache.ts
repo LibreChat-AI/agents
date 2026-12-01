@@ -959,26 +959,28 @@ export function addBedrockCacheControl<
 export const BEDROCK_MAX_CACHE_POINTS = 4;
 
 /**
- * Message cachePoints that fit beside the system checkpoints already in
- * `messages[0]` and one checkpoint reserved for the tool list: 2 when they fit,
- * otherwise 1 (the tail).
+ * Message cachePoints that fit beside the system messages' checkpoints and one
+ * checkpoint reserved for the tool list: 2 when they fit, otherwise 1 (the tail).
  */
 export function getBedrockMessageCachePointBudget(
   messages: ReadonlyArray<
     MessageWithContent & { getType?: () => string; role?: string }
   >
 ): number {
-  const first = messages[0] as
-    | (MessageWithContent & { getType?: () => string; role?: string })
-    | undefined;
-  const isSystem =
-    first != null &&
-    (first.role === 'system' ||
-      (typeof first.getType === 'function' && first.getType() === 'system'));
-  const systemContent = isSystem ? first.content : undefined;
-  const systemCachePoints = Array.isArray(systemContent)
-    ? systemContent.filter((block) => isCachePoint(block)).length
-    : 0;
+  /** The Converse payload gathers every system message's checkpoints into `system`. */
+  let systemCachePoints = 0;
+  for (const message of messages) {
+    const isSystem =
+      message.role === 'system' ||
+      (typeof message.getType === 'function' && message.getType() === 'system');
+    if (isSystem && Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (isCachePoint(block)) {
+          systemCachePoints++;
+        }
+      }
+    }
+  }
   return BEDROCK_MAX_CACHE_POINTS - systemCachePoints - 1 >= 2 ? 2 : 1;
 }
 

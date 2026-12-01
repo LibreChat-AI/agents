@@ -779,6 +779,17 @@ describe('getBedrockMessageCachePointBudget', () => {
     expect(getBedrockMessageCachePointBudget([])).toBe(2);
   });
 
+  test('counts the checkpoints of every system message', () => {
+    expect(
+      getBedrockMessageCachePointBudget([
+        systemWith(1),
+        new HumanMessage('q'),
+        systemWith(1),
+        new HumanMessage('r'),
+      ])
+    ).toBe(1);
+  });
+
   test('never exceeds four cachePoints with the system and a tool checkpoint', () => {
     for (const systemPoints of [0, 1, 2]) {
       const messages: BaseMessage[] = [
