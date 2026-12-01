@@ -16,6 +16,8 @@ import type {
 import type { RunnableConfig, Runnable } from '@langchain/core/runnables';
 import type { ExactTokenCountCache } from '@/llm/contextPressureMeter';
 import type * as t from '@/types';
+import type { BedrockTailCacheOptions,
+  PromptCacheTtl } from '@/messages/cache';
 import {
   type CallerCapabilityProjection,
   allowsToolCaller,
@@ -41,7 +43,6 @@ import {
   supportsBedrockToolCache,
   cloneMessage,
   getCacheControl,
-  type PromptCacheTtl,
 } from '@/messages/cache';
 import {
   isProgrammaticRunnerAutoBound,
@@ -100,12 +101,14 @@ type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;
 /** Anthropic's limit of cache_control blocks per request. */
 const MAX_PROMPT_CACHE_BREAKPOINTS = 4;
 
-type BedrockTailOptions = Parameters<typeof addBedrockTailCacheControl>[2];
-
 /** The last messages the Bedrock tail marker can land on or be stripped from. */
 const BEDROCK_TAIL_WINDOW = 8;
 
-function hasMarkerBefore(messages: readonly BaseMessage[], end: number): boolean {
+function hasMarkerBefore(
+  messages: readonly BaseMessage[],
+  end: number,
+  markers: readonly string[] = ['cachePoint', 'cache_control']
+): boolean {
   for (let i = 0; i < end; i++) {
     const content = messages[i].content;
     if (!Array.isArray(content)) {
@@ -114,7 +117,7 @@ function hasMarkerBefore(messages: readonly BaseMessage[], end: number): boolean
     for (const block of content) {
       if (
         typeof block === 'object' &&
-        ('cachePoint' in block || 'cache_control' in block)
+        markers.some((marker) => marker in block)
       ) {
         return true;
       }
@@ -126,16 +129,17 @@ function hasMarkerBefore(messages: readonly BaseMessage[], end: number): boolean
 /**
  * `addBedrockTailCacheControl` over the history's last messages only. It rebuilds every message it
  * visits, which costs milliseconds per call on a long conversation, so the older messages are kept
- * as they are when none of them carries a marker. Falls back to the whole history when one does,
- * or when no message in the window can hold the marker, so the result is the same.
+ * as they are, apart from dropping their cache points: the Graph's pass leaves a second one on an
+ * earlier human message, often outside the window. Falls back to the whole history for an
+ * Anthropic marker, or when no message in the window can hold the marker, so the result is the same.
  */
 function addBedrockTailWithinWindow(
   messages: BaseMessage[],
   ttl: PromptCacheTtl | undefined,
-  options: BedrockTailOptions
+  options: BedrockTailCacheOptions
 ): BaseMessage[] {
   const start = messages.length - BEDROCK_TAIL_WINDOW;
-  if (start <= 0 || hasMarkerBefore(messages, start)) {
+  if (start <= 0 || hasMarkerBefore(messages, start, ['cache_control'])) {
     return addBedrockTailCacheControl(messages, ttl, options);
   }
   const window = addBedrockTailCacheControl(
@@ -146,7 +150,7 @@ function addBedrockTailWithinWindow(
   if (!hasMarkerBefore(window, window.length)) {
     return addBedrockTailCacheControl(messages, ttl, options);
   }
-  return [...messages.slice(0, start), ...window];
+  return [...stripBedrockCacheControl(messages.slice(0, start)), ...window];
 }
 
 /** Cache markers already in the body; runs on every cached request, so it counts without copying. */
