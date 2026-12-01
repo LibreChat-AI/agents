@@ -953,6 +953,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
    * the Run ends.
    */
   private directPathTurns: Map<string, number> = new Map();
+  /**
+   * The args a direct call was written with (by the model, or by a hook or
+   * approval edit), before `{{toolNturnM}}` substitution, keyed by the
+   * substituted args object the completion reads. Completions persist the
+   * template so a restored history does not resend the substituted outputs.
+   */
+  private readonly argTemplates = new WeakMap<object, Record<string, unknown>>();
   /** Terminal direct results that must survive a LangGraph replay of the
    * containing ToolNode. Includes the sidecar data the fresh batch needs for
    * hook-context injection and completion-event deduplication. */
@@ -2090,6 +2097,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             call.id,
             resolved as Record<string, unknown>
           );
+          this.argTemplates.set(
+            resolved,
+            this.argTemplates.get(call.args) ??
+              (call.args as Record<string, unknown>)
+          );
         }
       }
       const stepId = this.toolCallStepIds?.get(call.id!);
@@ -2749,6 +2761,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     if (resolvedArgs !== originalResolvedArgs) {
       inputResolution = { resolved: resolvedArgs, unresolved: [] };
     }
+    /** What the call was written as before substitution; see `argTemplates`. */
+    let templateArgs: Record<string, unknown> =
+      resolvedArgs === originalResolvedArgs
+        ? (call.args as Record<string, unknown>)
+        : resolvedArgs;
     let effectiveCall = { ...call, args: resolvedArgs };
     if (
       hasPreHook ||
@@ -2810,10 +2827,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }
 
       if (preResult?.updatedInput != null) {
+        templateArgs = preResult.updatedInput;
         resolvedArgs = resolveDirectArgs(preResult.updatedInput, hookBaseline);
         effectiveCall = { ...call, args: resolvedArgs };
       } else if (preResult != null && reviewedApproval != null) {
         resolvedArgs = reviewedApproval.request.arguments;
+        templateArgs = resolvedArgs;
         inputResolution = { resolved: resolvedArgs, unresolved: [] };
         effectiveCall = { ...call, args: resolvedArgs };
       } else if (referenceView != null) {
@@ -3097,6 +3116,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 effectiveCall.args as Record<string, unknown>
               );
             }
+            templateArgs = updatedInput as Record<string, unknown>;
             effectiveCall = {
               ...call,
               args: resolveDirectArgs(
@@ -3142,6 +3162,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         call.id,
         effectiveCall.args as Record<string, unknown>
       );
+    }
+    if (templateArgs !== effectiveCall.args) {
+      this.argTemplates.set(effectiveCall.args, templateArgs);
     }
 
     const output = await this.runTool(effectiveCall, replayConfig, {
@@ -3661,6 +3684,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
        * `resolved_args` when a placeholder changed it.
        */
       const effectiveArgs = resolvedArgsByCallId?.get(toolCallId) ?? call.args;
+      /** A substituted form with no recorded template (a replayed subagent
+       *  output, a terminal rewrite) persists as it ran, as before. */
+      const template =
+        effectiveArgs === call.args
+          ? call.args
+          : this.argTemplates.get(effectiveArgs);
       /** Authored outcomes apply to failed calls too (“Search failed for…”);
        *  without one, an error call simply stays unlabeled. */
       const outcome = resolveToolOutcome(
@@ -3669,9 +3698,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         { isError: toolMessage.status === 'error' }
       );
       const tool_call: t.ProcessedToolCall = {
-        ...(hasReferencePlaceholder(call.args)
+        ...(template != null && hasReferencePlaceholder(template)
           ? this.buildCompletionArgs(
-            call.args as Record<string, unknown>,
+            template as Record<string, unknown>,
             effectiveArgs as Record<string, unknown>
           )
           : this.buildCompletionArgs(effectiveArgs as Record<string, unknown>)),
@@ -4111,6 +4140,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         nextArgs: Record<string, unknown>
       ): void => {
         if (registry != null) {
+          /** Revalidating the current (already substituted) args is no edit,
+           *  so it keeps the template the model wrote. */
+          const edited = nextArgs !== entry.args;
           const { resolved, unresolved } = referenceView!.resolve(nextArgs, {
             previouslyResolved: referenceBaselines?.get(entry),
             substituteIntentKey: this.toolDeclaresBusinessIntent(
@@ -4122,12 +4154,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             resolved as Record<string, unknown>
           );
           if (entry.call.id != null) {
-            if (hasReferencePlaceholder(nextArgs)) {
+            if (edited && hasReferencePlaceholder(nextArgs)) {
               persistedArgsByCallId.set(
                 entry.call.id,
                 this.coerceEventToolArgs(entry.call.name, nextArgs)
               );
-            } else {
+            } else if (edited) {
               persistedArgsByCallId.delete(entry.call.id);
             }
             if (unresolved.length > 0) {

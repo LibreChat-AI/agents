@@ -951,6 +951,71 @@ describe('ToolNode tool output references', () => {
       expect(stepResolvedArgs[0]).toBeUndefined();
     });
 
+    it('persists the args a PreToolUse hook rewrote, template or not', async () => {
+      const capturedArgs: string[] = [];
+      const t1 = createEchoTool({
+        capturedArgs,
+        outputs: ['STORED', 'second', 'third'],
+      });
+      const completions: { args: string; resolved_args?: string }[] = [];
+      jest
+        .spyOn(events, 'safeDispatchCustomEvent')
+        .mockImplementation(async (event, data) => {
+          if (event === 'on_run_step_completed') {
+            completions.push(
+              (data as { result: { tool_call: { args: string; resolved_args?: string } } })
+                .result.tool_call
+            );
+          }
+        });
+      const hooks = new HookRegistry();
+      hooks.register('PreToolUse', {
+        hooks: [
+          async (input): Promise<PreToolUseHookOutput> => {
+            if (input.toolUseId === 'h2') {
+              return { updatedInput: { command: 'echo safe-file' } };
+            }
+            if (input.toolUseId === 'h3') {
+              return { updatedInput: { command: 'cat {{tool0turn0}}' } };
+            }
+            return {};
+          },
+        ],
+      });
+      const node = new ToolNode({
+        tools: [t1],
+        toolCallStepIds: new Map([
+          ['h1', 'step_h1'],
+          ['h2', 'step_h2'],
+          ['h3', 'step_h3'],
+        ]),
+        toolOutputReferences: { enabled: true },
+        hookRegistry: hooks,
+      });
+
+      await invokeBatch(node, [{ id: 'h1', name: 'echo', command: 'first' }], 'hook-args');
+      await invokeBatch(
+        node,
+        [{ id: 'h2', name: 'echo', command: 'echo {{tool0turn0}}' }],
+        'hook-args'
+      );
+      await invokeBatch(
+        node,
+        [{ id: 'h3', name: 'echo', command: 'echo {{tool0turn0}}' }],
+        'hook-args'
+      );
+
+      expect(capturedArgs.slice(1)).toEqual(['echo safe-file', 'cat STORED']);
+      /** A rewrite without a placeholder is what ran and what is kept. */
+      expect(JSON.parse(completions[1].args)).toEqual({ command: 'echo safe-file' });
+      expect(completions[1].resolved_args).toBeUndefined();
+      /** A rewrite to another template keeps that template, not the model's. */
+      expect(JSON.parse(completions[2].args)).toEqual({ command: 'cat {{tool0turn0}}' });
+      expect(JSON.parse(completions[2].resolved_args as string)).toEqual({
+        command: 'cat STORED',
+      });
+    });
+
     it('rejects missing refs before a multipart result is produced', async () => {
       const complexTool = tool(
         async () =>
@@ -1607,6 +1672,88 @@ describe('ToolNode tool output references', () => {
       expect(capturedRequests).toHaveLength(1);
       expect(capturedRequests[0].args).toEqual({
         command: 'rewritten STORED',
+      });
+    });
+    it('keeps the template when an observing PreToolUse hook makes no edit', async () => {
+      const hooks = new HookRegistry();
+      hooks.register('PreToolUse', {
+        hooks: [async (): Promise<PreToolUseHookOutput> => ({})],
+      });
+      const node = new ToolNode({
+        tools: [createSchemaStub('echo')],
+        eventDrivenMode: true,
+        agentId: 'agent-x',
+        toolCallStepIds: new Map([
+          ['ec1', 'step_ec1'],
+          ['ec2', 'step_ec2'],
+        ]),
+        toolOutputReferences: { enabled: true },
+        hookRegistry: hooks,
+      });
+
+      mockEventDispatch([
+        { toolCallId: 'ec1', content: 'STORED', status: 'success' },
+      ]);
+      await node.invoke(
+        {
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [{ id: 'ec1', name: 'echo', args: { command: 'a' } }],
+            }),
+          ],
+        },
+        { configurable: { run_id: 'run-observe' } }
+      );
+
+      jest.restoreAllMocks();
+      const capturedRequests: t.ToolCallRequest[] = [];
+      const completions: { args: string; resolved_args?: string }[] = [];
+      jest
+        .spyOn(events, 'safeDispatchCustomEvent')
+        .mockImplementation(async (event, data) => {
+          if (event === 'on_run_step_completed') {
+            completions.push(
+              (data as { result: { tool_call: { args: string; resolved_args?: string } } })
+                .result.tool_call
+            );
+            return;
+          }
+          if (event !== 'on_tool_execute') {
+            return;
+          }
+          const batch = data as t.ToolExecuteBatchRequest;
+          capturedRequests.push(...batch.toolCalls);
+          batch.resolve([
+            { toolCallId: 'ec2', content: 'done', status: 'success' },
+          ]);
+        });
+
+      await node.invoke(
+        {
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [
+                {
+                  id: 'ec2',
+                  name: 'echo',
+                  args: { command: 'see {{tool0turn0}}' },
+                },
+              ],
+            }),
+          ],
+        },
+        { configurable: { run_id: 'run-observe' } }
+      );
+
+      expect(capturedRequests[0].args).toEqual({ command: 'see STORED' });
+      expect(completions).toHaveLength(1);
+      expect(JSON.parse(completions[0].args)).toEqual({
+        command: 'see {{tool0turn0}}',
+      });
+      expect(JSON.parse(completions[0].resolved_args as string)).toEqual({
+        command: 'see STORED',
       });
     });
   });
