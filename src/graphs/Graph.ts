@@ -67,6 +67,7 @@ import {
   addTailCacheControl,
   resolvePromptCacheTtl,
   resolveBedrockPromptCacheTtl,
+  isNovaModelId,
   isSyntheticProviderContextMessage,
   compactSyntheticProviderContextMessage,
   getMessageId,
@@ -4217,7 +4218,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                 resolveBedrockPromptCacheTtl(
                   options.promptCacheTtl,
                   options.model
-                )
+                ),
+                { excludeToolTurns: isNovaModelId(options.model) }
               )
             )
             : candidate;

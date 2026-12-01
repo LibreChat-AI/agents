@@ -22,6 +22,7 @@ import {
   addBedrockTailCacheControl,
   resolvePromptCacheTtl,
   resolveBedrockPromptCacheTtl,
+  isNovaModelId,
   type PromptCacheTtl,
 } from '@/messages/cache';
 import {
@@ -2441,7 +2442,8 @@ export function applySummarizationHistoryCache(params: {
   if (params.provider === Providers.BEDROCK) {
     return addBedrockTailCacheControl(
       [...params.messages],
-      resolveBedrockPromptCacheTtl(params.promptCacheTtl, params.bedrockModelId)
+      resolveBedrockPromptCacheTtl(params.promptCacheTtl, params.bedrockModelId),
+      { excludeToolTurns: isNovaModelId(params.bedrockModelId) }
     );
   }
   if (
