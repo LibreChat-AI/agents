@@ -178,6 +178,81 @@ describe('CohereReranker', () => {
       );
       expect(spies.error).not.toHaveBeenCalled();
     });
+
+    const expectRequestedModel = async (
+      reranker: CohereReranker,
+      model: string
+    ): Promise<void> => {
+      spyOnLogger();
+      const postSpy = jest.spyOn(axios, 'post').mockResolvedValueOnce({
+        data: { results: [{ index: 0, relevance_score: 0.9 }] },
+      });
+      await reranker.rerank('query', ['a'], 1);
+      expect(postSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ model }),
+        expect.anything()
+      );
+    };
+
+    const withModelEnv = async (
+      value: string,
+      run: () => Promise<void>
+    ): Promise<void> => {
+      const originalEnv = process.env.COHERE_RERANKER_MODEL;
+      process.env.COHERE_RERANKER_MODEL = value;
+      try {
+        await run();
+      } finally {
+        if (typeof originalEnv === 'string') {
+          process.env.COHERE_RERANKER_MODEL = originalEnv;
+        } else {
+          delete process.env.COHERE_RERANKER_MODEL;
+        }
+      }
+    };
+
+    it('should request rerank-v3.5 when no model is configured', async () => {
+      const reranker = new CohereReranker({
+        apiKey: 'test-key',
+        logger: mockLogger,
+      });
+
+      await expectRequestedModel(reranker, 'rerank-v3.5');
+    });
+
+    it('should request the configured model', async () => {
+      const reranker = new CohereReranker({
+        apiKey: 'test-key',
+        model: 'rerank-v5.0-pro',
+        logger: mockLogger,
+      });
+
+      await expectRequestedModel(reranker, 'rerank-v5.0-pro');
+    });
+
+    it('should use environment variable COHERE_RERANKER_MODEL when available', async () => {
+      await withModelEnv('rerank-v5.0-fast', async () => {
+        const reranker = new CohereReranker({
+          apiKey: 'test-key',
+          logger: mockLogger,
+        });
+
+        await expectRequestedModel(reranker, 'rerank-v5.0-fast');
+      });
+    });
+
+    it('should prioritize an explicit model over the environment variable', async () => {
+      await withModelEnv('rerank-v5.0-fast', async () => {
+        const reranker = new CohereReranker({
+          apiKey: 'test-key',
+          model: 'rerank-v5.0-pro',
+          logger: mockLogger,
+        });
+
+        await expectRequestedModel(reranker, 'rerank-v5.0-pro');
+      });
+    });
   });
 });
 
@@ -208,5 +283,29 @@ describe('createReranker', () => {
       throw new Error('Expected createReranker to return a CohereReranker.');
     }
     expect(getApiUrl(reranker)).toBe('https://api.cohere.com/v2/rerank');
+  });
+
+  it('should pass cohereRerankerModel through to the rerank request', async () => {
+    const reranker = createReranker({
+      rerankerType: 'cohere',
+      cohereApiKey: 'test-key',
+      cohereRerankerModel: 'rerank-v5.0-pro',
+      logger: createDefaultLogger(),
+    });
+    if (!(reranker instanceof CohereReranker)) {
+      throw new Error('Expected createReranker to return a CohereReranker.');
+    }
+    const postSpy = jest.spyOn(axios, 'post').mockResolvedValueOnce({
+      data: { results: [{ index: 0, relevance_score: 0.9 }] },
+    });
+
+    await reranker.rerank('query', ['a'], 1);
+
+    expect(postSpy).toHaveBeenCalledWith(
+      'https://api.cohere.com/v2/rerank',
+      expect.objectContaining({ model: 'rerank-v5.0-pro' }),
+      expect.anything()
+    );
+    postSpy.mockRestore();
   });
 });
