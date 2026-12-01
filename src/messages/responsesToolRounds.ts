@@ -237,24 +237,16 @@ function withProviderOutput(
  * Replays provider output only to the origin that produced it, and never
  * under ZDR (LangChain rebuilds those items without ids). A tool call message
  * left without output drops its empty text so no empty assistant message is
- * sent.
+ * sent. Applied per assistant message inside the request's existing
+ * projection pass; returns the message itself when nothing changes.
  */
-export function gateResponsesProviderOutput(
-  messages: BaseMessage[],
+export function createResponsesOutputGate(
   origin: string,
   zdrEnabled: boolean,
   nowSeconds: number
-): BaseMessage[] {
-  let gated: BaseMessage[] | undefined;
-  for (let index = 0; index < messages.length; index++) {
-    const message = messages[index];
-    const next = gateMessage(message, origin, zdrEnabled, nowSeconds);
-    if (next !== message) {
-      gated ??= [...messages];
-      gated[index] = next;
-    }
-  }
-  return gated ?? messages;
+): (message: AIMessage) => AIMessage {
+  return (message) =>
+    gateMessage(message, origin, zdrEnabled, nowSeconds) as AIMessage;
 }
 
 function gateMessage(

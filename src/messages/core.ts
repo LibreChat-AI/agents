@@ -2120,7 +2120,8 @@ function projectOpenAIToolMessageContentInternal(
   messages: BaseMessage[],
   maxChars: number,
   nativeResponsesProjection: boolean,
-  cacheControlledTextProjection: CacheControlledTextProjection
+  cacheControlledTextProjection: CacheControlledTextProjection,
+  projectAssistant?: (message: AIMessage) => AIMessage
 ): BaseMessage[] {
   const pendingComputerCallIds: string[] = [];
   const seenComputerCallIds = new Set<string>();
@@ -2142,6 +2143,12 @@ function projectOpenAIToolMessageContentInternal(
           projected ??= [...messages];
           projected[i] = replaySafeMessage;
           assistantMessage = replaySafeMessage;
+        }
+        const extraProjected = projectAssistant?.(assistantMessage);
+        if (extraProjected != null && extraProjected !== assistantMessage) {
+          projected ??= [...messages];
+          projected[i] = extraProjected;
+          assistantMessage = extraProjected;
         }
       }
       const parsedComputerCallIds = new Set<string>();
@@ -2328,16 +2335,22 @@ export function projectOpenRouterToolMessageContent(
   );
 }
 
-/** Projects Responses tool content and collapses parsed/raw computer-call mirrors. */
+/**
+ * Projects Responses tool content and collapses parsed/raw computer-call
+ * mirrors. `projectAssistant` rewrites each assistant message in the same
+ * pass, so a caller's own per-message projection costs no second walk.
+ */
 export function projectOpenAIResponsesToolMessageContent(
   messages: BaseMessage[],
-  maxChars = HARD_MAX_TOOL_RESULT_CHARS
+  maxChars = HARD_MAX_TOOL_RESULT_CHARS,
+  projectAssistant?: (message: AIMessage) => AIMessage
 ): BaseMessage[] {
   return projectOpenAIToolMessageContentInternal(
     messages,
     maxChars,
     true,
-    'text'
+    'text',
+    projectAssistant
   );
 }
 

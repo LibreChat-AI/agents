@@ -68,7 +68,7 @@ import {
 } from './typedContent';
 import {
   getResponsesReplayOrigin,
-  gateResponsesProviderOutput,
+  createResponsesOutputGate,
   OPENAI_RESPONSES_ORIGIN_KEY,
 } from '@/messages/responsesToolRounds';
 import { registerProviderTextChunkConstructor } from '@/llm/providerTextChunk';
@@ -239,28 +239,32 @@ function projectOpenAIResponsesProviderMessages(
   messages: BaseMessage[],
   target: ResponsesReplayTarget
 ): BaseMessage[] {
-  return gateResponsesProviderOutput(
-    projectOpenAIResponsesToolMessageContent(
-      stripAnthropicCacheControl(
-        stripBedrockCacheControl(projectToolStreamContentForProvider(messages))
-      )
+  return projectOpenAIResponsesToolMessageContent(
+    stripAnthropicCacheControl(
+      stripBedrockCacheControl(projectToolStreamContentForProvider(messages))
     ),
-    target.replayOrigin,
-    target.zdrEnabled === true,
-    Math.floor(Date.now() / 1000)
+    undefined,
+    createResponsesOutputGate(
+      target.replayOrigin,
+      target.zdrEnabled === true,
+      Math.floor(Date.now() / 1000)
+    )
   );
 }
 
-/** Marks a finished response's output with the origin that produced it. */
+/**
+ * Marks a finished response's output with the origin that produced it. The
+ * origin is a digest, so it is read only for the chunk that carries output.
+ */
 function stampResponsesReplayOrigin(
   message: BaseMessage,
-  replayOrigin: string
+  target: ResponsesStreamTarget
 ): void {
   const metadata = (message as AIMessage).response_metadata;
   if (!Array.isArray(metadata.output)) {
     return;
   }
-  metadata[OPENAI_RESPONSES_ORIGIN_KEY] = replayOrigin;
+  metadata[OPENAI_RESPONSES_ORIGIN_KEY] = target.replayOrigin;
 }
 
 type ResponsesRequest =
@@ -1256,7 +1260,7 @@ async function* convertLibreChatResponsesStream(
       remapResponsesTextBlockIndex(chunk, event, responsesTextBlockIndices);
       attachResponsesReplayPosition(chunk, event, seenReplayPositions);
       attachCacheWriteUsage(chunk.message);
-      stampResponsesReplayOrigin(chunk.message, target.replayOrigin);
+      stampResponsesReplayOrigin(chunk.message, target);
       await runManager?.handleLLMNewToken(
         chunk.text || '',
         {
@@ -2580,7 +2584,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
     );
     for (const generation of result.generations) {
       attachCacheWriteUsage(generation.message);
-      stampResponsesReplayOrigin(generation.message, this.replayOrigin);
+      stampResponsesReplayOrigin(generation.message, this);
     }
     return result;
   }
@@ -2887,7 +2891,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
     );
     for (const generation of result.generations) {
       attachCacheWriteUsage(generation.message);
-      stampResponsesReplayOrigin(generation.message, this.replayOrigin);
+      stampResponsesReplayOrigin(generation.message, this);
     }
     return result;
   }

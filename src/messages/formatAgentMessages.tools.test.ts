@@ -1,7 +1,7 @@
 import {
   sliceResponsesToolRound,
   OPENAI_RESPONSES_ORIGIN_KEY,
-  gateResponsesProviderOutput,
+  createResponsesOutputGate,
 } from './responsesToolRounds';
 import { HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
 import type { TPayload } from '@/types';
@@ -1044,12 +1044,11 @@ describe('formatAgentMessages with tools parameter', () => {
       message: AIMessage,
       options: { origin?: string; zdr?: boolean; at?: number } = {}
     ): AIMessage =>
-      gateResponsesProviderOutput(
-        [message],
+      createResponsesOutputGate(
         options.origin ?? 'origin-a',
         options.zdr ?? false,
         options.at ?? now
-      )[0] as AIMessage;
+      )(message);
     const outputIds = (message: AIMessage): unknown =>
       (message.response_metadata.output as Array<{ id: string }> | undefined)?.map(
         (item) => item.id

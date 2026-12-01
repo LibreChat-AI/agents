@@ -1560,8 +1560,8 @@ function formatAssistantMessage(
     formattedMessages.push(formattedMessage);
   };
   const finalizeFormattedMessages = (): typeof formattedMessages => {
-    for (const [roundMessage, items] of providerRoundItems) {
-      if (items.some((item) => item != null)) {
+    if (providerRoundItems != null) {
+      for (const [roundMessage, items] of providerRoundItems) {
         restoreResponsesToolRound(roundMessage, items);
       }
     }
@@ -1628,15 +1628,17 @@ function formatAssistantMessage(
     );
   };
   let lastAIMessage: RoleBearingMessage<AIMessage> | null = null;
-  /** Stored provider items per restored message, one entry per tool call. */
-  const providerRoundItems = new Map<
-    AIMessage,
-    Array<ToolCallPart['providerItems']>
-  >();
-  /** Tool round the last attached call belonged to (`ToolCallPart.roundId`). */
-  let lastRound:
-    | { message: RoleBearingMessage<AIMessage>; roundId?: string }
+  /**
+   * Stored provider items per restored message, one entry per call that
+   * carries them; created only when one does. A message with a call missing
+   * its items ends up with fewer entries than calls and restores none.
+   */
+  let providerRoundItems:
+    | Map<AIMessage, Array<ToolCallPart['providerItems']>>
     | undefined;
+  /** Message and round id (`ToolCallPart.roundId`) of the last attached call. */
+  let lastRoundMessage: RoleBearingMessage<AIMessage> | undefined;
+  let lastRoundId: string | undefined;
   let hasReasoning = false;
   let pendingReasoningContent = '';
   let pendingReasoningSourcePartIndices: number[] = [];
@@ -1941,6 +1943,8 @@ function formatAssistantMessage(
           resolved_args: _resolvedArgs,
           output,
           outputFormat,
+          roundId,
+          providerItems,
           args: _args,
           ..._tool_call
         } = part.tool_call as ToolCallPart;
@@ -1999,13 +2003,11 @@ function formatAssistantMessage(
           continue;
         }
 
-        const roundId = (part.tool_call as ToolCallPart).roundId;
         const startsRound =
           lastAIMessage == null ||
           (roundId == null
             ? currentContent.length > 0
-            : lastRound?.message === lastAIMessage &&
-              lastRound.roundId !== roundId);
+            : lastRoundMessage === lastAIMessage && lastRoundId !== roundId);
         if (startsRound && currentContent.length > 0) {
           appendCurrentContentProvenance(sourcePartIndices, 'model');
           let roundText = currentContent
@@ -2053,18 +2055,23 @@ function formatAssistantMessage(
         }
 
         tool_call.args = args;
-        delete tool_call.roundId;
-        lastRound = { message: lastAIMessage, roundId };
-        const roundItems = providerRoundItems.get(lastAIMessage) ?? [];
-        roundItems.push(
-          alignProviderItemsWithCall(tool_call.providerItems, {
-            id: tool_call.id ?? '',
-            name: tool_call.name ?? '',
-            args: argsParsed ? args : undefined,
-          })
-        );
-        providerRoundItems.set(lastAIMessage, roundItems);
-        delete tool_call.providerItems;
+        lastRoundMessage = lastAIMessage;
+        lastRoundId = roundId;
+        if (providerItems != null) {
+          providerRoundItems ??= new Map();
+          let roundItems = providerRoundItems.get(lastAIMessage);
+          if (roundItems == null) {
+            roundItems = [];
+            providerRoundItems.set(lastAIMessage, roundItems);
+          }
+          roundItems.push(
+            alignProviderItemsWithCall(providerItems, {
+              id: tool_call.id ?? '',
+              name: tool_call.name ?? '',
+              args: argsParsed ? args : undefined,
+            })
+          );
+        }
         if (
           compactionSemanticIndex != null &&
           semanticSourceMessageId != null &&
