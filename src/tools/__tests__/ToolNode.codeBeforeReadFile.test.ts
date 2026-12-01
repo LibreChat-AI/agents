@@ -179,6 +179,7 @@ describe('ToolNode — defer read_file after code-writing tools in the same batc
     ];
 
     const node = new ToolNode({
+      tools: [],
       toolDefinitions: new Map(toolDefinitions.map((d) => [d.name, d])),
       toolMap: new Map(),
       eventDrivenMode: true,
@@ -253,4 +254,57 @@ describe('ToolNode — defer read_file after code-writing tools in the same batc
       dispatchSpy.mockRestore();
     }
   });
+
+  it.each([
+    ['approvals are enabled', { humanInTheLoop: { enabled: true } }],
+  ] as const)(
+    'keeps one batch when %s, so a pause cannot make resume run the code twice',
+    async (_label, options) => {
+      const dispatchedBatches: string[][] = [];
+      const node = new ToolNode({
+        tools: [],
+        toolDefinitions: new Map(
+          [Constants.EXECUTE_CODE, 'read_file'].map((name) => [
+            name,
+            { name, description: name, parameters: { type: 'object', properties: {} } },
+          ])
+        ),
+        toolMap: new Map(),
+        eventDrivenMode: true,
+        ...options,
+      });
+      const dispatchSpy = jest
+        .spyOn(events, 'safeDispatchCustomEvent')
+        .mockImplementation(async (eventName, data): Promise<void> => {
+          if (eventName !== GraphEvents.ON_TOOL_EXECUTE) {
+            return;
+          }
+          const batch = data as t.ToolExecuteBatchRequest;
+          dispatchedBatches.push(batch.toolCalls.map((c) => c.name));
+          batch.resolve(
+            batch.toolCalls.map((call) => ({
+              toolCallId: call.id,
+              content: `ran ${call.name}`,
+              status: 'success' as const,
+            }))
+          );
+        });
+      try {
+        await node.invoke({
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [
+                { id: 'call_read', name: 'read_file', args: {} },
+                { id: 'call_exec', name: Constants.EXECUTE_CODE, args: {} },
+              ] as ToolCall[],
+            }),
+          ],
+        });
+        expect(dispatchedBatches).toEqual([['read_file', Constants.EXECUTE_CODE]]);
+      } finally {
+        dispatchSpy.mockRestore();
+      }
+    }
+  );
 });

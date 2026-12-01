@@ -896,7 +896,7 @@ function retainCodeSessionInputs(
   });
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
+/** Tools that can create files a `read_file` in the same batch is about to read. */
 const CODE_WRITING_TOOL_NAMES = new Set<string>([
   Constants.EXECUTE_CODE,
   'bash_tool',
@@ -919,6 +919,7 @@ function hasCodeWriterAndReadFile(calls: ReadonlyArray<ToolCall>): boolean {
   return false;
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private toolMap: Map<string, StructuredToolInterface | RunnableToolLike>;
   private loadRuntimeTools?: t.ToolRefGenerator;
@@ -1827,6 +1828,25 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       );
     }
     return tool.invoke(invokeParams, runtime);
+  }
+
+  /**
+   * Whether a batch may run its code tools before its `read_file` calls, in two phases. Never when
+   * an approval could pause between the phases: LangGraph re-runs the whole node on resume and
+   * would execute the code again. Nor when result-altering hooks see the batch as one unit.
+   */
+  private canDeferReadFile(
+    calls: ReadonlyArray<ToolCall>,
+    config: RunnableConfig
+  ): boolean {
+    if (!hasCodeWriterAndReadFile(calls)) {
+      return false;
+    }
+    const runId = (config.configurable?.run_id as string | undefined) ?? '';
+    return (
+      this.humanInTheLoop?.enabled !== true &&
+      this.hookRegistry?.hasResultAlteringHooks(runId) !== true
+    );
   }
 
   /** Only Graph's built-in subagent binding is allowed to call this seam. */
@@ -5541,7 +5561,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       positions: number[]
     ): Promise<(BaseMessage | Command)[]> => {
       const groupCalls = positions.map((pos) => directCalls[pos]);
-      if (!hasCodeWriterAndReadFile(groupCalls)) {
+      if (!this.canDeferReadFile(groupCalls, config)) {
         const results = await Promise.allSettled(
           positions.map((pos) => runOne(directCalls[pos], pos))
         );
@@ -5727,7 +5747,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     input: any,
     batchContext: DispatchBatchContext = {}
   ): Promise<T> {
-    if (hasCodeWriterAndReadFile(toolCalls)) {
+    if (this.canDeferReadFile(toolCalls, config)) {
       const primaryIndices: number[] = [];
       const readFileIndices: number[] = [];
       for (let i = 0; i < toolCalls.length; i++) {
