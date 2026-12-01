@@ -263,27 +263,12 @@ function createBashExecutionTool(
       void _baseUrl;
       void _workspaceId;
       void _workspaceInstanceId;
-      /* Drop any model-supplied `runtime_session_hint` from the raw args: the
-       * hint must only come from ToolNode's injected `_runtime_session_hint`
-       * (below), never from the tool call itself. */
-      /* `intent` is a UI display label — never part of the wire body. */
-      const {
-        command: rawCommand,
-        intent: _ignoredIntent,
-        runtime_session_hint: _ignoredModelHint,
-        workspace_instance_id: _ignoredModelWorkspaceInstanceId,
-        args,
-        ...rest
-      } = rawInput as {
+      /* JSON-schema tools pass undeclared keys through: read only the declared
+       * fields so nothing else from the tool call reaches the wire body. */
+      const { command: rawCommand, args } = rawInput as {
         command: string;
-        intent?: unknown;
-        runtime_session_hint?: unknown;
-        workspace_instance_id?: unknown;
         args?: string[];
       };
-      void _ignoredModelHint;
-      void _ignoredModelWorkspaceInstanceId;
-      void _ignoredIntent;
       const command = hasWorkspace
         ? commandWithArguments(rawCommand, args)
         : rawCommand;
@@ -299,7 +284,6 @@ function createBashExecutionTool(
         code: hasWorkspace ? prepareBashProgrammaticCode(command) : command,
         ...(hasWorkspace ? { tools: [] } : {}),
         ...(!hasWorkspace && args != null ? { args } : {}),
-        ...rest,
         ...executionParams,
         ...(workspaceInstanceId != null && workspaceInstanceId !== ''
           ? { workspace_instance_id: workspaceInstanceId }
