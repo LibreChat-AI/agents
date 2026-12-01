@@ -2977,6 +2977,9 @@ export function createContentAggregator(): t.ContentAggregatorResult {
               id: toolCallId,
               auth: runStepDelta.delta.auth,
               expires_at: runStepDelta.delta.expires_at,
+              /** A call first seen as a nameless chunk opens an empty step,
+               *  so this delta, not `ON_RUN_STEP`, creates its part. */
+              ...(runStep.roundId != null && { roundId: runStep.roundId }),
             },
           };
 
@@ -3028,9 +3031,14 @@ export function createContentAggregator(): t.ContentAggregatorResult {
         if (runStep != null) {
           setContentMeta(contentIndex, runStep);
         }
+        const toolCall = (result as t.ToolEndEvent).tool_call;
         const contentPart: t.MessageContentComplex = {
           type: ContentTypes.TOOL_CALL,
-          tool_call: (result as t.ToolEndEvent).tool_call,
+          tool_call:
+            runStep?.roundId != null &&
+            (toolCall as t.ToolCallPart).roundId == null
+              ? { ...toolCall, roundId: runStep.roundId }
+              : toolCall,
         };
         updateContent(contentIndex, contentPart, true);
       }

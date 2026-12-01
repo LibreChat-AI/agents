@@ -973,6 +973,100 @@ describe('ContentAggregator physical content indices', () => {
   });
 });
 
+describe('ContentAggregator tool round ids', () => {
+  const emptyToolStep = (id: string, roundId: string): t.RunStep => ({
+    id,
+    stepIndex: 0,
+    type: StepTypes.TOOL_CALLS,
+    index: 0,
+    roundId,
+    stepDetails: { type: StepTypes.TOOL_CALLS, tool_calls: [] },
+    usage: null,
+  });
+  const roundIds = (
+    contentParts: Array<t.MessageContentComplex | undefined>
+  ): Array<string | undefined> =>
+    contentParts.map(
+      (part) =>
+        (part as { tool_call?: t.ToolCallPart } | undefined)?.tool_call?.roundId
+    );
+
+  it('keeps the round id of a call whose first chunk was nameless', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: emptyToolStep('step_nameless', 'round_1'),
+    });
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_DELTA,
+      data: {
+        id: 'step_nameless',
+        delta: {
+          type: StepTypes.TOOL_CALLS,
+          tool_calls: [{ index: 0, args: '{"ledger":' }],
+        },
+      } as t.RunStepDeltaEvent,
+    });
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_DELTA,
+      data: {
+        id: 'step_nameless',
+        delta: {
+          type: StepTypes.TOOL_CALLS,
+          tool_calls: [
+            { index: 0, id: 'call_nameless', name: 'lookup', args: '1}' },
+          ],
+        },
+      } as t.RunStepDeltaEvent,
+    });
+    expect(roundIds(contentParts)).toEqual(['round_1']);
+
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_COMPLETED,
+      data: {
+        result: {
+          id: 'step_nameless',
+          index: 0,
+          type: 'tool_call',
+          tool_call: {
+            id: 'call_nameless',
+            name: 'lookup',
+            args: { ledger: 1 },
+            output: 'shelf 7',
+          },
+        } as t.ToolEndEvent,
+      },
+    });
+    expect(contentParts).toHaveLength(1);
+    expect(roundIds(contentParts)).toEqual(['round_1']);
+  });
+
+  it('keeps the round id of a call first created by its completion', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: emptyToolStep('step_completion_only', 'round_2'),
+    });
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_COMPLETED,
+      data: {
+        result: {
+          id: 'step_completion_only',
+          index: 0,
+          type: 'tool_call',
+          tool_call: {
+            id: 'call_completion_only',
+            name: 'lookup',
+            args: {},
+            output: 'shelf 3',
+          },
+        } as t.ToolEndEvent,
+      },
+    });
+    expect(roundIds(contentParts)).toEqual(['round_2']);
+  });
+});
+
 describe('ContentAggregator provider-specific parts', () => {
   it('should preserve Gemini server-side tool content blocks', () => {
     const { contentParts, aggregateContent } = createContentAggregator();
