@@ -18,7 +18,11 @@ import {
   projectOpenRouterToolMessageContent,
   projectComputerCallOutputsToText,
 } from './core';
-import { addTailCacheControl, addBedrockTailCacheControl } from './cache';
+import {
+  addTailCacheControl,
+  addBedrockTailCacheControl,
+  isNovaModelId,
+} from './cache';
 import { convertToConverseMessages } from '@/llm/bedrock/utils';
 import { toLangChainContent } from './langchain';
 
@@ -386,6 +390,61 @@ function countCachePoints(
   }
   return count;
 }
+
+describe('addBedrockTailCacheControl for Amazon Nova (excludeToolTurns)', () => {
+  const toolTurn = (): BaseMessage[] => [
+    new HumanMessage('Run the tool'),
+    new AIMessage({
+      content: 'Calling it',
+      tool_calls: [{ id: 't1', name: 'search', args: {} }],
+    }),
+    new ToolMessage({ tool_call_id: 't1', content: 'result body' }),
+  ];
+
+  test('moves the cachePoint back to the last turn without a tool block', () => {
+    const result = addBedrockTailCacheControl(toolTurn(), undefined, {
+      excludeToolTurns: true,
+    });
+
+    expect(countCachePoints(result)).toBe(1);
+    expect(blocksOf(result[0])).toEqual([
+      { type: 'text', text: 'Run the tool' },
+      { cachePoint: { type: 'default' } },
+    ]);
+    expect(countCachePoints([result[1], result[2]])).toBe(0);
+  });
+
+  test('never puts a cachePoint next to toolResult or toolUse in the Converse payload', () => {
+    const cached = addBedrockTailCacheControl(toolTurn(), undefined, {
+      excludeToolTurns: true,
+    });
+    const converse = convertToConverseMessages(cached).converseMessages;
+
+    for (const message of converse) {
+      const content = (message.content ?? []) as unknown as Array<
+        Record<string, unknown>
+      >;
+      const hasToolBlock = content.some(
+        (block) => 'toolResult' in block || 'toolUse' in block
+      );
+      const hasCachePoint = content.some((block) => 'cachePoint' in block);
+      expect(hasToolBlock && hasCachePoint).toBe(false);
+    }
+  });
+
+  test.each([
+    ['amazon.nova-lite-v1:0', true],
+    ['us.amazon.nova-pro-v1:0', true],
+    [
+      'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-micro-v1:0',
+      true,
+    ],
+    ['anthropic.claude-sonnet-4-5-20250929-v1:0', false],
+    [undefined, false],
+  ])('isNovaModelId(%s) is %s', (modelId, expected) => {
+    expect(isNovaModelId(modelId)).toBe(expected);
+  });
+});
 
 describe('addBedrockTailCacheControl (single tail cachePoint)', () => {
   test('inserts exactly one cachePoint after the last text block of the tail', () => {

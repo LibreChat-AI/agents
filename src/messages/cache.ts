@@ -956,6 +956,42 @@ export function addBedrockCacheControl<
 }
 
 /**
+ * Whether a Bedrock model id names Amazon Nova (including regional and ARN inference profiles).
+ * Nova rejects a cache point in a message that holds a `toolResult` or `toolUse` block.
+ */
+export function isNovaModelId(modelId: string | undefined): boolean {
+  return modelId?.toLowerCase().includes('amazon.nova') === true;
+}
+
+/** Whether a message is a tool result or carries tool calls, in LangChain or serialized form. */
+function isBedrockToolTurn(
+  message: MessageWithContent,
+  messageType: string | undefined,
+  messageRole: string | undefined
+): boolean {
+  if (messageType === 'tool' || messageRole === 'tool') {
+    return true;
+  }
+  const toolCalls = (message as { tool_calls?: unknown }).tool_calls;
+  if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+    return true;
+  }
+  const content = message.content;
+  return (
+    Array.isArray(content) &&
+    content.some((block) => {
+      const type = (block as { type?: unknown }).type;
+      return (
+        type === 'tool_use' ||
+        type === 'tool_result' ||
+        'toolUse' in (block as object) ||
+        'toolResult' in (block as object)
+      );
+    })
+  );
+}
+
+/**
  * Bedrock Converse API: single tail cache breakpoint (default strategy).
  *
  * The Bedrock counterpart of {@link addTailCacheControl}. Strips ALL existing
@@ -974,7 +1010,11 @@ export function addBedrockCacheControl<
  */
 export function addBedrockTailCacheControl<
   T extends MessageWithContent & { getType?: () => string; role?: string },
->(messages: T[], ttl?: PromptCacheTtl): T[] {
+>(
+  messages: T[],
+  ttl?: PromptCacheTtl,
+  options: { excludeToolTurns?: boolean } = {}
+): T[] {
   if (!Array.isArray(messages) || messages.length === 0) {
     return messages;
   }
@@ -1011,11 +1051,17 @@ export function addBedrockTailCacheControl<
     const isComputerOutput =
       originalMessage instanceof BaseMessage &&
       hasComputerCallOutputMarker(originalMessage);
+    /** Some models (Amazon Nova) reject a cache point in a message holding a tool result or
+     *  tool call, so the tail moves back to the last turn without one. */
+    const isExcludedToolTurn =
+      options.excludeToolTurns === true &&
+      isBedrockToolTurn(originalMessage, messageType, messageRole);
     const canPlaceCachePoint =
       !cachePointPlaced &&
       !isEmptyString &&
       !isSyntheticMetaMessage(originalMessage) &&
       !isComputerOutput &&
+      !isExcludedToolTurn &&
       (typeof content === 'string' || hasArrayContent);
 
     if (!canPlaceCachePoint && !hasArrayContent && !hasSerializationProps) {

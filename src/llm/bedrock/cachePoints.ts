@@ -6,6 +6,7 @@ import type {
 } from '@langchain/aws';
 import type * as Bedrock from '@aws-sdk/client-bedrock-runtime';
 import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/message_inputs';
+import { isNovaModelId } from '@/messages/cache';
 
 function isConverseCachePoint(block: unknown): boolean {
   return Boolean(
@@ -47,7 +48,7 @@ export function applyCachePointsToConversePayload(fields: {
     return;
   }
 
-  const isNovaModel = modelId.toLowerCase().includes('amazon.nova');
+  const isNovaModel = isNovaModelId(modelId);
   const cacheBlock = createConverseCachePointBlock(cacheControl, isNovaModel);
 
   if (
