@@ -1833,7 +1833,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   /**
    * Whether a batch may run its code tools before its `read_file` calls, in two phases. Never when
    * an approval could pause between the phases: LangGraph re-runs the whole node on resume and
-   * would execute the code again. Nor when result-altering hooks see the batch as one unit.
+   * would execute the code again. Nor when result-altering or `PostToolBatch` hooks expect the
+   * batch as one unit: each dispatch fires batch hooks on its own partial set.
    */
   private canDeferReadFile(
     calls: ReadonlyArray<ToolCall>,
@@ -1845,7 +1846,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const runId = (config.configurable?.run_id as string | undefined) ?? '';
     return (
       this.humanInTheLoop?.enabled !== true &&
-      this.hookRegistry?.hasResultAlteringHooks(runId) !== true
+      this.hookRegistry?.hasResultAlteringHooks(runId) !== true &&
+      this.hookRegistry?.hasHookFor('PostToolBatch', runId) !== true
     );
   }
 
@@ -5557,63 +5559,56 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       return restoreResult(call, result);
     };
 
+    /** Runs positions concurrently and returns their outputs in order, preferring a real failure
+     *  over a graph interrupt when both are rejected. */
+    const settle = async (
+      positions: number[]
+    ): Promise<(BaseMessage | Command)[]> => {
+      const results = await Promise.allSettled(
+        positions.map((pos) => runOne(directCalls[pos], pos))
+      );
+      this.throwIfBreakerTripped(config);
+      const failed =
+        results.find(
+          (result) =>
+            result.status === 'rejected' && !isGraphInterrupt(result.reason)
+        ) ?? results.find((result) => result.status === 'rejected');
+      if (failed?.status === 'rejected') {
+        throw failed.reason;
+      }
+      return results.map((result) => {
+        if (result.status === 'rejected') {
+          throw result.reason;
+        }
+        return result.value.output;
+      });
+    };
+
+    /** Runs a group, with code tools before `read_file` when {@link canDeferReadFile} allows it. */
     const runPositionsGroup = async (
       positions: number[]
     ): Promise<(BaseMessage | Command)[]> => {
       const groupCalls = positions.map((pos) => directCalls[pos]);
       if (!this.canDeferReadFile(groupCalls, config)) {
-        const results = await Promise.allSettled(
-          positions.map((pos) => runOne(directCalls[pos], pos))
-        );
-        this.throwIfBreakerTripped(config);
-        const failed =
-          results.find(
-            (result) =>
-              result.status === 'rejected' && !isGraphInterrupt(result.reason)
-          ) ?? results.find((result) => result.status === 'rejected');
-        if (failed?.status === 'rejected') {
-          throw failed.reason;
-        }
-        return results.map((result) => {
-          if (result.status === 'rejected') {
-            throw result.reason;
-          }
-          return result.value.output;
-        });
+        return settle(positions);
       }
-
-      const primarySlotIndices: number[] = [];
-      const readFileSlotIndices: number[] = [];
-      for (let slot = 0; slot < positions.length; slot++) {
-        if (directCalls[positions[slot]].name === READ_FILE_TOOL_NAME) {
-          readFileSlotIndices.push(slot);
-        } else {
-          primarySlotIndices.push(slot);
-        }
-      }
-
+      const primarySlots: number[] = [];
+      const readFileSlots: number[] = [];
+      positions.forEach((pos, slot) => {
+        (directCalls[pos].name === READ_FILE_TOOL_NAME
+          ? readFileSlots
+          : primarySlots
+        ).push(slot);
+      });
       const groupOutputs: (BaseMessage | Command)[] = new Array(
         positions.length
       );
-      for (const phaseSlots of [primarySlotIndices, readFileSlotIndices]) {
-        const results = await Promise.allSettled(
-          phaseSlots.map((slot) => runOne(directCalls[positions[slot]], positions[slot]))
+      for (const phaseSlots of [primarySlots, readFileSlots]) {
+        const phaseOutputs = await settle(
+          phaseSlots.map((slot) => positions[slot])
         );
-        this.throwIfBreakerTripped(config);
-        const failed =
-          results.find(
-            (result) =>
-              result.status === 'rejected' && !isGraphInterrupt(result.reason)
-          ) ?? results.find((result) => result.status === 'rejected');
-        if (failed?.status === 'rejected') {
-          throw failed.reason;
-        }
         phaseSlots.forEach((slot, k) => {
-          const result = results[k];
-          if (result.status === 'rejected') {
-            throw result.reason;
-          }
-          groupOutputs[slot] = result.value.output;
+          groupOutputs[slot] = phaseOutputs[k];
         });
       }
       return groupOutputs;

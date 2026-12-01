@@ -4,6 +4,7 @@ import { AIMessage, ToolMessage } from '@langchain/core/messages';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type * as t from '@/types';
 import * as events from '@/utils/events';
+import { HookRegistry } from '@/hooks';
 import { ToolNode } from '@/tools/ToolNode';
 import { Constants, GraphEvents } from '@/common';
 
@@ -255,10 +256,17 @@ describe('ToolNode — defer read_file after code-writing tools in the same batc
     }
   });
 
+  const batchHookRegistry = (): HookRegistry => {
+    const registry = new HookRegistry();
+    registry.register('PostToolBatch', { hooks: [async () => ({})] });
+    return registry;
+  };
+
   it.each([
-    ['approvals are enabled', { humanInTheLoop: { enabled: true } }],
+    ['approvals are enabled', () => ({ humanInTheLoop: { enabled: true } })],
+    ['a PostToolBatch hook expects the whole batch', () => ({ hookRegistry: batchHookRegistry() })],
   ] as const)(
-    'keeps one batch when %s, so a pause cannot make resume run the code twice',
+    'keeps one batch when %s',
     async (_label, options) => {
       const dispatchedBatches: string[][] = [];
       const node = new ToolNode({
@@ -271,7 +279,7 @@ describe('ToolNode — defer read_file after code-writing tools in the same batc
         ),
         toolMap: new Map(),
         eventDrivenMode: true,
-        ...options,
+        ...options(),
       });
       const dispatchSpy = jest
         .spyOn(events, 'safeDispatchCustomEvent')
