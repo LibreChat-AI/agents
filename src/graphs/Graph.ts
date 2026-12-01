@@ -57,7 +57,6 @@ import {
   sanitizeOrphanToolBlocks,
   extractToolDiscoveries,
   addBedrockTailCacheControl,
-  getBedrockMessageCachePointBudget,
   projectArtifactPayload,
   formatContentStrings,
   cloneMessage,
@@ -4222,7 +4221,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                 ),
                 {
                   excludeToolTurns: isNovaModelId(options.model),
-                  maxCachePoints: getBedrockMessageCachePointBudget(candidate),
+                  maxCachePoints: 2,
                 }
               )
             )

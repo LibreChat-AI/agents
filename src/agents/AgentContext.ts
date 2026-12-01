@@ -106,8 +106,7 @@ const BEDROCK_TAIL_WINDOW = 8;
 
 function hasMarkerBefore(
   messages: readonly BaseMessage[],
-  end: number,
-  markers: readonly string[] = ['cachePoint', 'cache_control']
+  end: number
 ): boolean {
   for (let i = 0; i < end; i++) {
     const content = messages[i].content;
@@ -117,13 +116,45 @@ function hasMarkerBefore(
     for (const block of content) {
       if (
         typeof block === 'object' &&
-        markers.some((marker) => marker in block)
+        ('cachePoint' in block || 'cache_control' in block)
       ) {
         return true;
       }
     }
   }
   return false;
+}
+
+/**
+ * The messages before `end` without their cache points, in one read of their blocks: only a marked
+ * message is cloned, and a system message keeps its checkpoint, as the full pass keeps it.
+ * `undefined` at an Anthropic marker, which only the full pass removes.
+ */
+function stripOlderCachePoints(
+  messages: readonly BaseMessage[],
+  end: number
+): BaseMessage[] | undefined {
+  const result = messages.slice(0, end);
+  for (let i = 0; i < end; i++) {
+    const content = result[i].content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    let marked = false;
+    for (const block of content) {
+      if (typeof block !== 'object') {
+        continue;
+      }
+      if ('cache_control' in block) {
+        return undefined;
+      }
+      marked ||= 'cachePoint' in block;
+    }
+    if (marked && result[i].getType() !== 'system') {
+      result[i] = stripBedrockCacheControl([result[i]])[0];
+    }
+  }
+  return result;
 }
 
 /**
@@ -139,7 +170,8 @@ function addBedrockTailWithinWindow(
   options: BedrockTailCacheOptions
 ): BaseMessage[] {
   const start = messages.length - BEDROCK_TAIL_WINDOW;
-  if (start <= 0 || hasMarkerBefore(messages, start, ['cache_control'])) {
+  const older = start > 0 ? stripOlderCachePoints(messages, start) : undefined;
+  if (older == null) {
     return addBedrockTailCacheControl(messages, ttl, options);
   }
   const window = addBedrockTailCacheControl(
@@ -150,7 +182,10 @@ function addBedrockTailWithinWindow(
   if (!hasMarkerBefore(window, window.length)) {
     return addBedrockTailCacheControl(messages, ttl, options);
   }
-  return [...stripBedrockCacheControl(messages.slice(0, start)), ...window];
+  for (const message of window) {
+    older.push(message);
+  }
+  return older;
 }
 
 /**

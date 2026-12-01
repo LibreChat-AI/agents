@@ -23,7 +23,6 @@ import {
   addTailCacheControl,
   addBedrockTailCacheControl,
   isNovaModelId,
-  getBedrockMessageCachePointBudget,
 } from './cache';
 import { convertToConverseMessages } from '@/llm/bedrock/utils';
 import { toLangChainContent } from './langchain';
@@ -739,7 +738,7 @@ describe('addBedrockTailCacheControl with a second message cachePoint', () => {
   });
 });
 
-describe('getBedrockMessageCachePointBudget', () => {
+describe('second Bedrock message cachePoint beside system checkpoints', () => {
   const systemWith = (cachePoints: number): SystemMessage =>
     new SystemMessage({
       content: toLangChainContent([
@@ -750,6 +749,10 @@ describe('getBedrockMessageCachePointBudget', () => {
         { type: 'text', text: 'dynamic' },
       ] as MessageContentComplex[]),
     });
+  const messagePoints = (messages: BaseMessage[]): number =>
+    countCachePoints(messages.filter((message) => message.getType() !== 'system'));
+  const place = (messages: BaseMessage[]): BaseMessage[] =>
+    addBedrockTailCacheControl(messages, undefined, { maxCachePoints: 2 });
 
   test.each([
     [0, 2],
@@ -757,52 +760,51 @@ describe('getBedrockMessageCachePointBudget', () => {
     [2, 1],
     [3, 1],
   ])(
-    'with %i system cachePoints allows %i message cachePoints',
+    'with %i system cachePoints places %i message cachePoints',
     (system, expected) => {
-      expect(
-        getBedrockMessageCachePointBudget([
-          systemWith(system),
-          new HumanMessage('q'),
-        ])
-      ).toBe(expected);
+      const result = place([
+        systemWith(system),
+        new HumanMessage('one'),
+        new AIMessage('a'),
+        new HumanMessage('two'),
+      ]);
+      expect(messagePoints(result)).toBe(expected);
+      expect(cachePointIndexes(result[3])).toEqual([1]);
     }
   );
 
-  test('allows two without a system message or with a string system message', () => {
-    expect(getBedrockMessageCachePointBudget([new HumanMessage('q')])).toBe(2);
+  test('places two without a system message or with a string system message', () => {
+    const turns = (): BaseMessage[] => [
+      new HumanMessage('one'),
+      new AIMessage('a'),
+      new HumanMessage('two'),
+    ];
+    expect(countCachePoints(place(turns()))).toBe(2);
     expect(
-      getBedrockMessageCachePointBudget([
-        new SystemMessage('rules'),
-        new HumanMessage('q'),
-      ])
+      countCachePoints(place([new SystemMessage('rules'), ...turns()]))
     ).toBe(2);
-    expect(getBedrockMessageCachePointBudget([])).toBe(2);
   });
 
   test('counts the checkpoints of every system message', () => {
-    expect(
-      getBedrockMessageCachePointBudget([
-        systemWith(1),
-        new HumanMessage('q'),
-        systemWith(1),
-        new HumanMessage('r'),
-      ])
-    ).toBe(1);
+    const result = place([
+      systemWith(1),
+      new HumanMessage('one'),
+      systemWith(1),
+      new AIMessage('a'),
+      new HumanMessage('two'),
+    ]);
+    expect(messagePoints(result)).toBe(1);
+    expect(cachePointIndexes(result[4])).toEqual([1]);
   });
 
   test('never exceeds four cachePoints with the system and a tool checkpoint', () => {
     for (const systemPoints of [0, 1, 2]) {
-      const messages: BaseMessage[] = [
+      const cached = place([
         systemWith(systemPoints),
         new HumanMessage('one'),
         ...toolRounds('a', 2),
         new HumanMessage('two'),
-      ];
-      const cached = addBedrockTailCacheControl(
-        messages,
-        undefined,
-        { maxCachePoints: getBedrockMessageCachePointBudget(messages) }
-      );
+      ]);
       const toolCheckpoint = 1;
       expect(countCachePoints(cached) + toolCheckpoint).toBeLessThanOrEqual(4);
     }
