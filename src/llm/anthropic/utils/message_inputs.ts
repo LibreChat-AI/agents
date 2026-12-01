@@ -1283,40 +1283,50 @@ function countDocuments(block: AnthropicContentBlockParam): number {
  * it without the user message that held the documents, and Anthropic rejects such a request with
  * "Invalid document index". The answer's text stays; only the dangling citation goes.
  */
-function dropOrphanDocumentCitations(
+export function dropOrphanDocumentCitations(
   messages: AnthropicMessageParam[]
 ): AnthropicMessageParam[] {
   let documentCount = 0;
-  let citesDocument = false;
+  let maxCitedIndex = -1;
   for (const message of messages) {
     if (typeof message.content === 'string') continue;
     for (const block of message.content) {
       documentCount += countDocuments(block);
-      citesDocument ||=
-        block.type === 'text' &&
-        block.citations?.some(isDocumentCitation) === true;
+      if (block.type !== 'text' || block.citations == null) continue;
+      for (const citation of block.citations) {
+        if (
+          isDocumentCitation(citation) &&
+          citation.document_index > maxCitedIndex
+        ) {
+          maxCitedIndex = citation.document_index;
+        }
+      }
     }
   }
-  if (!citesDocument) return messages;
+  /** Every cited document is in the request (or nothing cites one): nothing to drop or copy. */
+  if (maxCitedIndex < documentCount) return messages;
 
   const isValid = (citation: AnthropicTextCitationParam): boolean =>
     !isDocumentCitation(citation) || citation.document_index < documentCount;
-  const pruned = (
-    block: AnthropicContentBlockParam
-  ): AnthropicContentBlockParam => {
-    if (block.type !== 'text' || block.citations == null) return block;
-    const kept = block.citations.filter(isValid);
-    if (kept.length === block.citations.length) return block;
-    const { citations: _dropped, ...rest } = block;
-    return kept.length > 0 ? { ...rest, citations: kept } : rest;
-  };
-  return messages.map((message) => {
-    if (typeof message.content === 'string') return message;
-    const content = message.content.map(pruned);
-    return content.some((block, index) => block !== message.content[index])
-      ? { ...message, content }
-      : message;
-  });
+  const result = messages.slice();
+  for (let index = 0; index < result.length; index++) {
+    const { content } = result[index];
+    if (typeof content === 'string') continue;
+    let pruned: AnthropicContentBlockParam[] | undefined;
+    for (let blockIndex = 0; blockIndex < content.length; blockIndex++) {
+      const block = content[blockIndex];
+      if (block.type !== 'text' || block.citations == null) continue;
+      const kept = block.citations.filter(isValid);
+      if (kept.length === block.citations.length) continue;
+      pruned ??= content.slice();
+      const { citations: _dropped, ...rest } = block;
+      pruned[blockIndex] = kept.length > 0 ? { ...rest, citations: kept } : rest;
+    }
+    if (pruned != null) {
+      result[index] = { ...result[index], content: pruned };
+    }
+  }
+  return result;
 }
 
 /** Claude 4.6 and every later release (5.x, Fable, Mythos) reject a trailing assistant prefill. */
