@@ -2309,19 +2309,20 @@ hasToolCallChunks: ${hasToolCallChunks}
         metadata
       );
     } else if (content.every((c) => isReasoningContentBlock(c))) {
-      const invokedModel = metadata?.[Constants.INVOKED_MODEL];
-      const servingModel =
-        typeof invokedModel === 'string' && invokedModel !== ''
-          ? invokedModel
-          : resolveClientOptionsModel(agentContext.clientOptions);
+      /** Resolved only for an agent that replays reasoning, not per delta of every stream. */
+      let servingModel: string | undefined;
+      if (agentContext.providerReasoningReplay) {
+        const invokedModel = metadata?.[Constants.INVOKED_MODEL];
+        servingModel =
+          typeof invokedModel === 'string' && invokedModel !== ''
+            ? invokedModel
+            : resolveClientOptionsModel(agentContext.clientOptions);
+      }
       await graph.dispatchReasoningDelta(
         stepId,
         {
           content: content.map((c) => {
-            const providerReplay = agentContext.providerReasoningReplay
-              ? getReasoningReplay(c, servingModel)
-              : undefined;
-            return {
+            const think: t.ReasoningDeltaUpdate = {
               type: ContentTypes.THINK,
               think:
                 (c as t.ThinkingContentText).thinking ??
@@ -2329,10 +2330,15 @@ hasToolCallChunks: ${hasToolCallChunks}
                 (c as Partial<t.BedrockReasoningContentText>).reasoningText
                   ?.text ??
                 '',
-              ...(providerReplay != null && {
-                provider_replay: providerReplay,
-              }),
             };
+            const providerReplay =
+              servingModel != null
+                ? getReasoningReplay(c, servingModel)
+                : undefined;
+            if (providerReplay != null) {
+              think.provider_replay = providerReplay;
+            }
+            return think;
           }),
         },
         metadata
@@ -2467,10 +2473,12 @@ function mergeReplayBlocks<B extends object>(
       ownsLast = true;
     }
     const target = signedText(blocks[last]) as SignedText;
-    for (const key of [textKey, 'signature']) {
-      if (typeof next[key] === 'string') {
-        target[key] = (target[key] ?? '') + next[key];
-      }
+    const text = next[textKey];
+    if (typeof text === 'string') {
+      target[textKey] = (target[textKey] ?? '') + text;
+    }
+    if (typeof next.signature === 'string') {
+      target.signature = (target.signature ?? '') + next.signature;
     }
   }
   return { model: incoming.model, blocks };
