@@ -161,6 +161,48 @@ describe('documents that server tools returned', () => {
 });
 
 describe('a non-streaming request', () => {
+  it('keeps the citations of a single cited text block in the reply', async () => {
+    const cited = {
+      type: 'text',
+      text: 'Revenue grew 12%.',
+      citations: [
+        {
+          type: 'char_location',
+          cited_text: 'Revenue grew 12%.',
+          document_index: 0,
+          document_title: 'report.txt',
+          start_char_index: 0,
+          end_char_index: 17,
+        },
+      ],
+    };
+    const fetch = async (): Promise<Response> =>
+      new Response(
+        JSON.stringify({
+          id: 'msg_2',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-haiku-4-5',
+          content: [cited],
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 3 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    const model = new CustomAnthropic({
+      model: 'claude-haiku-4-5',
+      anthropicApiKey: 'test-key',
+      streaming: false,
+      maxRetries: 0,
+      clientOptions: { fetch },
+    });
+
+    const reply = await model.invoke([documentTurn()]);
+
+    expect(reply.content).toEqual([cited]);
+  });
+
   it('sends the reply without the citations that point at a missing document', async () => {
     const bodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
     const fetch = async (_url: unknown, init?: { body?: unknown }): Promise<Response> => {
