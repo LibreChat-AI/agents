@@ -64,7 +64,7 @@ import {
 } from './utils/message_inputs';
 import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/message_inputs';
 import { linkStreamLimitCanonical } from '@/llm/streamLimits';
-import { isReasoningRejection, stripSignedReasoning } from './reasoningRetry';
+import { isReasoningRejection, stripReplayedReasoning } from './reasoningRetry';
 import { Providers } from '@/common';
 import { neutralizeHarmonyToolConfig } from './utils/harmony';
 import { insertBedrockToolCachePoint } from './toolCache';
@@ -433,7 +433,7 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
     ) {
       return undefined;
     }
-    const stripped = stripSignedReasoning(messages, Providers.BEDROCK);
+    const stripped = stripReplayedReasoning(messages, Providers.BEDROCK);
     return stripped === messages ? undefined : stripped;
   }
 

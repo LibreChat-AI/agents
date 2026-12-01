@@ -2429,49 +2429,51 @@ hasToolCallChunks: ${hasToolCallChunks}
 
 type SignedText = Record<string, string | undefined>;
 
-function appendReplayBlock<B extends object>(
-  blocks: B[],
-  incoming: B,
-  signedText: (block: B) => SignedText | undefined,
-  textKey: 'thinking' | 'text'
-): void {
-  const next = signedText(incoming);
-  const current =
-    blocks.length > 0 ? signedText(blocks[blocks.length - 1]) : undefined;
-  // A signature closes its block, so later text or a signature of its own starts the next one
-  const startsNewBlock =
-    current?.signature != null &&
-    current.signature !== '' &&
-    (typeof next?.[textKey] === 'string' ||
-      (next?.signature != null && next.signature !== ''));
-  if (next == null || current == null || startsNewBlock) {
-    blocks.push(structuredClone(incoming));
-    return;
-  }
-  for (const key of [textKey, 'signature']) {
-    if (typeof next[key] === 'string') {
-      current[key] = (current[key] ?? '') + next[key];
-    }
-  }
-}
-
+/**
+ * Appends a streamed delta's replay blocks to the stored ones. Copy-on-write:
+ * only the open last block takes text, so it alone is copied and a delta
+ * costs O(blocks) rather than O(reasoning text) over a long thought.
+ */
 function mergeReplayBlocks<B extends object>(
   existing: { model: string; blocks: B[] } | undefined,
   incoming: { model: string; blocks: B[] } | undefined,
   signedText: (block: B) => SignedText | undefined,
-  textKey: 'thinking' | 'text'
+  textKey: 'thinking' | 'text',
+  copy: (block: B) => B
 ): { model: string; blocks: B[] } | undefined {
   if (incoming == null) {
     return existing;
   }
-  const merged =
-    existing?.model === incoming.model
-      ? structuredClone(existing)
-      : { model: incoming.model, blocks: [] as B[] };
+  const blocks =
+    existing?.model === incoming.model ? existing.blocks.slice() : [];
+  let ownsLast = false;
   for (const block of incoming.blocks) {
-    appendReplayBlock(merged.blocks, block, signedText, textKey);
+    const next = signedText(block);
+    const last = blocks.length - 1;
+    const current = last >= 0 ? signedText(blocks[last]) : undefined;
+    // A signature closes its block, so later text or a signature of its own starts the next one
+    const startsNewBlock =
+      current?.signature != null &&
+      current.signature !== '' &&
+      (typeof next?.[textKey] === 'string' ||
+        (next?.signature != null && next.signature !== ''));
+    if (next == null || current == null || startsNewBlock) {
+      blocks.push(copy(block));
+      ownsLast = true;
+      continue;
+    }
+    if (!ownsLast) {
+      blocks[last] = copy(blocks[last]);
+      ownsLast = true;
+    }
+    const target = signedText(blocks[last]) as SignedText;
+    for (const key of [textKey, 'signature']) {
+      if (typeof next[key] === 'string') {
+        target[key] = (target[key] ?? '') + next[key];
+      }
+    }
   }
-  return merged;
+  return { model: incoming.model, blocks };
 }
 
 function mergeProviderReasoningReplay(
@@ -2485,13 +2487,20 @@ function mergeProviderReasoningReplay(
     existing?.anthropic,
     incoming.anthropic,
     (block) => (block.type === ContentTypes.THINKING ? block : undefined),
-    'thinking'
+    'thinking',
+    (block) => ({ ...block })
   );
   const bedrock = mergeReplayBlocks(
     existing?.bedrock,
     incoming.bedrock,
     (block) => block.reasoningText,
-    'text'
+    'text',
+    (block) => ({
+      ...block,
+      ...(block.reasoningText != null && {
+        reasoningText: { ...block.reasoningText },
+      }),
+    })
   );
   return {
     ...(anthropic != null && { anthropic }),

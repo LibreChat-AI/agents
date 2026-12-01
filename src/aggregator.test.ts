@@ -167,6 +167,90 @@ describe('ContentAggregator provider reasoning replay', () => {
     expect(anthropicPart.provider_replay?.anthropic?.blocks).toHaveLength(2);
     expect(bedrockPart.provider_replay?.bedrock?.blocks).toHaveLength(2);
   });
+
+  it('leaves a replay read before a later delta, and the delta itself, as they were', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: createRunStep('step_snapshot'),
+    });
+    const delta = (provider_replay: t.ProviderReasoningReplay) =>
+      aggregateContent({
+        event: GraphEvents.ON_REASONING_DELTA,
+        data: {
+          id: 'step_snapshot',
+          delta: {
+            content: [{ type: ContentTypes.THINK, think: '', provider_replay }],
+          },
+        },
+      });
+    const first = bedrock({
+      type: ContentTypes.REASONING_CONTENT,
+      reasoningText: { text: 'first ' },
+    });
+    delta(first);
+    const snapshot = (contentParts[0] as t.ReasoningContentText).provider_replay;
+    delta(
+      bedrock({
+        type: ContentTypes.REASONING_CONTENT,
+        reasoningText: { text: 'second', signature: 'sig' },
+      })
+    );
+
+    expect(snapshot?.bedrock?.blocks).toEqual([
+      { type: ContentTypes.REASONING_CONTENT, reasoningText: { text: 'first ' } },
+    ]);
+    expect(first.bedrock.blocks[0].reasoningText).toEqual({ text: 'first ' });
+    expect(
+      (contentParts[0] as t.ReasoningContentText).provider_replay?.bedrock?.blocks
+    ).toEqual([
+      {
+        type: ContentTypes.REASONING_CONTENT,
+        reasoningText: { text: 'first second', signature: 'sig' },
+      },
+    ]);
+  });
+
+  it('merges a long streamed thought in time linear in its deltas', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: createRunStep('step_long'),
+    });
+    const chunk = 'x'.repeat(40);
+    const deltas = 8000;
+    const start = performance.now();
+    for (let i = 0; i < deltas; i++) {
+      aggregateContent({
+        event: GraphEvents.ON_REASONING_DELTA,
+        data: {
+          id: 'step_long',
+          delta: {
+            content: [
+              {
+                type: ContentTypes.THINK,
+                think: chunk,
+                provider_replay: anthropic({
+                  type: ContentTypes.THINKING,
+                  thinking: chunk,
+                }),
+              },
+            ],
+          },
+        },
+      });
+    }
+    const elapsed = performance.now() - start;
+
+    const blocks = (contentParts[0] as t.ReasoningContentText).provider_replay
+      ?.anthropic?.blocks;
+    expect(blocks).toHaveLength(1);
+    expect(
+      (blocks?.[0] as { thinking?: string } | undefined)?.thinking
+    ).toHaveLength(deltas * chunk.length);
+    /** A whole-replay copy per delta took ~640 ms here; the open-block copy takes ~2 ms. */
+    expect(elapsed).toBeLessThan(250);
+  });
 });
 
 describe('ContentAggregator resumed tool completions', () => {

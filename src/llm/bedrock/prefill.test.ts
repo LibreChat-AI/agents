@@ -2,6 +2,7 @@ import {
   AIMessage,
   HumanMessage,
   SystemMessage,
+  ToolMessage,
 } from '@langchain/core/messages';
 import {
   ConverseCommand,
@@ -257,6 +258,35 @@ describe('CustomChatBedrockConverse assistant prefill', () => {
       expect(sent).toHaveLength(2);
       expect(sent[0]).toContain('SIG');
       expect(sent[1]).not.toContain('SIG');
+    });
+
+    test('keeps the current turn\'s reasoning when retrying a tool loop', async () => {
+      const send = jest
+        .fn()
+        .mockRejectedValueOnce(rejection())
+        .mockResolvedValueOnce(converseResponse);
+      const toolLoop = [
+        ...signedHistory,
+        new AIMessage({
+          content: [
+            {
+              type: 'reasoning_content',
+              reasoningText: { text: 'Look it up.', signature: 'CURRENT' },
+            },
+          ],
+          tool_calls: [{ id: 'call_1', name: 'lookup', args: {} }],
+        }),
+        new ToolMessage({ tool_call_id: 'call_1', content: 'shelf 7' }),
+      ];
+
+      await retrying('anthropic.claude-haiku-4-5-20251001-v1:0', send).invoke(
+        toolLoop
+      );
+
+      const sent = sentMessages(send);
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).not.toContain('SIG');
+      expect(sent[1]).toContain('CURRENT');
     });
 
     test('retries once on stream when nothing was emitted yet', async () => {
