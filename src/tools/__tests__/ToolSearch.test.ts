@@ -1803,4 +1803,23 @@ describe('tool_search loaded status and already-loaded name hits', () => {
       listed
     );
   });
+
+  it('does not offer a programmatic-only loaded tool as directly callable', async () => {
+    const registry = new Map(
+      [
+        {
+          name: 'run_query',
+          description: 'Run a query',
+          defer_loading: false,
+          allowed_callers: ['code_execution'],
+        },
+        { name: 'run_report', description: 'Run a report', defer_loading: true },
+      ].map((entry) => [entry.name, { ...entry, parameters: { type: 'object', properties: {} } }])
+    );
+    const tool = createToolSearch({ mode: 'local', toolRegistry: registry as never });
+    const [raw] = (await tool.func({ query: 'run_query' })) as [string, unknown];
+    const parsed = JSON.parse(raw) as { tools: { name: string; status: string }[] };
+
+    expect(parsed.tools.some((entry) => entry.status === 'already_loaded')).toBe(false);
+  });
 });

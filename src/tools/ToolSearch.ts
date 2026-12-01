@@ -26,6 +26,7 @@ import { tool, DynamicStructuredTool } from '@langchain/core/tools';
 import type * as t from '@/types';
 import { INTENT_PROPERTY } from '@/tools/intentArg';
 import { buildCodeApiEndpoint, getCodeBaseURL } from './CodeExecutor';
+import { allowsToolCaller } from './CallerCapabilities';
 import { Constants } from '@/common';
 
 config();
@@ -1191,7 +1192,11 @@ ${mcpNote}${toolsListSection}
           }
         }
         if (onlyDeferred === true && lcTool.defer_loading !== true) {
-          loadedCandidates.push(lcTool);
+          /** Only a tool bound for direct calls is one the model can "call directly"; a
+           *  programmatic-only tool is loaded but never offered to it. */
+          if (allowsToolCaller(lcTool, 'direct')) {
+            loadedCandidates.push(lcTool);
+          }
           continue;
         }
         searchableCount += 1;
