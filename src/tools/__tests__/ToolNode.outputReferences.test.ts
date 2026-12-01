@@ -1756,6 +1756,98 @@ describe('ToolNode tool output references', () => {
         command: 'see STORED',
       });
     });
+    it('gives PermissionDenied the denied args and persists the template', async () => {
+      const deniedInputs: Record<string, unknown>[] = [];
+      let notifyDenied: () => void = () => {};
+      const denied = new Promise<void>((resolve) => {
+        notifyDenied = resolve;
+      });
+      const hooks = new HookRegistry();
+      hooks.register('PreToolUse', {
+        hooks: [
+          async (input): Promise<PreToolUseHookOutput> =>
+            input.toolUseId === 'ec2'
+              ? { decision: 'deny', reason: 'not allowed' }
+              : {},
+        ],
+      });
+      hooks.register('PermissionDenied', {
+        hooks: [
+          async (input): Promise<Record<string, never>> => {
+            deniedInputs.push(input.toolInput);
+            notifyDenied();
+            return {};
+          },
+        ],
+      });
+      const node = new ToolNode({
+        tools: [createSchemaStub('echo')],
+        eventDrivenMode: true,
+        agentId: 'agent-x',
+        toolCallStepIds: new Map([
+          ['ec1', 'step_ec1'],
+          ['ec2', 'step_ec2'],
+        ]),
+        toolOutputReferences: { enabled: true },
+        hookRegistry: hooks,
+      });
+
+      mockEventDispatch([
+        { toolCallId: 'ec1', content: 'STORED', status: 'success' },
+      ]);
+      await node.invoke(
+        {
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [{ id: 'ec1', name: 'echo', args: { command: 'a' } }],
+            }),
+          ],
+        },
+        { configurable: { run_id: 'run-deny' } }
+      );
+
+      jest.restoreAllMocks();
+      const completions: { args: string; resolved_args?: string }[] = [];
+      jest
+        .spyOn(events, 'safeDispatchCustomEvent')
+        .mockImplementation(async (event, data) => {
+          if (event === 'on_run_step_completed') {
+            completions.push(
+              (data as { result: { tool_call: { args: string; resolved_args?: string } } })
+                .result.tool_call
+            );
+          }
+        });
+
+      await node.invoke(
+        {
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [
+                {
+                  id: 'ec2',
+                  name: 'echo',
+                  args: { command: 'rm {{tool0turn0}}' },
+                },
+              ],
+            }),
+          ],
+        },
+        { configurable: { run_id: 'run-deny' } }
+      );
+      await denied;
+
+      expect(deniedInputs).toEqual([{ command: 'rm STORED' }]);
+      expect(completions).toHaveLength(1);
+      expect(JSON.parse(completions[0].args)).toEqual({
+        command: 'rm {{tool0turn0}}',
+      });
+      expect(JSON.parse(completions[0].resolved_args as string)).toEqual({
+        command: 'rm STORED',
+      });
+    });
   });
 
   describe('PostToolUse updatedOutput updates the registry (Codex P2 #17)', () => {
@@ -2013,6 +2105,38 @@ describe('ToolNode tool output references', () => {
         node._unsafeGetToolOutputRegistry()
       );
       expect(wire.content).toContain('[unresolved refs: tool0turn0]');
+    });
+
+    it('numbers past the keys in the state it runs on, such as checkpointed history', async () => {
+      const node = new ToolNode({
+        tools: [createEchoTool({ capturedArgs: [], outputs: ['new'] })],
+        toolCallStepIds: new Map([['n1', 'step_n1']]),
+        toolOutputReferences: { enabled: true },
+      });
+
+      /** The run's input held only the new turn; the earlier tool round came
+       *  back from the checkpoint, so only the graph state carries its key. */
+      const result = (await node.invoke(
+        {
+          messages: [
+            new HumanMessage('q'),
+            new AIMessage({
+              content: '',
+              tool_calls: [{ id: 'old', name: 'echo', args: { command: 'x' } }],
+            }),
+            new ToolMessage({
+              content: 'old output',
+              tool_call_id: 'old',
+              additional_kwargs: { _refKey: 'tool0turn0' },
+            }),
+            new HumanMessage('next'),
+            aiMsgWithCalls([{ id: 'n1', name: 'echo', command: 'y' }]),
+          ],
+        },
+        { configurable: { run_id: 'checkpoint-run' } }
+      )) as { messages: ToolMessage[] };
+
+      expect(getRefKey(result.messages[0])).toBe('tool0turn1');
     });
 
     it('seeds a run from the keys already in its input history', async () => {

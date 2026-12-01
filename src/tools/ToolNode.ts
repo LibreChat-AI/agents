@@ -4049,7 +4049,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       const deferredBlockedSideEffects: Array<{
         callId: string;
         toolName: string;
+        /** The effective args the decision saw; `PermissionDenied` gets these. */
         args: Record<string, unknown>;
+        /** What the completion persists: the template when there is one. */
+        persistedArgs: Record<string, unknown>;
         contentString: string;
         reason: string;
       }> = [];
@@ -4086,7 +4089,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         deferredBlockedSideEffects.push({
           callId: entry.call.id!,
           toolName: entry.call.name,
-          args: persistedArgs(entry.call.id, entry.args),
+          args: entry.args,
+          persistedArgs: persistedArgs(entry.call.id, entry.args),
           contentString,
           reason,
         });
@@ -4105,9 +4109,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           await this.dispatchStepCompleted(
             item.callId,
             item.toolName,
-            item.args,
+            item.persistedArgs,
             item.contentString,
-            config
+            config,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            item.args
           );
           if (hookRegistry?.hasHookFor('PermissionDenied', runId) === true) {
             executeHooks({
@@ -5996,6 +6005,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const incomingRunId = config.configurable?.run_id as string | undefined;
     const batchScopeId = incomingRunId ?? `\0anon-${this.anonBatchCounter++}`;
     const resumedReferenceState = referenceReplay.state;
+    /**
+     * Continue numbering past the keys already in the state's history:
+     * restored outputs keep their labels, so reusing `tool0turn0` would make
+     * one placeholder name two outputs. The state includes history a
+     * checkpointer restored, which the run's own input lacks.
+     */
+    const stateMessages = Array.isArray(input)
+      ? input
+      : (input as { messages?: unknown }).messages;
+    if (resumedReferenceState == null && Array.isArray(stateMessages)) {
+      this.toolOutputRegistry?.seedTurnFromHistory(
+        batchScopeId,
+        stateMessages as BaseMessage[]
+      );
+    }
     const replayInputSnapshot =
       resumedReferenceState == null
         ? undefined

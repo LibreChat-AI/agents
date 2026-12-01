@@ -226,6 +226,8 @@ class RunStateBucket {
   entries: Map<string, string> = new Map();
   totalSize: number = 0;
   turnCounter: number = 0;
+  /** Whether the turn counter has been raised past the run's history. */
+  historySeeded: boolean = false;
   warnedNonStringTools: Set<string> = new Set();
 }
 
@@ -417,6 +419,21 @@ export class ToolOutputReferenceRegistry {
   seedTurn(runId: string | undefined, turn: number): void {
     const bucket = this.getOrCreate(runId);
     bucket.turnCounter = Math.max(bucket.turnCounter, turn);
+  }
+
+  /**
+   * Raises `runId`'s turn counter past every key in `messages`, once per
+   * run. A ToolNode calls this with the graph state it runs on, which
+   * includes history a checkpointer restored and the run's input lacked.
+   */
+  seedTurnFromHistory(runId: string | undefined, messages: BaseMessage[]): void {
+    const bucket = this.getOrCreate(runId);
+    if (bucket.historySeeded) return;
+    bucket.historySeeded = true;
+    bucket.turnCounter = Math.max(
+      bucket.turnCounter,
+      nextReferenceTurn(messages)
+    );
   }
 
   /**
