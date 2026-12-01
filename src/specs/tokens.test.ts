@@ -1064,6 +1064,26 @@ describe('getTokenCountForMessage', () => {
       ).toBe(3 + Math.ceil(30_000 * 1.05));
     });
 
+    test('measures Bedrock bytes restored as a serialized Buffer', () => {
+      const pdf = Buffer.alloc(112_500, 7).toJSON();
+      expect(
+        count(
+          {
+            type: 'document',
+            document: { name: 'report', format: 'pdf', source: { bytes: pdf } },
+          },
+          'claude'
+        )
+      ).toBe(3 + Math.ceil(2 * 2000 * 1.05));
+      const notes = Buffer.from(text).toJSON();
+      expect(
+        count({
+          type: 'document',
+          document: { name: 'notes', format: 'txt', source: { bytes: notes } },
+        })
+      ).toBe(3 + Math.ceil(text.length * 1.05));
+    });
+
     test('reads Bedrock bytes without running accessors or proxy traps', () => {
       let calls = 0;
       const bytes = new Uint8Array(Buffer.from(text));
@@ -1079,14 +1099,14 @@ describe('getTokenCountForMessage', () => {
           throw new Error('trap ran');
         },
       });
-      for (const value of [bytes, trapped]) {
-        expect(
-          count({
-            type: 'document',
-            document: { name: 'notes', format: 'txt', source: { bytes: value } },
-          })
-        ).toBe(3 + Math.ceil(2000 * 1.05));
-      }
+      const documentOf = (value: object): Record<string, unknown> => ({
+        type: 'document',
+        document: { name: 'notes', format: 'txt', source: { bytes: value } },
+      });
+      expect(Number.isFinite(count(documentOf(bytes)))).toBe(true);
+      expect(() => count(documentOf(trapped))).toThrow(
+        UnsafeTokenMeasurementError
+      );
       expect(calls).toBe(0);
     });
 

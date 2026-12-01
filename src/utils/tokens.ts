@@ -543,12 +543,14 @@ function estimateBedrockDocumentTokens(
     'bytes',
     'document.source.bytes'
   );
-  const native = typeof bytes === 'string' ? undefined : readNativeBytes(bytes);
-  const byteLength =
-    typeof bytes === 'string'
-      ? Buffer.byteLength(bytes, 'base64')
-      : (native?.byteLength ?? 0);
-  if (byteLength === 0) {
+  if (bytes == null) {
+    return URL_DOCUMENT_FALLBACK_TOKENS;
+  }
+  const read = readDocumentBytes(bytes);
+  if (read == null) {
+    return undefined;
+  }
+  if (read.byteLength === 0) {
     return URL_DOCUMENT_FALLBACK_TOKENS;
   }
   if (format === 'pdf') {
@@ -556,20 +558,81 @@ function estimateBedrockDocumentTokens(
       encoding === 'claude'
         ? ANTHROPIC_PDF_TOKENS_PER_PAGE
         : OPENAI_PDF_TOKENS_PER_PAGE;
-    const base64Chars = Math.ceil((byteLength * 4) / 3);
+    const base64Chars = Math.ceil((read.byteLength * 4) / 3);
     return (
       Math.max(1, Math.ceil(base64Chars / BASE64_BYTES_PER_PDF_PAGE)) *
       pdfTokensPerPage
     );
   }
-  if (!BEDROCK_TEXT_DOCUMENT_FORMATS.has(format)) {
-    return Math.ceil(byteLength / BINARY_DOCUMENT_BYTES_PER_TOKEN);
+  const decoded = BEDROCK_TEXT_DOCUMENT_FORMATS.has(format)
+    ? read.decode()
+    : undefined;
+  return decoded == null
+    ? Math.ceil(read.byteLength / BINARY_DOCUMENT_BYTES_PER_TOKEN)
+    : getTokenCount(decoded);
+}
+
+type DocumentBytes = {
+  byteLength: number;
+  /** The bytes as UTF-8 text, or undefined when they cannot be read safely. */
+  decode: () => string | undefined;
+};
+
+/**
+ * Reads a Bedrock document's `source.bytes`: base64, a native byte container, or a Buffer as
+ * JSON serializes it (`{ type: 'Buffer', data: number[] }`, as restored history carries it).
+ * Undefined for any other value, which the structured path then measures.
+ */
+function readDocumentBytes(bytes: unknown): DocumentBytes | undefined {
+  if (typeof bytes === 'string') {
+    return {
+      byteLength: Buffer.byteLength(bytes, 'base64'),
+      decode: () => Buffer.from(bytes, 'base64').toString('utf8'),
+    };
   }
-  let decoded = Buffer.from(typeof bytes === 'string' ? bytes : '', 'base64');
+  const native = readNativeBytes(bytes);
   if (native != null) {
-    decoded = Buffer.from(native.buffer, native.byteOffset, native.byteLength);
+    return {
+      byteLength: native.byteLength,
+      decode: () =>
+        Buffer.from(
+          native.buffer,
+          native.byteOffset,
+          native.byteLength
+        ).toString('utf8'),
+    };
   }
-  return getTokenCount(decoded.toString('utf8'));
+  const record = asRecord(bytes);
+  if (
+    record == null ||
+    readTokenMetadataProperty(record, 'type', 'document.source.bytes') !==
+      'Buffer'
+  ) {
+    return undefined;
+  }
+  const data = readTokenMetadataProperty(
+    record,
+    'data',
+    'document.source.bytes.data'
+  );
+  if (!Array.isArray(data) || isProxy(data)) {
+    return undefined;
+  }
+  return {
+    byteLength: data.length,
+    decode: (): string | undefined => {
+      const view = new Uint8Array(data.length);
+      for (let index = 0; index < data.length; index++) {
+        const descriptor = Object.getOwnPropertyDescriptor(data, index);
+        const byte: unknown = descriptor?.value;
+        if (descriptor == null || !('value' in descriptor) || typeof byte !== 'number') {
+          return undefined;
+        }
+        view[index] = byte;
+      }
+      return Buffer.from(view.buffer).toString('utf8');
+    },
+  };
 }
 
 /** File blocks in provider shapes the generic document path does not read. */
