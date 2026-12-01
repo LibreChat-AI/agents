@@ -1,5 +1,10 @@
 // src/agents/__tests__/AgentContext.test.ts
-import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  HumanMessage,
+  ToolMessage,
+  SystemMessage,
+} from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
 import { markTokenCounterCacheCompatible } from '@/llm/tokenCounterCacheCompatibility';
@@ -502,6 +507,37 @@ describe('AgentContext', () => {
         expect(result[10]).toBe(history[9]);
         expect(result[20]).not.toBe(history[19]);
         expect(JSON.stringify(result[20].content)).not.toContain('cachePoint');
+      });
+
+      it('keeps four cache points when the history brings a marked system message', async () => {
+        const hostSystem = new SystemMessage({
+          content: [{ type: 'text', text: 'Host rules' }, point] as never,
+        });
+        const marked = addBedrockTailCacheControl(
+          [hostSystem, ...turns(6), new HumanMessage('Latest')],
+          undefined,
+          { maxCachePoints: 2 }
+        );
+        expect(cachePoints(marked)).toBe(3);
+        const ctx = createBasicContext({
+          agentConfig: {
+            provider: Providers.BEDROCK,
+            clientOptions: {
+              model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+              promptCache: true,
+            },
+            instructions: 'Stable instructions',
+          },
+        });
+
+        const result = await ctx.systemRunnable!.invoke(marked);
+
+        /** The tools take the fourth one when the request is built. */
+        expect(cachePoints(result)).toBe(3);
+        expect(JSON.stringify(result[result.length - 1].content)).toContain(
+          'cachePoint'
+        );
+        expect(JSON.stringify(result[1].content)).toContain('cachePoint');
       });
 
       it('still anchors the history when its last messages cannot hold the marker', async () => {

@@ -153,6 +153,31 @@ function addBedrockTailWithinWindow(
   return [...stripBedrockCacheControl(messages.slice(0, start)), ...window];
 }
 
+/**
+ * Drops the earliest message cache points until the request fits Bedrock's limit. The tail ones
+ * stay: they write what the next call reads. A system message's checkpoints stay too.
+ */
+function dropEarliestCachePoints(
+  body: BaseMessage[],
+  excess: number
+): BaseMessage[] {
+  const result = [...body];
+  let left = excess;
+  for (let i = 0; i < result.length && left > 0; i++) {
+    const message = result[i];
+    if (message.getType() === 'system') {
+      continue;
+    }
+    const points = countMarkedBlocks([message], 'cachePoint');
+    if (points === 0) {
+      continue;
+    }
+    result[i] = stripBedrockCacheControl([message])[0];
+    left -= points;
+  }
+  return result;
+}
+
 /** Cache markers already in the body; runs on every cached request, so it counts without copying. */
 function countMarkedBlocks(
   messages: BaseMessage[],
@@ -1322,6 +1347,10 @@ export class AgentContext {
             bedrockCache ? 'cachePoint' : 'cache_control'
           );
         const system = room >= 1 ? systemMessage : buildSystem(false);
+        /** A system message in the history can carry its own checkpoint beside the Graph's two. */
+        if (bedrockCache && room < 0) {
+          body = dropEarliestCachePoints(body, -room);
+        }
         return system ? [system, ...body] : body;
       })
     ).withConfig({ runName: 'prompt' });
