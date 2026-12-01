@@ -71,19 +71,21 @@ export class KeenableScraper implements t.BaseScraper {
 
   /**
    * Fetches a page, retrying a 429 within the request's own timeout: every attempt and wait share
-   * one deadline, so retries never make a fetch outlast the timeout a caller already accepted.
+   * one deadline, so retries never make a fetch outlast the timeout a caller already accepted. A
+   * timeout of 0 keeps meaning "no timeout" to axios, and then no deadline applies.
    */
   private async fetchPage(
     url: string,
     timeout: number
   ): Promise<AxiosResponse<t.KeenableFetchResult>> {
-    const deadline = Date.now() + timeout;
+    const deadline = timeout > 0 ? Date.now() + timeout : Infinity;
     for (let attempt = 0; ; attempt++) {
       try {
         return await axios.get<t.KeenableFetchResult>(this.apiUrl, {
           params: { url },
           headers: this.buildHeaders(),
-          timeout: Math.max(1, deadline - Date.now()),
+          timeout:
+            deadline === Infinity ? 0 : Math.max(1, deadline - Date.now()),
           httpAgent: this.httpAgent,
           httpsAgent: this.httpsAgent,
         });
