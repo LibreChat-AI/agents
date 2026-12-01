@@ -896,6 +896,29 @@ function retainCodeSessionInputs(
   });
 }
 
+/** Tools that can create files a `read_file` in the same batch is about to read. */
+const CODE_WRITING_TOOL_NAMES = new Set<string>([
+  Constants.EXECUTE_CODE,
+  'bash_tool',
+]);
+const READ_FILE_TOOL_NAME = 'read_file';
+
+function hasCodeWriterAndReadFile(calls: ReadonlyArray<ToolCall>): boolean {
+  let hasCodeWriter = false;
+  let hasReadFile = false;
+  for (const call of calls) {
+    if (CODE_WRITING_TOOL_NAMES.has(call.name)) {
+      hasCodeWriter = true;
+    } else if (call.name === READ_FILE_TOOL_NAME) {
+      hasReadFile = true;
+    }
+    if (hasCodeWriter && hasReadFile) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private toolMap: Map<string, StructuredToolInterface | RunnableToolLike>;
@@ -1805,6 +1828,27 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       );
     }
     return tool.invoke(invokeParams, runtime);
+  }
+
+  /**
+   * Whether a batch may run its code tools before its `read_file` calls, in two phases. Never when
+   * an approval could pause between the phases: LangGraph re-runs the whole node on resume and
+   * would execute the code again. Nor when result-altering or `PostToolBatch` hooks expect the
+   * batch as one unit: each dispatch fires batch hooks on its own partial set.
+   */
+  private canDeferReadFile(
+    calls: ReadonlyArray<ToolCall>,
+    config: RunnableConfig
+  ): boolean {
+    if (!hasCodeWriterAndReadFile(calls)) {
+      return false;
+    }
+    const runId = (config.configurable?.run_id as string | undefined) ?? '';
+    return (
+      this.humanInTheLoop?.enabled !== true &&
+      this.hookRegistry?.hasResultAlteringHooks(runId) !== true &&
+      this.hookRegistry?.hasHookFor('PostToolBatch', runId) !== true
+    );
   }
 
   /** Only Graph's built-in subagent binding is allowed to call this seam. */
@@ -5515,14 +5559,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       return restoreResult(call, result);
     };
 
-    const interrupting = this.interruptingToolNames;
-    const hasInterrupting =
-      interrupting != null &&
-      directCalls.some((call) => interrupting.has(call.name));
-
-    if (!hasInterrupting) {
+    /** Runs positions concurrently and returns their outputs in order, preferring a real failure
+     *  over a graph interrupt when both are rejected. */
+    const settle = async (
+      positions: number[]
+    ): Promise<(BaseMessage | Command)[]> => {
       const results = await Promise.allSettled(
-        directCalls.map((call, i) => runOne(call, i))
+        positions.map((pos) => runOne(directCalls[pos], pos))
       );
       this.throwIfBreakerTripped(config);
       const failed =
@@ -5539,6 +5582,45 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         }
         return result.value.output;
       });
+    };
+
+    /** Runs a group, with code tools before `read_file` when {@link canDeferReadFile} allows it. */
+    const runPositionsGroup = async (
+      positions: number[]
+    ): Promise<(BaseMessage | Command)[]> => {
+      const groupCalls = positions.map((pos) => directCalls[pos]);
+      if (!this.canDeferReadFile(groupCalls, config)) {
+        return settle(positions);
+      }
+      const primarySlots: number[] = [];
+      const readFileSlots: number[] = [];
+      positions.forEach((pos, slot) => {
+        (directCalls[pos].name === READ_FILE_TOOL_NAME
+          ? readFileSlots
+          : primarySlots
+        ).push(slot);
+      });
+      const groupOutputs: (BaseMessage | Command)[] = new Array(
+        positions.length
+      );
+      for (const phaseSlots of [primarySlots, readFileSlots]) {
+        const phaseOutputs = await settle(
+          phaseSlots.map((slot) => positions[slot])
+        );
+        phaseSlots.forEach((slot, k) => {
+          groupOutputs[slot] = phaseOutputs[k];
+        });
+      }
+      return groupOutputs;
+    };
+
+    const interrupting = this.interruptingToolNames;
+    const hasInterrupting =
+      interrupting != null &&
+      directCalls.some((call) => interrupting.has(call.name));
+
+    if (!hasInterrupting) {
+      return runPositionsGroup(directCalls.map((_, i) => i));
     }
 
     const outputs: (BaseMessage | Command)[] = new Array(directCalls.length);
@@ -5634,11 +5716,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     this.throwIfBreakerTripped(config);
 
     // No interrupting call suspended — safe to run the remaining siblings.
-    const regularOutputs = await Promise.all(
-      regularPositions.map((i) => runOne(directCalls[i], i))
-    );
+    const regularOutputs = await runPositionsGroup(regularPositions);
     regularPositions.forEach((i, k) => {
-      outputs[i] = regularOutputs[k].output;
+      outputs[i] = regularOutputs[k];
     });
 
     return outputs;
@@ -5662,6 +5742,48 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     input: any,
     batchContext: DispatchBatchContext = {}
   ): Promise<T> {
+    if (this.canDeferReadFile(toolCalls, config)) {
+      const primaryIndices: number[] = [];
+      const readFileIndices: number[] = [];
+      for (let i = 0; i < toolCalls.length; i++) {
+        if (toolCalls[i].name === READ_FILE_TOOL_NAME) {
+          readFileIndices.push(i);
+        } else {
+          primaryIndices.push(i);
+        }
+      }
+      const sliceBatchContext = (indices: number[]): DispatchBatchContext => ({
+        ...batchContext,
+        ...(batchContext.batchIndices != null && {
+          batchIndices: indices.map((i) => batchContext.batchIndices![i]),
+        }),
+      });
+      const primaryResult = await this.dispatchToolEvents(
+        primaryIndices.map((i) => toolCalls[i]),
+        config,
+        sliceBatchContext(primaryIndices)
+      );
+      this.throwIfBreakerTripped(config);
+      const readFileResult = await this.dispatchToolEvents(
+        readFileIndices.map((i) => toolCalls[i]),
+        config,
+        sliceBatchContext(readFileIndices)
+      );
+      const orderedToolMessages: BaseMessage[] = new Array(toolCalls.length);
+      primaryIndices.forEach((origIdx, k) => {
+        orderedToolMessages[origIdx] = primaryResult.toolMessages[k];
+      });
+      readFileIndices.forEach((origIdx, k) => {
+        orderedToolMessages[origIdx] = readFileResult.toolMessages[k];
+      });
+      const outputs: BaseMessage[] = [
+        ...orderedToolMessages,
+        ...primaryResult.injected,
+        ...readFileResult.injected,
+      ];
+      return (Array.isArray(input) ? outputs : { messages: outputs }) as T;
+    }
+
     const { toolMessages, injected } = await this.dispatchToolEvents(
       toolCalls,
       config,
