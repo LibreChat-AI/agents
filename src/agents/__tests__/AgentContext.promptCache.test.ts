@@ -621,7 +621,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
     expect(next[anchor].text).toBe('Q2');
   });
 
-  it('keeps other OpenRouter models on their existing layouts', async () => {
+  it('keeps other OpenRouter models on the dynamic-tail layout, with or without instructions', async () => {
     const claude = await openRouterPrompt('anthropic/claude-haiku-5.5', [
       new HumanMessage('Q1'),
       new AIMessage('A1'),
@@ -640,10 +640,12 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
       [new HumanMessage('Q1'), new AIMessage('A1'), new HumanMessage('Q2')],
       ''
     );
+    /** No instructions: the per-turn text no longer becomes the system message ahead of the
+     *  history, which missed the cache on every turn. */
     expect(shape(gemini)).toEqual([
-      'system:Current timestamp: Monday',
       'human:Q1',
-      'ai:A1',
+      'ai*:A1',
+      'human:Current timestamp: Monday',
       'human*:Q2',
     ]);
   });
