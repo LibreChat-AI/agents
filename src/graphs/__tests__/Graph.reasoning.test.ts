@@ -10,7 +10,10 @@ import { ContentTypes, GraphEvents, Providers, StepTypes } from '@/common';
 import { ChatModelStreamHandler, createContentAggregator } from '@/stream';
 import { ModelEndHandler, ToolEndHandler } from '@/events';
 import { toLangChainContent } from '@/messages/langchain';
+import { OPENAI_RESPONSES_ORIGIN_KEY } from '@/messages/responsesToolRounds';
 import { ChatOpenRouter } from '@/llm/openrouter';
+import { createHandlers } from '@/utils/handlers';
+import { createRunHandlers } from '@/session';
 import { Run } from '@/run';
 
 type ReasoningKey = 'reasoning_content' | 'reasoning';
@@ -1714,4 +1717,130 @@ describe('StandardGraph final response reasoning fallback', () => {
       { type: ContentTypes.TEXT, text },
     ]);
   });
+});
+
+type CaptureHandlers = {
+  contentParts: Array<t.MessageContentComplex | undefined>;
+  handlers: Record<string, t.EventHandler>;
+};
+
+const captureSetups: Array<[string, () => CaptureHandlers]> = [
+  [
+    'a host aggregator',
+    (): CaptureHandlers => {
+      const { contentParts, aggregateContent } = createContentAggregator();
+      const aggregate = {
+        handle: (event: string, data: t.StreamEventData): void =>
+          aggregateContent({
+            event: event as GraphEvents,
+            data: data as t.RunStep,
+          }),
+      };
+      return {
+        contentParts,
+        handlers: {
+          [GraphEvents.ON_RUN_STEP]: aggregate,
+          [GraphEvents.ON_PROVIDER_OUTPUT_ITEMS]: aggregate,
+        },
+      };
+    },
+  ],
+  ['createHandlers', (): CaptureHandlers => createHandlers()],
+  [
+    'createRunHandlers',
+    (): CaptureHandlers =>
+      createRunHandlers({ runId: 'run', threadId: 'thread' }),
+  ],
+];
+
+describe('StandardGraph Responses tool round capture', () => {
+  it.each(captureSetups)(
+    'hands each call its slice of the stamped output and one round id per model response, through %s',
+    async (_name, setup) => {
+      const { contentParts, handlers } = setup();
+      const run = await Run.create<t.IState>({
+        runId: 'responses-tool-round-capture',
+        graphConfig: {
+          type: 'standard',
+          llmConfig: {
+            provider: Providers.OPENAI,
+            disableStreaming: true,
+            streamUsage: false,
+          },
+        },
+        returnContent: true,
+        skipCleanup: true,
+        customHandlers: handlers,
+      });
+      const graph = run.Graph!;
+      const functionCall = (id: string) => ({
+        id: `fc_${id}`,
+        type: 'function_call',
+        status: 'completed',
+        arguments: '{}',
+        call_id: id,
+        name: 'lookup',
+      });
+      const output = [
+        { id: 'rs_1', type: 'reasoning', summary: [] },
+        functionCall('call_a'),
+        functionCall('call_b'),
+      ];
+      const callModel = async (step: number, message: AIMessageChunk) => {
+        const metadata = {
+          thread_id: 'responses-tool-round-capture',
+          langgraph_node: 'agent=default',
+          langgraph_step: step,
+          checkpoint_ns: '',
+        };
+        const runConfig = {
+          configurable: { thread_id: 'responses-tool-round-capture' },
+          metadata,
+        };
+        graph.config = runConfig;
+        graph.overrideModel = new InvokeOnlyMessageModel(message);
+        await graph.createCallModel('default')(
+          { messages: [new HumanMessage('look up')] },
+          runConfig
+        );
+      };
+
+      await callModel(
+        1,
+        new AIMessageChunk({
+          content: '',
+          tool_calls: [
+            { id: 'call_a', name: 'lookup', args: {} },
+            { id: 'call_b', name: 'lookup', args: {} },
+          ],
+          response_metadata: {
+            output,
+            created_at: 1_000,
+            [OPENAI_RESPONSES_ORIGIN_KEY]: 'origin-a',
+          },
+        })
+      );
+      await callModel(
+        2,
+        new AIMessageChunk({
+          content: '',
+          tool_calls: [{ id: 'call_c', name: 'lookup', args: {} }],
+        })
+      );
+
+      const calls = contentParts.flatMap((part) =>
+        part?.type === ContentTypes.TOOL_CALL ? [part.tool_call as t.ToolCallPart] : []
+      );
+      expect(calls.map((call) => call.id)).toEqual(['call_a', 'call_b', 'call_c']);
+      expect(calls[0].roundId).toBeDefined();
+      expect(calls[1].roundId).toBe(calls[0].roundId);
+      expect(calls[2].roundId).toBeDefined();
+      expect(calls[2].roundId).not.toBe(calls[0].roundId);
+      expect(calls.map((call) => call.providerItems)).toEqual([
+        { origin: 'origin-a', created_at: 1_000, items: output.slice(0, 2) },
+        { origin: 'origin-a', created_at: 1_000, items: output.slice(2) },
+        undefined,
+      ]);
+    }
+  );
 });

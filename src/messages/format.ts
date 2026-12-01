@@ -83,6 +83,10 @@ import {
 } from '@/common';
 import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
 import { toLangChainContent, toLangChainMessageFields } from './langchain';
+import {
+  restoreResponsesToolRound,
+  alignProviderItemsWithCall,
+} from './responsesToolRounds';
 import { flattenLegacyContent, isLegacyConvertible } from './content';
 import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 import { isReasoningContentBlock } from './reasoningTypes';
@@ -492,6 +496,28 @@ function parseServerToolInput(args: ToolCallPart['args']): ServerToolInput {
 function getTextContent(part: MessageContentComplex): string {
   const { text } = part as { text?: unknown };
   return typeof text === 'string' ? text : '';
+}
+
+/**
+ * Text parts joined as one message's text, in one walk: undefined as soon as
+ * a part is not text. Joined with newlines and trimmed unless `preserve`.
+ */
+function joinTextParts(
+  parts: readonly MessageContentComplex[],
+  preserve: boolean
+): string | undefined {
+  let text = '';
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (part.type !== ContentTypes.TEXT) {
+      return undefined;
+    }
+    text +=
+      index === 0 || preserve
+        ? getTextContent(part)
+        : `\n${getTextContent(part)}`;
+  }
+  return preserve ? text : text.trim();
 }
 
 function hasMeaningfulAssistantContent(part: MessageContentComplex): boolean {
@@ -1321,13 +1347,28 @@ function hasToolCallOutput(part: MessageContentComplex): boolean {
   return output != null && output !== '';
 }
 
+function parseStoredContentBlocks(output: string): unknown[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(output);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function formatToolCallOutput(
-  output: ToolCallPart['output'] | undefined
+  output: ToolCallPart['output'] | undefined,
+  outputFormat?: ToolCallPart['outputFormat']
 ): MessageContent {
   if (output == null) {
     return '';
   }
-  return compactToolContent(output, HARD_MAX_TOOL_RESULT_CHARS).content;
+  const blocks =
+    outputFormat === 'blocks' && typeof output === 'string'
+      ? parseStoredContentBlocks(output)
+      : undefined;
+  return compactToolContent(blocks ?? output, HARD_MAX_TOOL_RESULT_CHARS)
+    .content;
 }
 
 /**
@@ -1541,6 +1582,11 @@ function formatAssistantMessage(
     formattedMessages.push(formattedMessage);
   };
   const finalizeFormattedMessages = (): typeof formattedMessages => {
+    if (providerRoundItems != null) {
+      for (const [roundMessage, items] of providerRoundItems) {
+        restoreResponsesToolRound(roundMessage, items);
+      }
+    }
     for (let index = 0; index < formattedMessages.length; index++) {
       const formattedMessage = formattedMessages[index];
       stampSourceMessageIdentity(
@@ -1604,6 +1650,17 @@ function formatAssistantMessage(
     );
   };
   let lastAIMessage: RoleBearingMessage<AIMessage> | null = null;
+  /**
+   * Stored provider items per restored message, one entry per call that
+   * carries them; created only when one does. A message with a call missing
+   * its items ends up with fewer entries than calls and restores none.
+   */
+  let providerRoundItems:
+    | Map<AIMessage, Array<ToolCallPart['providerItems']>>
+    | undefined;
+  /** Message and round id (`ToolCallPart.roundId`) of the last attached call. */
+  let lastRoundMessage: RoleBearingMessage<AIMessage> | undefined;
+  let lastRoundId: string | undefined;
   let hasReasoning = false;
   let pendingReasoningContent = '';
   let pendingReasoningSourcePartIndices: number[] = [];
@@ -1691,6 +1748,36 @@ function formatAssistantMessage(
       combinedProvenance
     );
     return created.message;
+  };
+
+  /**
+   * Text the model wrote between two calls of one response belongs to that
+   * response's message, in its place: a Responses round replays it from its
+   * provider items, and other providers get it where it was sent, not as an
+   * extra message after the tool results.
+   */
+  const foldRoundText = (aiMessage: RoleBearingMessage<AIMessage>): void => {
+    const preserve = preserveTextContent === true;
+    const text = joinTextParts(currentContent, preserve);
+    if (text == null) {
+      return;
+    }
+    const builder = formattedMessageProvenance.get(aiMessage);
+    if (builder != null) {
+      appendProviderProvenanceParts(builder, currentContentProvenance.parts);
+    }
+    if (Array.isArray(aiMessage.content)) {
+      aiMessage.content = [
+        ...(aiMessage.content as MessageContentComplex[]),
+        ...currentContent,
+      ] as MessageContent;
+    } else if (preserve || aiMessage.content === '' || text === '') {
+      aiMessage.content = `${aiMessage.content}${text}`;
+    } else {
+      aiMessage.content = `${aiMessage.content}\n${text}`;
+    }
+    currentContent = [];
+    currentContentProvenance = createProviderMessageProvenanceBuilder();
   };
 
   const attachPendingReasoningContent = (aiMessage: AIMessage): void => {
@@ -1877,6 +1964,9 @@ function formatAssistantMessage(
           unresolved_refs,
           resolved_args: _resolvedArgs,
           output,
+          outputFormat,
+          roundId,
+          providerItems,
           args: _args,
           ..._tool_call
         } = part.tool_call as ToolCallPart;
@@ -1935,7 +2025,21 @@ function formatAssistantMessage(
           continue;
         }
 
-        if (!lastAIMessage) {
+        const startsRound =
+          lastAIMessage == null ||
+          (roundId == null
+            ? currentContent.length > 0
+            : lastRoundMessage === lastAIMessage && lastRoundId !== roundId);
+        if (startsRound && currentContent.length > 0) {
+          appendCurrentContentProvenance(sourcePartIndices, 'model');
+          lastAIMessage = appendAIMessage(
+            joinTextParts(currentContent, preserveTextContent === true) ??
+              toLangChainContent(currentContent),
+            currentContentProvenance
+          );
+          currentContent = [];
+          currentContentProvenance = createProviderMessageProvenanceBuilder();
+        } else if (startsRound || lastAIMessage == null) {
           // "Heal" the payload by creating an AIMessage to precede the tool call
           lastAIMessage = appendAIMessage(
             '',
@@ -1944,11 +2048,15 @@ function formatAssistantMessage(
         } else {
           attachPendingReasoningContent(lastAIMessage);
           appendSourcePartIndices(lastAIMessage, 'model', sourcePartIndices);
+          if (currentContent.length > 0) {
+            foldRoundText(lastAIMessage);
+          }
         }
 
         const tool_call: ToolCallPart = _tool_call;
         // TODO: investigate; args as dictionary may need to be providers-or-tool-specific
         let args: any = _args;
+        let argsParsed = true;
         try {
           if (typeof _args === 'string') {
             args = JSON.parse(_args);
@@ -1956,10 +2064,28 @@ function formatAssistantMessage(
         } catch {
           if (typeof _args === 'string') {
             args = { input: _args };
+            argsParsed = false;
           }
         }
 
         tool_call.args = args;
+        lastRoundMessage = lastAIMessage;
+        lastRoundId = roundId;
+        if (providerItems != null) {
+          providerRoundItems ??= new Map();
+          let roundItems = providerRoundItems.get(lastAIMessage);
+          if (roundItems == null) {
+            roundItems = [];
+            providerRoundItems.set(lastAIMessage, roundItems);
+          }
+          roundItems.push(
+            alignProviderItemsWithCall(providerItems, {
+              id: tool_call.id ?? '',
+              name: tool_call.name ?? '',
+              args: argsParsed ? args : undefined,
+            })
+          );
+        }
         if (
           compactionSemanticIndex != null &&
           semanticSourceMessageId != null &&
@@ -2008,7 +2134,7 @@ function formatAssistantMessage(
                 },
               }),
               name: tool_call.name,
-              content: formatToolCallOutput(output),
+              content: formatToolCallOutput(output, outputFormat),
             }),
             'tool'
           ),

@@ -66,6 +66,11 @@ import {
   splitTypedDeltaContent,
   flattenTypedMessageContent,
 } from './typedContent';
+import {
+  getResponsesReplayOrigin,
+  createResponsesOutputGate,
+  OPENAI_RESPONSES_ORIGIN_KEY,
+} from '@/messages/responsesToolRounds';
 import { registerProviderTextChunkConstructor } from '@/llm/providerTextChunk';
 import { createResponsesToolArgumentConverter } from './responseToolArguments';
 import { isReasoningModel, _convertMessagesToOpenAIParams } from './utils';
@@ -225,14 +230,41 @@ function stripResponsesToolCacheControl<T>(tools: T): T {
   }) as T;
 }
 
+type ResponsesReplayTarget = {
+  replayOrigin: string;
+  zdrEnabled?: boolean;
+};
+
 function projectOpenAIResponsesProviderMessages(
-  messages: BaseMessage[]
+  messages: BaseMessage[],
+  target: ResponsesReplayTarget
 ): BaseMessage[] {
   return projectOpenAIResponsesToolMessageContent(
     stripAnthropicCacheControl(
       stripBedrockCacheControl(projectToolStreamContentForProvider(messages))
+    ),
+    undefined,
+    createResponsesOutputGate(
+      target.replayOrigin,
+      target.zdrEnabled === true,
+      Math.floor(Date.now() / 1000)
     )
   );
+}
+
+/**
+ * Marks a finished response's output with the origin that produced it. The
+ * origin is a digest, so it is read only for the chunk that carries output.
+ */
+function stampResponsesReplayOrigin(
+  message: BaseMessage,
+  target: ResponsesStreamTarget
+): void {
+  const metadata = (message as AIMessage).response_metadata;
+  if (!Array.isArray(metadata.output)) {
+    return;
+  }
+  metadata[OPENAI_RESPONSES_ORIGIN_KEY] = target.replayOrigin;
 }
 
 type ResponsesRequest =
@@ -245,6 +277,7 @@ type ResponsesStreamChunkOptions = {
   promptIndex?: number;
   signal?: AbortSignal;
 };
+type ResponsesStreamTarget = { replayOrigin: string };
 type CacheableChatPart = {
   type: 'text' | 'image_url' | 'input_audio' | 'file' | 'refusal';
   prompt_cache_breakpoint?: { mode: 'explicit' };
@@ -1203,6 +1236,7 @@ function getResponsesStreamError(
 async function* convertLibreChatResponsesStream(
   stream: AsyncIterable<OpenAIClient.Responses.ResponseStreamEvent>,
   options: ResponsesStreamChunkOptions,
+  target: ResponsesStreamTarget,
   runManager?: CallbackManagerForLLMRun
 ): AsyncGenerator<ChatGenerationChunk> {
   const seenReplayPositions = new Set<string>();
@@ -1226,6 +1260,7 @@ async function* convertLibreChatResponsesStream(
       remapResponsesTextBlockIndex(chunk, event, responsesTextBlockIndices);
       attachResponsesReplayPosition(chunk, event, seenReplayPositions);
       attachCacheWriteUsage(chunk.message);
+      stampResponsesReplayOrigin(chunk.message, target);
       await runManager?.handleLLMNewToken(
         chunk.text || '',
         {
@@ -2434,6 +2469,13 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
 class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
   protected firstPartyEndpoint?: boolean;
 
+  get replayOrigin(): string {
+    return getResponsesReplayOrigin(
+      this.model,
+      this.clientConfig.baseURL ?? ''
+    );
+  }
+
   /** @see {@link astraRulesApply} */
   protected get astraRulesApply(): boolean {
     return astraRulesApply(this.model, this.firstPartyEndpoint);
@@ -2536,12 +2578,13 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
     runManager?: CallbackManagerForLLMRun
   ): Promise<ChatResult> {
     const result = await super._generate(
-      projectOpenAIResponsesProviderMessages(messages),
+      projectOpenAIResponsesProviderMessages(messages, this),
       options,
       runManager
     );
     for (const generation of result.generations) {
       attachCacheWriteUsage(generation.message);
+      stampResponsesReplayOrigin(generation.message, this);
     }
     return result;
   }
@@ -2551,7 +2594,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
     options: this['ParsedCallOptions'],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    const projectedMessages = projectOpenAIResponsesProviderMessages(messages);
+    const projectedMessages = projectOpenAIResponsesProviderMessages(messages, this);
     const stream = await this.completionWithRetry(
       {
         ...this.invocationParams(options),
@@ -2564,7 +2607,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
       },
       options
     );
-    yield* convertLibreChatResponsesStream(stream, options, runManager);
+    yield* convertLibreChatResponsesStream(stream, options, this, runManager);
   }
 
   async *_streamChatModelEvents(
@@ -2573,7 +2616,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatModelStreamEvent> {
     yield* super._streamChatModelEvents(
-      projectOpenAIResponsesProviderMessages(messages),
+      projectOpenAIResponsesProviderMessages(messages, this),
       options,
       runManager
     );
@@ -2757,6 +2800,20 @@ class LibreChatAzureOpenAICompletions extends OriginalAzureChatOpenAICompletions
 class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
   protected firstPartyEndpoint?: boolean;
 
+  get replayOrigin(): string {
+    return getResponsesReplayOrigin(
+      this.model,
+      [
+        this.azureOpenAIEndpoint,
+        this.azureOpenAIBasePath,
+        this.azureOpenAIApiInstanceName,
+        this.azureOpenAIApiDeploymentName,
+        /** Selects the backend when no Azure key or token provider is set. */
+        this.clientConfig.baseURL,
+      ].join('|')
+    );
+  }
+
   /** @see {@link astraRulesApply} */
   protected get astraRulesApply(): boolean {
     return astraRulesApply(this.model, this.firstPartyEndpoint);
@@ -2828,12 +2885,13 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
     runManager?: CallbackManagerForLLMRun
   ): Promise<ChatResult> {
     const result = await super._generate(
-      projectOpenAIResponsesProviderMessages(messages),
+      projectOpenAIResponsesProviderMessages(messages, this),
       options,
       runManager
     );
     for (const generation of result.generations) {
       attachCacheWriteUsage(generation.message);
+      stampResponsesReplayOrigin(generation.message, this);
     }
     return result;
   }
@@ -2843,7 +2901,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
     options: this['ParsedCallOptions'],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    const projectedMessages = projectOpenAIResponsesProviderMessages(messages);
+    const projectedMessages = projectOpenAIResponsesProviderMessages(messages, this);
     const stream = await this.completionWithRetry(
       {
         ...this.invocationParams(options),
@@ -2856,7 +2914,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
       },
       options
     );
-    yield* convertLibreChatResponsesStream(stream, options, runManager);
+    yield* convertLibreChatResponsesStream(stream, options, this, runManager);
   }
 
   async *_streamChatModelEvents(
@@ -2865,7 +2923,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatModelStreamEvent> {
     yield* super._streamChatModelEvents(
-      projectOpenAIResponsesProviderMessages(messages),
+      projectOpenAIResponsesProviderMessages(messages, this),
       options,
       runManager
     );
