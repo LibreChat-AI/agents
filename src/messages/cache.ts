@@ -966,8 +966,8 @@ export function isNovaModelId(modelId: string | undefined): boolean {
   return modelId?.toLowerCase().includes('amazon.nova') === true;
 }
 
-/** Whether a message is a tool result or carries tool calls, in LangChain or serialized form. */
-function isBedrockToolTurn(
+/** Whether a message is a tool result or carries tool calls, judged without reading its content. */
+function isBedrockToolMessage(
   message: MessageWithContent,
   messageType: string | undefined,
   messageRole: string | undefined
@@ -976,21 +976,17 @@ function isBedrockToolTurn(
     return true;
   }
   const toolCalls = (message as { tool_calls?: unknown }).tool_calls;
-  if (Array.isArray(toolCalls) && toolCalls.length > 0) {
-    return true;
-  }
-  const content = message.content;
+  return Array.isArray(toolCalls) && toolCalls.length > 0;
+}
+
+/** Whether a content block is a tool call or tool result, in Anthropic or Converse form. */
+function isBedrockToolBlock(block: object): boolean {
+  const type = (block as { type?: unknown }).type;
   return (
-    Array.isArray(content) &&
-    content.some((block) => {
-      const type = (block as { type?: unknown }).type;
-      return (
-        type === 'tool_use' ||
-        type === 'tool_result' ||
-        'toolUse' in (block as object) ||
-        'toolResult' in (block as object)
-      );
-    })
+    type === 'tool_use' ||
+    type === 'tool_result' ||
+    'toolUse' in block ||
+    'toolResult' in block
   );
 }
 
@@ -1084,18 +1080,22 @@ export function addBedrockTailCacheControl<
       originalMessage instanceof BaseMessage &&
       hasComputerCallOutputMarker(originalMessage);
     /** Some models (Amazon Nova) reject a cache point in a message holding a tool result or
-     *  tool call, so the tail moves back to the last turn without one. */
-    const isExcludedToolTurn =
-      options.excludeToolTurns === true &&
-      isBedrockToolTurn(originalMessage, messageType, messageRole);
+     *  tool call, so the tail moves back to the last turn without one. Only asked while another
+     *  cache point can still be placed; tool blocks are caught by the block loop below. */
     const isHumanMessage = messageType === 'human' || messageRole === 'user';
-    const canPlaceCachePoint =
-      (cachePointsPlaced === 0 ||
-        (cachePointsPlaced < maxCachePoints && isHumanMessage)) &&
+    const hasOpenSlot =
+      cachePointsPlaced === 0 ||
+      (cachePointsPlaced < maxCachePoints && isHumanMessage);
+    const excludeToolBlocks = options.excludeToolTurns === true && hasOpenSlot;
+    let canPlaceCachePoint =
+      hasOpenSlot &&
       !isEmptyString &&
       !isSyntheticMetaMessage(originalMessage) &&
       !isComputerOutput &&
-      !isExcludedToolTurn &&
+      !(
+        excludeToolBlocks &&
+        isBedrockToolMessage(originalMessage, messageType, messageRole)
+      ) &&
       (typeof content === 'string' || hasArrayContent);
 
     if (!canPlaceCachePoint && !hasArrayContent && !hasSerializationProps) {
@@ -1114,6 +1114,13 @@ export function addBedrockTailCacheControl<
         if (isCachePoint(block)) {
           modified = true;
           continue;
+        }
+        if (
+          canPlaceCachePoint &&
+          excludeToolBlocks &&
+          isBedrockToolBlock(block)
+        ) {
+          canPlaceCachePoint = false;
         }
         const cloned = { ...block };
         if ('cache_control' in cloned) {
