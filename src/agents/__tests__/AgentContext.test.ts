@@ -434,14 +434,13 @@ describe('AgentContext', () => {
 
     describe('Bedrock tail marker on a long history', () => {
       const point = { cachePoint: { type: 'default', ttl: '1h' } };
-      const build = (): AgentContext =>
+      const build = (
+        model = 'anthropic.claude-sonnet-4-5-20250929-v1:0'
+      ): AgentContext =>
         createBasicContext({
           agentConfig: {
             provider: Providers.BEDROCK,
-            clientOptions: {
-              model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
-              promptCache: true,
-            },
+            clientOptions: { model, promptCache: true },
             instructions: 'Stable instructions',
             additional_instructions: 'Per-turn context',
           },
@@ -483,6 +482,35 @@ describe('AgentContext', () => {
           JSON.stringify(message.content).includes('A19"},{"cachePoint')
         );
         expect(anchored).toBeGreaterThan(0);
+      });
+
+      it('keeps Nova cache points off the tool turns of the current run', async () => {
+        const toolLoop = [
+          new HumanMessage('Latest'),
+          new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'call_1', name: 'search', args: { q: 'x' } }],
+          }),
+          new ToolMessage({ content: 'Result', tool_call_id: 'call_1' }),
+        ];
+        const history = [...turns(12), ...toolLoop];
+        const marked = (result: BaseMessage[]): string[] =>
+          result
+            .filter((message) =>
+              JSON.stringify(message.content).includes('cachePoint')
+            )
+            .map((message) => message.getType());
+
+        const nova = await build('us.amazon.nova-lite-v1:0')
+          .systemRunnable!.invoke(history);
+        const claude = await build().systemRunnable!.invoke(history);
+
+        /** The system message, the end of the history and the latest question. */
+        expect(marked(nova)).toEqual(['system', 'ai', 'human']);
+        expect(
+          JSON.stringify(nova[nova.length - 3].content)
+        ).toContain('cachePoint');
+        expect(marked(claude)).toEqual(['system', 'ai', 'tool']);
       });
     });
 

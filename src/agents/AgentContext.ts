@@ -30,6 +30,7 @@ import {
   addTailCacheControl,
   isSyntheticMetaMessage,
   addBedrockTailCacheControl,
+  isNovaModelId,
   stripBedrockCacheControl,
   stripAnthropicCacheControl,
   addCacheControlToStablePrefixMessages,
@@ -99,6 +100,8 @@ type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;
 /** Anthropic's limit of cache_control blocks per request. */
 const MAX_PROMPT_CACHE_BREAKPOINTS = 4;
 
+type BedrockTailOptions = Parameters<typeof addBedrockTailCacheControl>[2];
+
 /** The last messages the Bedrock tail marker can land on or be stripped from. */
 const BEDROCK_TAIL_WINDOW = 8;
 
@@ -128,15 +131,20 @@ function hasMarkerBefore(messages: readonly BaseMessage[], end: number): boolean
  */
 function addBedrockTailWithinWindow(
   messages: BaseMessage[],
-  ttl: PromptCacheTtl | undefined
+  ttl: PromptCacheTtl | undefined,
+  options: BedrockTailOptions
 ): BaseMessage[] {
   const start = messages.length - BEDROCK_TAIL_WINDOW;
   if (start <= 0 || hasMarkerBefore(messages, start)) {
-    return addBedrockTailCacheControl(messages, ttl);
+    return addBedrockTailCacheControl(messages, ttl, options);
   }
-  const window = addBedrockTailCacheControl(messages.slice(start), ttl);
+  const window = addBedrockTailCacheControl(
+    messages.slice(start),
+    ttl,
+    options
+  );
   if (!hasMarkerBefore(window, window.length)) {
-    return addBedrockTailCacheControl(messages, ttl);
+    return addBedrockTailCacheControl(messages, ttl, options);
   }
   return [...messages.slice(0, start), ...window];
 }
@@ -1381,11 +1389,17 @@ export class AgentContext {
     if (this.hasBedrockPromptCache()) {
       // The opening message is not an anchor, as for Anthropic.
       const bedrockTtl = this.getBedrockPromptCacheTtl();
+      /** Nova rejects a cache point on a tool result or a tool call. */
+      const options = { excludeToolTurns: isNovaModelId(this.getBedrockModel()) };
       return [
         ...stripBedrockCacheControl(stablePrefix.slice(0, 1)),
-        ...addBedrockTailWithinWindow(stablePrefix.slice(1), bedrockTtl),
+        ...addBedrockTailWithinWindow(
+          stablePrefix.slice(1),
+          bedrockTtl,
+          options
+        ),
         ...tail,
-        ...addBedrockTailCacheControl(trailingMessages, bedrockTtl),
+        ...addBedrockTailCacheControl(trailingMessages, bedrockTtl, options),
       ];
     }
     const ttl = this.getPromptCacheTtl(promptCacheProvider);
@@ -1579,8 +1593,12 @@ export class AgentContext {
       | undefined;
     return resolveBedrockPromptCacheTtl(
       bedrockOptions?.promptCacheTtl,
-      (bedrockOptions as { model?: string } | undefined)?.model
+      this.getBedrockModel()
     );
+  }
+
+  private getBedrockModel(): string | undefined {
+    return (this.clientOptions as { model?: string } | undefined)?.model;
   }
 
   private buildSystemMessage({
