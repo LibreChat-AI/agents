@@ -2,6 +2,7 @@ import { Tokenizer } from 'ai-tokenizer';
 import { isProxy } from 'node:util/types';
 import type { AIMessage, BaseMessage } from '@langchain/core/messages';
 import {
+  readNativeBytes,
   isComputerCallOutputContent,
   isAtomicToolContentBlock,
   serializeStructuredValueBounded,
@@ -434,6 +435,39 @@ const asRecord = (value: unknown): Record<string, unknown> | undefined =>
     ? (value as Record<string, unknown>)
     : undefined;
 
+/** MIME types of the file extensions a Responses `input_file` commonly names. */
+const MIME_TYPES_BY_EXTENSION: Record<string, string> = {
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  tsv: 'text/tab-separated-values',
+  html: 'text/html',
+  htm: 'text/html',
+  xml: 'text/xml',
+  json: 'text/plain',
+  yaml: 'text/plain',
+  yml: 'text/plain',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+};
+
+/**
+ * The MIME type a file name implies: '' (read as a PDF, as an untyped file block is) when it has
+ * no extension, and a binary type, priced by size, for an extension it does not know.
+ */
+function mimeTypeOfFilename(filename: string): string {
+  const dot = filename.lastIndexOf('.');
+  if (dot < 0 || dot === filename.length - 1) return '';
+  const extension = filename.slice(dot + 1).toLowerCase();
+  return Object.prototype.hasOwnProperty.call(MIME_TYPES_BY_EXTENSION, extension)
+    ? MIME_TYPES_BY_EXTENSION[extension]
+    : 'application/octet-stream';
+}
+
 /**
  * Estimates an OpenAI Responses `input_file` block. Inline `file_data` (a `data:` URL or bare
  * base64) is priced like a base64 file block of the same MIME type; a `file_id` or `file_url`
@@ -446,7 +480,9 @@ function estimateInputFileTokens(
 ): number | undefined {
   const fileData = readTokenMetadataProperty(block, 'file_data', 'file_data');
   if (typeof fileData === 'string' && fileData.length > 0) {
-    let mimeType = '';
+    const filename = readTokenMetadataProperty(block, 'filename', 'filename');
+    let mimeType =
+      typeof filename === 'string' ? mimeTypeOfFilename(filename) : '';
     let data = fileData;
     if (fileData.startsWith('data:')) {
       const comma = fileData.indexOf(',');
@@ -507,12 +543,11 @@ function estimateBedrockDocumentTokens(
     'bytes',
     'document.source.bytes'
   );
-  let byteLength = 0;
-  if (typeof bytes === 'string') {
-    byteLength = Buffer.byteLength(bytes, 'base64');
-  } else if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes)) {
-    byteLength = bytes.byteLength;
-  }
+  const native = typeof bytes === 'string' ? undefined : readNativeBytes(bytes);
+  const byteLength =
+    typeof bytes === 'string'
+      ? Buffer.byteLength(bytes, 'base64')
+      : (native?.byteLength ?? 0);
   if (byteLength === 0) {
     return URL_DOCUMENT_FALLBACK_TOKENS;
   }
@@ -530,18 +565,11 @@ function estimateBedrockDocumentTokens(
   if (!BEDROCK_TEXT_DOCUMENT_FORMATS.has(format)) {
     return Math.ceil(byteLength / BINARY_DOCUMENT_BYTES_PER_TOKEN);
   }
-  if (typeof bytes === 'string') {
-    return getTokenCount(Buffer.from(bytes, 'base64').toString('utf8'));
+  let decoded = Buffer.from(typeof bytes === 'string' ? bytes : '', 'base64');
+  if (native != null) {
+    decoded = Buffer.from(native.buffer, native.byteOffset, native.byteLength);
   }
-  const view =
-    bytes instanceof ArrayBuffer
-      ? new Uint8Array(bytes)
-      : new Uint8Array(
-        (bytes as ArrayBufferView).buffer,
-        (bytes as ArrayBufferView).byteOffset,
-        byteLength
-      );
-  return getTokenCount(Buffer.from(view).toString('utf8'));
+  return getTokenCount(decoded.toString('utf8'));
 }
 
 /** File blocks in provider shapes the generic document path does not read. */

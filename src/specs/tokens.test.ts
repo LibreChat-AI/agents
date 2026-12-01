@@ -1049,6 +1049,47 @@ describe('getTokenCountForMessage', () => {
       ).toBe(2103);
     });
 
+    test('reads the file type of bare base64 input_file data from its name', () => {
+      const data = Buffer.from(text).toString('base64');
+      expect(
+        count({ type: 'input_file', filename: 'notes.txt', file_data: data })
+      ).toBe(3 + Math.ceil(text.length * 1.05));
+      expect(
+        count({ type: 'input_file', filename: 'report.pdf', file_data: 'A'.repeat(150_000) })
+      ).toBe(3153);
+      // An unknown extension is priced by decoded size, not as a short PDF.
+      const binary = Buffer.alloc(120_000, 1).toString('base64');
+      expect(
+        count({ type: 'input_file', filename: 'data.bin', file_data: binary })
+      ).toBe(3 + Math.ceil(30_000 * 1.05));
+    });
+
+    test('reads Bedrock bytes without running accessors or proxy traps', () => {
+      let calls = 0;
+      const bytes = new Uint8Array(Buffer.from(text));
+      Object.defineProperty(bytes, 'byteLength', {
+        get() {
+          calls++;
+          throw new Error('accessor ran');
+        },
+      });
+      const trapped = new Proxy(new Uint8Array(8), {
+        getPrototypeOf() {
+          calls++;
+          throw new Error('trap ran');
+        },
+      });
+      for (const value of [bytes, trapped]) {
+        expect(
+          count({
+            type: 'document',
+            document: { name: 'notes', format: 'txt', source: { bytes: value } },
+          })
+        ).toBe(3 + Math.ceil(2000 * 1.05));
+      }
+      expect(calls).toBe(0);
+    });
+
     test('prices a Bedrock PDF of raw bytes per page', () => {
       // 112,500 bytes = 150,000 base64 chars = 2 pages
       const bytes = Buffer.alloc(112_500, 7);
