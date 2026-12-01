@@ -188,6 +188,7 @@ async function createSummarizationRun(opts: {
   tools?: t.GraphTools;
   indexTokenCountMap?: Record<string, number>;
   llmConfigOverride?: Record<string, unknown>;
+  summarizationParameters?: t.SummarizationConfig['parameters'];
   maxSummaryTokens?: number;
   summaryPrompt?: string;
   summaryReserveRatio?: number;
@@ -210,6 +211,7 @@ async function createSummarizationRun(opts: {
       summarizationConfig: {
         provider: opts.summarizationProvider,
         model: opts.summarizationModel,
+        parameters: opts.summarizationParameters,
         maxSummaryTokens: opts.maxSummaryTokens,
         prompt: opts.summaryPrompt,
         updatePrompt: opts.summaryPrompt,
@@ -1105,10 +1107,12 @@ const hasAnthropic = hasEnv('ANTHROPIC_API_KEY');
         summaryReserveRatio: 0.2,
         maxSummaryTokens: 2048,
         llmConfigOverride: {
-          thinking: {
-            type: 'enabled',
-            budget_tokens: 1024,
-          },
+          thinking: { type: 'adaptive', display: 'summarized' },
+          outputConfig: { effort: 'low' },
+        },
+        summarizationParameters: {
+          thinking: undefined,
+          outputConfig: undefined,
         },
       });
       return { run, contentParts };
@@ -2753,9 +2757,14 @@ const hasAnyApiKey = hasAnyEnv(['ANTHROPIC_API_KEY', 'OPENAI_API_KEY']);
         summaryReserveRatio: 0.2,
         maxSummaryTokens: 300,
         tools: [],
-        llmConfigOverride: {
-          maxTokens: 128,
-        },
+        llmConfigOverride:
+          agentProvider === Providers.ANTHROPIC
+            ? { maxTokens: 2048, outputConfig: { effort: 'low' } }
+            : { maxTokens: 128 },
+        summarizationParameters:
+          agentProvider === Providers.ANTHROPIC
+            ? { outputConfig: undefined }
+            : undefined,
       });
     };
 
