@@ -32,7 +32,10 @@ import {
   resolveStreamDelay,
   isSignalAborted,
 } from '@/llm/stream/smoother';
-import { _makeMessageChunkFromAnthropicEvent } from './utils/message_outputs';
+import {
+  anthropicResponseToChatMessages,
+  _makeMessageChunkFromAnthropicEvent,
+} from './utils/message_outputs';
 import { convertAnthropicStream } from './utils/stream_events';
 import { getCurrentClaudeDefaultMaxTokens } from './defaults';
 import { withCurrentTurnContainer } from './utils/container';
@@ -636,6 +639,28 @@ export class CustomAnthropic extends ChatAnthropicMessages {
       stripUnsupportedAssistantPrefill(request),
       options
     );
+  }
+
+  /**
+   * LangChain's own non-streaming path formats messages with its converter, which skips this
+   * package's (document citations without their documents, among others); format them here instead.
+   */
+  override async _generateNonStreaming(
+    messages: BaseMessage[],
+    params: Parameters<ChatAnthropicMessages['_generateNonStreaming']>[1],
+    requestOptions: AnthropicRequestOptions
+  ): ReturnType<ChatAnthropicMessages['_generateNonStreaming']> {
+    const formattedMessages = _convertMessagesToAnthropicPayload(messages);
+    const { content, ...additionalKwargs } = await this.completionWithRetry(
+      { ...params, stream: false, ...formattedMessages },
+      requestOptions
+    );
+    const generations = anthropicResponseToChatMessages(
+      content,
+      additionalKwargs
+    );
+    const { role: _role, type: _type, ...rest } = additionalKwargs;
+    return { generations, llmOutput: rest };
   }
 
   async *_streamChatModelEvents(

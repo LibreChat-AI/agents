@@ -32,6 +32,10 @@ import {
   AnthropicSearchResultBlockParam,
   AnthropicCompactionBlockParam,
   AnthropicToolResponse,
+  AnthropicMessageParam,
+  AnthropicTextCitationParam,
+  AnthropicContentBlockParam,
+  AnthropicDocumentCitationParam,
 } from '../types';
 import {
   cloneToolMessageWithContent,
@@ -1242,9 +1246,77 @@ export function _convertMessagesToAnthropicPayload(
     }
   });
   return {
-    messages: mergeMessages(formattedMessages),
+    messages: dropOrphanDocumentCitations(mergeMessages(formattedMessages)),
     system,
   } as AnthropicMessageCreateParams;
+}
+
+const isDocumentCitation = (
+  citation: AnthropicTextCitationParam
+): citation is AnthropicDocumentCitationParam =>
+  citation.type === 'char_location' ||
+  citation.type === 'page_location' ||
+  citation.type === 'content_block_location';
+
+/**
+ * Documents a block puts in the request: a document block itself, documents a client tool
+ * returned, or the page a web fetch returned. Citations index into all of them.
+ */
+function countDocuments(block: AnthropicContentBlockParam): number {
+  switch (block.type) {
+  case 'document':
+    return 1;
+  case 'tool_result':
+    return Array.isArray(block.content)
+      ? block.content.filter((inner) => inner.type === 'document').length
+      : 0;
+  case 'web_fetch_tool_result':
+    return block.content.type === 'web_fetch_result' ? 1 : 0;
+  default:
+    return 0;
+  }
+}
+
+/**
+ * Removes document citations whose `document_index` points past the documents this request
+ * carries. A replayed answer keeps the citations it was given, but compaction or pruning can send
+ * it without the user message that held the documents, and Anthropic rejects such a request with
+ * "Invalid document index". The answer's text stays; only the dangling citation goes.
+ */
+function dropOrphanDocumentCitations(
+  messages: AnthropicMessageParam[]
+): AnthropicMessageParam[] {
+  let documentCount = 0;
+  let citesDocument = false;
+  for (const message of messages) {
+    if (typeof message.content === 'string') continue;
+    for (const block of message.content) {
+      documentCount += countDocuments(block);
+      citesDocument ||=
+        block.type === 'text' &&
+        block.citations?.some(isDocumentCitation) === true;
+    }
+  }
+  if (!citesDocument) return messages;
+
+  const isValid = (citation: AnthropicTextCitationParam): boolean =>
+    !isDocumentCitation(citation) || citation.document_index < documentCount;
+  const pruned = (
+    block: AnthropicContentBlockParam
+  ): AnthropicContentBlockParam => {
+    if (block.type !== 'text' || block.citations == null) return block;
+    const kept = block.citations.filter(isValid);
+    if (kept.length === block.citations.length) return block;
+    const { citations: _dropped, ...rest } = block;
+    return kept.length > 0 ? { ...rest, citations: kept } : rest;
+  };
+  return messages.map((message) => {
+    if (typeof message.content === 'string') return message;
+    const content = message.content.map(pruned);
+    return content.some((block, index) => block !== message.content[index])
+      ? { ...message, content }
+      : message;
+  });
 }
 
 /** Claude 4.6 and every later release (5.x, Fable, Mythos) reject a trailing assistant prefill. */
