@@ -821,19 +821,15 @@ function parseSearchResults(stdout: string): t.ToolSearchResponse {
   return parsed;
 }
 
-/**
- * Formats search results as structured JSON for efficient parsing.
- * @param searchResponse - The parsed search response
- * @param nameFormat - Whether to show 'full' names (tool_mcp_server) or 'base' names (tool only)
- * @param notes - Diagnostics about requested servers that were not searched;
- * carried inside the JSON so the output stays parseable
- * @returns JSON string with search results
- */
 const TOOL_SEARCH_NEXT_GUIDANCE =
   'call these directly; they stay loaded for the rest of the conversation';
 
 type ToolSearchRef = t.ToolSearchResponse['tool_references'][number];
 
+/**
+ * Loaded tools whose full or base name equals the whole query or one of its words, so a model
+ * searching for a tool it already has is told so instead of reading an empty result.
+ */
 function findLoadedNameHits(
   loadedTools: readonly t.LCTool[],
   query: string,
@@ -859,9 +855,10 @@ function findLoadedNameHits(
         tool_name: lcTool.name,
         match_score: 1,
         matched_field: 'name',
-        snippet: lcTool.description
-          ? lcTool.description.slice(0, 120)
-          : lcTool.name,
+        snippet:
+          lcTool.description != null && lcTool.description !== ''
+            ? lcTool.description.slice(0, 120)
+            : lcTool.name,
       });
       if (hits.length >= maxResults) {
         break;
@@ -871,6 +868,14 @@ function findLoadedNameHits(
   return hits;
 }
 
+/**
+ * Formats search results as structured JSON for efficient parsing.
+ * @param searchResponse - The parsed search response
+ * @param nameFormat - Whether to show 'full' names (tool_mcp_server) or 'base' names (tool only)
+ * @param notes - Diagnostics about requested servers that were not searched;
+ * carried inside the JSON so the output stays parseable
+ * @returns JSON string with search results
+ */
 function formatSearchResults(
   searchResponse: t.ToolSearchResponse,
   nameFormat: t.McpNameFormat = 'full',
@@ -1417,11 +1422,16 @@ ${mcpNote}${toolsListSection}
           filterNotes,
           loadedStatusByTool
         );
+        /** Load only the deferred tools the model was shown: loaded hits take display slots, and
+         *  a tool loaded without being listed would be one the model never hears about. */
+        const shownDeferred = displayReferences.filter(
+          (ref) => loadedStatusByTool.get(ref.tool_name) === 'loaded'
+        );
 
         return [
           formattedOutput,
           {
-            tool_references: searchResponse.tool_references,
+            tool_references: shownDeferred,
             metadata: {
               total_searched: searchResponse.total_tools_searched,
               pattern: searchResponse.pattern_used,

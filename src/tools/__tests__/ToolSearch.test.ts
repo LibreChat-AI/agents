@@ -1755,4 +1755,52 @@ describe('tool_search loaded status and already-loaded name hits', () => {
     });
     expect(artifact.tool_references).toEqual([]);
   });
+
+  it('loads only the deferred tools it lists when loaded hits take display slots', async () => {
+    const registry = new Map(
+      [
+        {
+          name: 'search',
+          description: 'Search the docs',
+          defer_loading: false,
+        },
+        {
+          name: 'search_web',
+          description: 'search the web',
+          defer_loading: true,
+        },
+        {
+          name: 'search_news',
+          description: 'search the news',
+          defer_loading: true,
+        },
+      ].map((entry) => [
+        entry.name,
+        { ...entry, parameters: { type: 'object', properties: {} } },
+      ])
+    );
+    const tool = createToolSearch({
+      mode: 'local',
+      toolRegistry: registry as never,
+    });
+    const [raw, artifact] = (await tool.func({
+      query: 'search',
+      max_results: 2,
+    })) as [string, { tool_references: { tool_name: string }[] }];
+    const parsed = JSON.parse(raw) as {
+      tools: { name: string; status: string }[];
+    };
+
+    expect(parsed.tools).toHaveLength(2);
+    expect(parsed.tools[0]).toMatchObject({
+      name: 'search',
+      status: 'already_loaded',
+    });
+    const listed = parsed.tools
+      .filter((entry) => entry.status === 'loaded')
+      .map((entry) => entry.name);
+    expect(artifact.tool_references.map((ref) => ref.tool_name)).toEqual(
+      listed
+    );
+  });
 });
