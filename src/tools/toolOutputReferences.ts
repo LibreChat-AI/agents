@@ -85,19 +85,14 @@ export function buildReferencePrefix(key: string): string {
 }
 
 /**
- * Whether `args` hold a `{{toolNturnM}}` placeholder anywhere. Only such calls
- * persist the arguments the model wrote: their substituted form can carry
- * whole stored outputs.
+ * Whether `args` may hold a `{{toolNturnM}}` placeholder: any string value
+ * containing `{{tool`. Only such calls persist the arguments the model wrote,
+ * since their substituted form can carry whole stored outputs. Walks the
+ * values without serializing them; a near miss such as `{{toolbar}}` only
+ * means the completion compares two identical forms and keeps one.
  */
 export function hasReferencePlaceholder(args: unknown): boolean {
-  if (args == null) return false;
-  try {
-    return TOOL_OUTPUT_REF_PATTERN.test(
-      typeof args === 'string' ? args : JSON.stringify(args)
-    );
-  } catch {
-    return false;
-  }
+  return hasAnyPlaceholder(args);
 }
 
 /** Stable registry key for a tool output. */

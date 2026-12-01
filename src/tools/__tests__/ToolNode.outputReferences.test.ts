@@ -2274,7 +2274,7 @@ describe('ToolNode tool output references', () => {
       expect(getRefKey(result.messages[0])).toBe('tool0turn1');
     });
 
-    it('seeds a run from the keys already in its input history', async () => {
+    it('numbers a run past the keys already in its input history', async () => {
       const created = await Run.create<t.IState>({
         runId: 'seed-run',
         graphConfig: {
@@ -2286,6 +2286,7 @@ describe('ToolNode tool output references', () => {
               clientOptions: { modelName: 'gpt-4o-mini', apiKey: 'test-key' },
               instructions: 'x',
               maxContextTokens: 8000,
+              tools: [createEchoTool({ capturedArgs: [], outputs: ['new'] })],
             },
           ],
         },
@@ -2293,7 +2294,9 @@ describe('ToolNode tool output references', () => {
         returnContent: true,
         skipCleanup: true,
       });
-      created.Graph?.overrideTestModel(['ok'], 10);
+      created.Graph?.overrideTestModel(['ok', 'done'], 1, [
+        { id: 'n1', name: 'echo', args: { command: 'y' }, type: 'tool_call' },
+      ]);
 
       await created.processStream(
         {
@@ -2314,8 +2317,10 @@ describe('ToolNode tool output references', () => {
         { configurable: { thread_id: 'seed-thread' }, version: 'v2' }
       );
 
-      const registry = created.Graph?.getOrCreateToolOutputRegistry();
-      expect(registry?.nextTurn('seed-run')).toBe(7);
+      const produced = (created.getRunMessages() ?? []).filter(
+        (m): m is ToolMessage => m instanceof ToolMessage
+      );
+      expect(produced.map(getRefKey)).toEqual(['tool0turn7']);
     });
   });
 });
