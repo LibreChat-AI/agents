@@ -994,6 +994,37 @@ describe('formatAgentMessages with tools parameter', () => {
       expect(round.response_metadata.output).toBeUndefined();
     });
 
+    it('restores no items when the stored calls do not match the message calls one to one', () => {
+      const fc = (callId: string) => ({
+        id: `fc_${callId}`,
+        type: 'function_call',
+        status: 'completed',
+        arguments: '{}',
+        call_id: callId,
+        name: 'lookup',
+      });
+      const restore = (items: unknown[]) => {
+        const payload: TPayload = [
+          { role: 'user', content: 'go' },
+          {
+            role: 'assistant',
+            content: [toolCall('a', { providerItems: { origin: 'o', items } })],
+          },
+        ];
+        const { messages } = formatAgentMessages(payload);
+        return messages.find((m) => m instanceof AIMessage) as AIMessage;
+      };
+
+      for (const items of [
+        [fc('a'), fc('extra')],
+        [{ id: 'rs_1', type: 'reasoning', summary: [] }],
+      ]) {
+        const round = restore(items);
+        expect(round.tool_calls).toHaveLength(1);
+        expect(round.response_metadata.output).toBeUndefined();
+      }
+    });
+
     it('parses stored content blocks back into blocks', () => {
       const blocks = [{ type: 'text', text: 'one' }];
       const payload: TPayload = [

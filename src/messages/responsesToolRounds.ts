@@ -37,22 +37,43 @@ const REPLAYABLE_ITEM_TYPES: ReadonlySet<string> = new Set([
 /** Largest serialized size of the items stored for one tool call. */
 const MAX_PROVIDER_ITEMS_CHARS = 512_000;
 
-function isReplayableProviderItems(
-  providerItems: t.ProviderOutputItems | undefined
-): providerItems is t.ProviderOutputItems {
-  if (
-    providerItems == null ||
-    typeof providerItems.origin !== 'string' ||
-    !Array.isArray(providerItems.items) ||
-    providerItems.items.length === 0
-  ) {
-    return false;
+function isReplayableItem(item: OutputItem | null | undefined): boolean {
+  return REPLAYABLE_ITEM_TYPES.has(item?.type ?? '');
+}
+
+/**
+ * Adds a value's serialized length to `total` without building the string:
+ * string lengths plus quotes, keys and separators, a fixed width per scalar.
+ * Stops counting once past the cap, so an oversized item costs no full walk.
+ */
+function addSerializedChars(value: unknown, total: number): number {
+  if (total > MAX_PROVIDER_ITEMS_CHARS) {
+    return total;
   }
-  return (
-    providerItems.items.every((item) =>
-      REPLAYABLE_ITEM_TYPES.has((item as { type?: string } | null)?.type ?? '')
-    ) && JSON.stringify(providerItems.items).length <= MAX_PROVIDER_ITEMS_CHARS
-  );
+  if (typeof value === 'string') {
+    return total + value.length + 2;
+  }
+  if (value == null || typeof value !== 'object') {
+    return total + 24;
+  }
+  let next = total + 2;
+  if (Array.isArray(value)) {
+    for (const element of value) {
+      next = addSerializedChars(element, next + 1);
+      if (next > MAX_PROVIDER_ITEMS_CHARS) {
+        return next;
+      }
+    }
+    return next;
+  }
+  const record = value as { [key: string]: unknown };
+  for (const key in record) {
+    next = addSerializedChars(record[key], next + key.length + 4);
+    if (next > MAX_PROVIDER_ITEMS_CHARS) {
+      return next;
+    }
+  }
+  return next;
 }
 
 export function getResponsesReplayOrigin(
@@ -85,10 +106,19 @@ export function sliceResponsesToolRound(
     typeof metadata.created_at === 'number' ? metadata.created_at : undefined;
   const slices: t.ProviderOutputItemsEvent['tool_calls'] = [];
   let pending: OutputItem[] = [];
+  let pendingChars = 2;
+  let pendingReplayable = true;
   for (const item of output as OutputItem[]) {
     pending.push(item);
+    if (pendingReplayable) {
+      pendingReplayable = isReplayableItem(item);
+      pendingChars = addSerializedChars(item, pendingChars + 1);
+    }
     if (item.type !== 'function_call') {
       continue;
+    }
+    if (!pendingReplayable || pendingChars > MAX_PROVIDER_ITEMS_CHARS) {
+      return;
     }
     slices.push({
       id: item.call_id,
@@ -99,15 +129,10 @@ export function sliceResponsesToolRound(
       },
     });
     pending = [];
+    pendingChars = 2;
+    pendingReplayable = true;
   }
-  if (slices.length === 0) {
-    return;
-  }
-  return slices.every(({ providerItems }) =>
-    isReplayableProviderItems(providerItems)
-  )
-    ? slices
-    : undefined;
+  return slices.length > 0 ? slices : undefined;
 }
 
 /**
@@ -159,24 +184,44 @@ export function restoreResponsesToolRound(
 ): void {
   const toolCalls = message.tool_calls ?? [];
   const first = slices[0];
-  if (first == null || slices.length !== toolCalls.length) {
+  if (
+    first == null ||
+    typeof first.origin !== 'string' ||
+    slices.length !== toolCalls.length
+  ) {
     return;
   }
+  /** One walk: each item is checked, sized and matched to the next call. */
   const items: OutputItem[] = [];
+  let callIndex = 0;
   for (const slice of slices) {
     if (
       slice == null ||
       slice.origin !== first.origin ||
-      !isReplayableProviderItems(slice)
+      !Array.isArray(slice.items) ||
+      slice.items.length === 0
     ) {
       return;
     }
-    items.push(...slice.items);
+    let chars = 2;
+    for (const item of slice.items) {
+      if (!isReplayableItem(item)) {
+        return;
+      }
+      if (
+        item.type === 'function_call' &&
+        item.call_id !== toolCalls[callIndex++]?.id
+      ) {
+        return;
+      }
+      chars = addSerializedChars(item, chars + 1);
+      if (chars > MAX_PROVIDER_ITEMS_CHARS) {
+        return;
+      }
+      items.push(item);
+    }
   }
-  const callIds = items.flatMap((item) =>
-    item.type === 'function_call' ? [item.call_id] : []
-  );
-  if (callIds.some((id, index) => id !== toolCalls[index].id)) {
+  if (callIndex !== toolCalls.length) {
     return;
   }
   const responseMetadata = {
