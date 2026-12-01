@@ -154,23 +154,25 @@ export function alignProviderItemsWithCall(
   ) {
     return providerItems;
   }
-  const needsRewrite = (item: OutputItem): item is OutputItem & {
-    type: 'function_call';
-  } =>
-    item.type === 'function_call' &&
-    item.call_id === call.id &&
-    item.name !== call.name;
-  if (!providerItems.items.some(needsRewrite)) {
-    return providerItems;
+  /** One walk; the items are copied only from the first one rewritten. */
+  const items = providerItems.items;
+  let aligned: OutputItem[] | undefined;
+  let args: string | undefined;
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    if (
+      item.type === 'function_call' &&
+      item.call_id === call.id &&
+      item.name !== call.name
+    ) {
+      aligned ??= items.slice(0, index);
+      args ??= JSON.stringify(call.args);
+      aligned.push({ ...item, name: call.name, arguments: args });
+    } else {
+      aligned?.push(item);
+    }
   }
-  return {
-    ...providerItems,
-    items: providerItems.items.map((item) =>
-      needsRewrite(item)
-        ? { ...item, name: call.name, arguments: JSON.stringify(call.args) }
-        : item
-    ),
-  };
+  return aligned == null ? providerItems : { ...providerItems, items: aligned };
 }
 
 /**
@@ -316,10 +318,15 @@ function gateMessage(
   if (zdrEnabled || messageOrigin !== origin || !Array.isArray(output)) {
     return withProviderOutput(message, undefined);
   }
-  const kept = output.filter(
-    (item) => !isStaleReasoningReference(item, metadata.created_at, nowSeconds)
-  );
-  return kept.length === output.length
-    ? message
-    : withProviderOutput(message, kept);
+  /** Copied only from the first stale reference, so a current output is not reallocated per request. */
+  let kept: OutputItem[] | undefined;
+  for (let index = 0; index < output.length; index++) {
+    const item = output[index];
+    if (isStaleReasoningReference(item, metadata.created_at, nowSeconds)) {
+      kept ??= output.slice(0, index);
+    } else {
+      kept?.push(item);
+    }
+  }
+  return kept == null ? message : withProviderOutput(message, kept);
 }

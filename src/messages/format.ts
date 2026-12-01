@@ -498,6 +498,28 @@ function getTextContent(part: MessageContentComplex): string {
   return typeof text === 'string' ? text : '';
 }
 
+/**
+ * Text parts joined as one message's text, in one walk: undefined as soon as
+ * a part is not text. Joined with newlines and trimmed unless `preserve`.
+ */
+function joinTextParts(
+  parts: readonly MessageContentComplex[],
+  preserve: boolean
+): string | undefined {
+  let text = '';
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (part.type !== ContentTypes.TEXT) {
+      return undefined;
+    }
+    text +=
+      index === 0 || preserve
+        ? getTextContent(part)
+        : `\n${getTextContent(part)}`;
+  }
+  return preserve ? text : text.trim();
+}
+
 function hasMeaningfulAssistantContent(part: MessageContentComplex): boolean {
   if (part.type === ContentTypes.TEXT) {
     return getTextContent(part).trim().length > 0;
@@ -1735,6 +1757,11 @@ function formatAssistantMessage(
    * extra message after the tool results.
    */
   const foldRoundText = (aiMessage: RoleBearingMessage<AIMessage>): void => {
+    const preserve = preserveTextContent === true;
+    const text = joinTextParts(currentContent, preserve);
+    if (text == null) {
+      return;
+    }
     const builder = formattedMessageProvenance.get(aiMessage);
     if (builder != null) {
       appendProviderProvenanceParts(builder, currentContentProvenance.parts);
@@ -1744,15 +1771,10 @@ function formatAssistantMessage(
         ...(aiMessage.content as MessageContentComplex[]),
         ...currentContent,
       ] as MessageContent;
+    } else if (preserve || aiMessage.content === '' || text === '') {
+      aiMessage.content = `${aiMessage.content}${text}`;
     } else {
-      const text = currentContent
-        .map(getTextContent)
-        .join(preserveTextContent ? '' : '\n');
-      aiMessage.content = preserveTextContent
-        ? `${aiMessage.content}${text}`
-        : [aiMessage.content, text.trim()]
-          .filter((value) => value !== '')
-          .join('\n');
+      aiMessage.content = `${aiMessage.content}\n${text}`;
     }
     currentContent = [];
     currentContentProvenance = createProviderMessageProvenanceBuilder();
@@ -2010,14 +2032,9 @@ function formatAssistantMessage(
             : lastRoundMessage === lastAIMessage && lastRoundId !== roundId);
         if (startsRound && currentContent.length > 0) {
           appendCurrentContentProvenance(sourcePartIndices, 'model');
-          let roundText = currentContent
-            .map(getTextContent)
-            .join(preserveTextContent ? '' : '\n');
-          if (!preserveTextContent) roundText = roundText.trim();
           lastAIMessage = appendAIMessage(
-            currentContent.every((item) => item.type === ContentTypes.TEXT)
-              ? roundText
-              : toLangChainContent(currentContent),
+            joinTextParts(currentContent, preserveTextContent === true) ??
+              toLangChainContent(currentContent),
             currentContentProvenance
           );
           currentContent = [];
@@ -2031,10 +2048,7 @@ function formatAssistantMessage(
         } else {
           attachPendingReasoningContent(lastAIMessage);
           appendSourcePartIndices(lastAIMessage, 'model', sourcePartIndices);
-          if (
-            currentContent.length > 0 &&
-            currentContent.every((item) => item.type === ContentTypes.TEXT)
-          ) {
+          if (currentContent.length > 0) {
             foldRoundText(lastAIMessage);
           }
         }

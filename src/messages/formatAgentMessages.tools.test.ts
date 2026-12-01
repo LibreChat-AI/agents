@@ -1,5 +1,6 @@
 import {
   sliceResponsesToolRound,
+  alignProviderItemsWithCall,
   OPENAI_RESPONSES_ORIGIN_KEY,
   createResponsesOutputGate,
 } from './responsesToolRounds';
@@ -884,6 +885,40 @@ describe('formatAgentMessages with tools parameter', () => {
       expect(generic).toHaveLength(1);
       expect(generic[0].content).toBe('Looking.\nChecking.');
       expect(generic[0].tool_calls?.map((c) => c.id)).toEqual(['a', 'b']);
+    });
+
+    it('aligns a stored call in one walk and keeps unchanged items as they are', () => {
+      const reasoning = { id: 'rs_1', type: 'reasoning', summary: [] };
+      const call = {
+        id: 'fc_1',
+        type: 'function_call',
+        status: 'completed',
+        arguments: '{}',
+        call_id: 'a',
+        name: 'lookup',
+      };
+      const providerItems = { origin: 'o', items: [reasoning, call] };
+
+      expect(
+        alignProviderItemsWithCall(providerItems as never, {
+          id: 'a',
+          name: 'lookup',
+          args: {},
+        })
+      ).toBe(providerItems);
+
+      const aligned = alignProviderItemsWithCall(providerItems as never, {
+        id: 'a',
+        name: 'renamed',
+        args: { q: 1 },
+      });
+      expect(aligned?.items[0]).toBe(reasoning);
+      expect(aligned?.items[1]).toEqual({
+        ...call,
+        name: 'renamed',
+        arguments: '{"q":1}',
+      });
+      expect(providerItems.items[1]).toBe(call);
     });
 
     it('replays a stored call in the form its part carries', () => {
