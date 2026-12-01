@@ -1822,4 +1822,33 @@ describe('tool_search loaded status and already-loaded name hits', () => {
 
     expect(parsed.tools.some((entry) => entry.status === 'already_loaded')).toBe(false);
   });
+
+  it('marks a deferred code-only tool and does not tell the model to call it directly', async () => {
+    const registry = new Map(
+      [
+        {
+          name: 'bulk_export',
+          description: 'Export many rows at once',
+          defer_loading: true,
+          allowed_callers: ['code_execution'],
+        },
+      ].map((entry) => [entry.name, { ...entry, parameters: { type: 'object', properties: {} } }])
+    );
+    const tool = createToolSearch({ mode: 'local', toolRegistry: registry as never });
+    const [raw, artifact] = (await tool.func({ query: 'bulk_export' })) as [
+      string,
+      { tool_references: { tool_name: string }[] },
+    ];
+    const parsed = JSON.parse(raw) as {
+      next: string;
+      tools: { name: string; callable_from?: string }[];
+    };
+
+    expect(parsed.tools[0]).toMatchObject({
+      name: 'bulk_export',
+      callable_from: 'code_execution',
+    });
+    expect(parsed.next).toContain('except tools marked callable_from: code_execution');
+    expect(artifact.tool_references.map((ref) => ref.tool_name)).toEqual(['bulk_export']);
+  });
 });

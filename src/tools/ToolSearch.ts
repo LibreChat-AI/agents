@@ -824,6 +824,9 @@ function parseSearchResults(stdout: string): t.ToolSearchResponse {
 
 const TOOL_SEARCH_NEXT_GUIDANCE =
   'call these directly; they stay loaded for the rest of the conversation';
+/** For a result that includes tools only code execution may call. */
+const TOOL_SEARCH_MIXED_GUIDANCE =
+  'call these directly, except tools marked callable_from: code_execution, which only run from code execution; they stay loaded for the rest of the conversation';
 
 type ToolSearchRef = t.ToolSearchResponse['tool_references'][number];
 
@@ -881,21 +884,29 @@ function formatSearchResults(
   searchResponse: t.ToolSearchResponse,
   nameFormat: t.McpNameFormat = 'full',
   notes: string[] = [],
-  loadedStatusByTool?: ReadonlyMap<string, 'loaded' | 'already_loaded'>
+  loadedStatusByTool?: ReadonlyMap<string, 'loaded' | 'already_loaded'>,
+  codeOnlyTools?: ReadonlySet<string>
 ): string {
   const { tool_references, total_tools_searched, pattern_used } =
     searchResponse;
   const useFullName = nameFormat === 'full';
+  const isCodeOnly = (name: string): boolean => codeOnlyTools?.has(name) === true;
+  const next = tool_references.some((ref) => isCodeOnly(ref.tool_name))
+    ? TOOL_SEARCH_MIXED_GUIDANCE
+    : TOOL_SEARCH_NEXT_GUIDANCE;
 
   const output = {
     found: tool_references.length,
-    ...(tool_references.length > 0 ? { next: TOOL_SEARCH_NEXT_GUIDANCE } : {}),
+    ...(tool_references.length > 0 ? { next } : {}),
     tools: tool_references.map((ref) => ({
       name: useFullName ? ref.tool_name : getBaseToolName(ref.tool_name),
       score: Number(ref.match_score.toFixed(2)),
       matched_in: ref.matched_field,
       snippet: ref.snippet,
       status: loadedStatusByTool?.get(ref.tool_name) ?? 'loaded',
+      ...(isCodeOnly(ref.tool_name)
+        ? { callable_from: 'code_execution' as const }
+        : {}),
     })),
     total_searched: total_tools_searched,
     query: pattern_used,
@@ -1175,11 +1186,18 @@ ${mcpNote}${toolsListSection}
       const loadedCandidates: t.LCTool[] = [];
       let searchableCount = 0;
 
-      const describeTool = (lcTool: t.LCTool): t.ToolMetadata => ({
-        name: lcTool.name,
-        description: lcTool.description ?? '',
-        parameters: simplifyParametersForSearch(lcTool.parameters),
-      });
+      /** Deferred tools the model can reach only through code execution. */
+      const codeOnlyTools = new Set<string>();
+      const describeTool = (lcTool: t.LCTool): t.ToolMetadata => {
+        if (!allowsToolCaller(lcTool, 'direct')) {
+          codeOnlyTools.add(lcTool.name);
+        }
+        return {
+          name: lcTool.name,
+          description: lcTool.description ?? '',
+          parameters: simplifyParametersForSearch(lcTool.parameters),
+        };
+      };
 
       for (const lcTool of toolRegistry.values()) {
         let server: string | undefined;
@@ -1292,7 +1310,8 @@ ${mcpNote}${toolsListSection}
             },
             mcpNameFormat,
             filterNotes,
-            loadedStatusByTool
+            loadedStatusByTool,
+            codeOnlyTools
           );
           return [
             formattedOutput,
@@ -1425,7 +1444,8 @@ ${mcpNote}${toolsListSection}
           },
           mcpNameFormat,
           filterNotes,
-          loadedStatusByTool
+          loadedStatusByTool,
+          codeOnlyTools
         );
         /** Load only the deferred tools the model was shown: loaded hits take display slots, and
          *  a tool loaded without being listed would be one the model never hears about. */
@@ -1509,7 +1529,7 @@ ${mcpNote}${toolsListSection}
         }
 
         const searchResponse = parseSearchResults(result.stdout);
-        const formattedOutput = `${warningMessage}${formatSearchResults(searchResponse, mcpNameFormat, filterNotes)}`;
+        const formattedOutput = `${warningMessage}${formatSearchResults(searchResponse, mcpNameFormat, filterNotes, undefined, codeOnlyTools)}`;
 
         return [
           formattedOutput,
