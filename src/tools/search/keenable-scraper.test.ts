@@ -177,6 +177,39 @@ describe('Keenable scraper', () => {
       expect((await pending)[1].success).toBe(true);
     });
 
+    it('skips a retry whose wait would outlast the request timeout', async () => {
+      mockedAxios.get.mockRejectedValueOnce(
+        httpError(429, { 'retry-after': '3' })
+      );
+
+      const scraper = createKeenableScraper();
+      const [, response] = await scraper.scrapeUrl('https://example.com', {
+        timeout: 2500,
+      });
+
+      expect(mockedAxios.get).toHaveBeenCalledTimes(1);
+      expect(response.success).toBe(false);
+      expect(response.error).toContain('status code 429');
+    });
+
+    it('gives a retry only the time left of the request timeout', async () => {
+      mockedAxios.get
+        .mockRejectedValueOnce(httpError(429, { 'retry-after': '1' }))
+        .mockResolvedValueOnce(sampleResponse);
+
+      const scraper = createKeenableScraper();
+      const pending = scraper.scrapeUrl('https://example.com', {
+        timeout: 5000,
+      });
+      await jest.advanceTimersByTimeAsync(1000);
+      await pending;
+
+      const timeouts = mockedAxios.get.mock.calls.map(
+        ([, config]) => (config as { timeout: number }).timeout
+      );
+      expect(timeouts).toEqual([5000, 4000]);
+    });
+
     it('does not retry other HTTP errors', async () => {
       mockedAxios.get.mockRejectedValueOnce(httpError(500));
 
