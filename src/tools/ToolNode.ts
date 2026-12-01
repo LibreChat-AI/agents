@@ -338,6 +338,17 @@ function isRunSafetyError(error: unknown): boolean {
 type SettledDirectToolResult = SettledToolBatchResult;
 
 /** Positional identity is safe within the immutable full-proposal batch key. */
+/** Tool args as JSON for an equality check; `undefined` when they cannot be. */
+function serializeForComparison(
+  args: Record<string, unknown>
+): string | undefined {
+  try {
+    return JSON.stringify(args);
+  } catch {
+    return undefined;
+  }
+}
+
 function directReplayKey(call: ToolCall, batchIndex: number): string {
   return call.id == null || call.id === ''
     ? JSON.stringify(['position', batchIndex])
@@ -2775,6 +2786,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     ) {
       const hookBaseline =
         referenceView == null ? undefined : snapshotResolvedArgs(resolvedArgs);
+      /** A hook may edit `toolInput` in place and return no `updatedInput`;
+       *  that edit, not the template, is what the call then persists. */
+      const beforeHook =
+        templateArgs !== resolvedArgs && hasReferencePlaceholder(templateArgs)
+          ? serializeForComparison(resolvedArgs)
+          : undefined;
       const preResult: AggregatedHookResult | undefined =
         hookRegistry == null
           ? {
@@ -2818,6 +2835,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 errors: [],
               }
           );
+
+      if (
+        beforeHook != null &&
+        serializeForComparison(resolvedArgs) !== beforeHook
+      ) {
+        templateArgs = resolvedArgs;
+      }
 
       if (preResult != null && preResult.additionalContexts.length > 0) {
         replayAdditionalContexts.push(...preResult.additionalContexts);
@@ -3800,6 +3824,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     ): Record<string, unknown> =>
       (callId != null ? persistedArgsByCallId.get(callId) : undefined) ??
       fallback;
+    /**
+     * The substituted args of each call with a saved template, serialized
+     * before any hook runs, so a hook that edits `toolInput` in place (and
+     * returns no `updatedInput`) is still told apart from one that only looked.
+     */
+    const substitutedByCallId = new Map<string, string>();
     const referenceView = preBatchSnapshot ?? registry?.snapshot(registryRunId);
 
     let preToolCalls = toolCalls.map((call, i) => {
@@ -3842,10 +3872,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           unresolvedByCallId.set(call.id, unresolved);
         }
       }
+      const args = this.coerceEventToolArgs(call.name, resolvedArgs);
+      if (call.id != null && persistedArgsByCallId.has(call.id)) {
+        const serialized = serializeForComparison(args);
+        if (serialized != null) substitutedByCallId.set(call.id, serialized);
+      }
       return {
         call,
         stepId: this.toolCallStepIds?.get(call.id!) ?? '',
-        args: this.coerceEventToolArgs(call.name, resolvedArgs),
+        args,
         batchIndex: batchIndices?.[i],
       };
     });
@@ -4150,8 +4185,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       ): void => {
         if (registry != null) {
           /** Revalidating the current (already substituted) args is no edit,
-           *  so it keeps the template the model wrote. */
-          const edited = nextArgs !== entry.args;
+           *  so it keeps the template the model wrote; an in-place change is. */
+          const before =
+            entry.call.id == null
+              ? undefined
+              : substitutedByCallId.get(entry.call.id);
+          const edited =
+            nextArgs !== entry.args ||
+            (before != null && serializeForComparison(nextArgs) !== before);
           const { resolved, unresolved } = referenceView!.resolve(nextArgs, {
             previouslyResolved: referenceBaselines?.get(entry),
             substituteIntentKey: this.toolDeclaresBusinessIntent(
@@ -4168,8 +4209,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 entry.call.id,
                 this.coerceEventToolArgs(entry.call.name, nextArgs)
               );
+              const serialized = serializeForComparison(entry.args);
+              if (serialized != null) {
+                substitutedByCallId.set(entry.call.id, serialized);
+              } else {
+                substitutedByCallId.delete(entry.call.id);
+              }
             } else if (edited) {
               persistedArgsByCallId.delete(entry.call.id);
+              substitutedByCallId.delete(entry.call.id);
             }
             if (unresolved.length > 0) {
               unresolvedByCallId.set(entry.call.id, unresolved);

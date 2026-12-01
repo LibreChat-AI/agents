@@ -1016,6 +1016,53 @@ describe('ToolNode tool output references', () => {
       });
     });
 
+    it('persists an in-place PreToolUse edit of a direct call', async () => {
+      const capturedArgs: string[] = [];
+      const t1 = createEchoTool({ capturedArgs, outputs: ['STORED', 'done'] });
+      const completions: { args: string; resolved_args?: string }[] = [];
+      jest
+        .spyOn(events, 'safeDispatchCustomEvent')
+        .mockImplementation(async (event, data) => {
+          if (event === 'on_run_step_completed') {
+            completions.push(
+              (data as { result: { tool_call: { args: string; resolved_args?: string } } })
+                .result.tool_call
+            );
+          }
+        });
+      const hooks = new HookRegistry();
+      hooks.register('PreToolUse', {
+        hooks: [
+          async (input): Promise<PreToolUseHookOutput> => {
+            if (input.toolUseId === 'p2') {
+              input.toolInput.command = 'cat safe-file';
+            }
+            return {};
+          },
+        ],
+      });
+      const node = new ToolNode({
+        tools: [t1],
+        toolCallStepIds: new Map([
+          ['p1', 'step_p1'],
+          ['p2', 'step_p2'],
+        ]),
+        toolOutputReferences: { enabled: true },
+        hookRegistry: hooks,
+      });
+
+      await invokeBatch(node, [{ id: 'p1', name: 'echo', command: 'a' }], 'inplace');
+      await invokeBatch(
+        node,
+        [{ id: 'p2', name: 'echo', command: 'cat {{tool0turn0}}' }],
+        'inplace'
+      );
+
+      expect(capturedArgs[1]).toBe('cat safe-file');
+      expect(JSON.parse(completions[1].args)).toEqual({ command: 'cat safe-file' });
+      expect(completions[1].resolved_args).toBeUndefined();
+    });
+
     it('rejects missing refs before a multipart result is produced', async () => {
       const complexTool = tool(
         async () =>
@@ -1756,6 +1803,94 @@ describe('ToolNode tool output references', () => {
         command: 'see STORED',
       });
     });
+    it('persists an in-place PreToolUse edit instead of the template', async () => {
+      const hooks = new HookRegistry();
+      hooks.register('PreToolUse', {
+        hooks: [
+          async (input): Promise<PreToolUseHookOutput> => {
+            if (input.toolUseId === 'ec2') {
+              input.toolInput.command = 'cat safe-file';
+            }
+            return {};
+          },
+        ],
+      });
+      const node = new ToolNode({
+        tools: [createSchemaStub('echo')],
+        eventDrivenMode: true,
+        agentId: 'agent-x',
+        toolCallStepIds: new Map([
+          ['ec1', 'step_ec1'],
+          ['ec2', 'step_ec2'],
+        ]),
+        toolOutputReferences: { enabled: true },
+        hookRegistry: hooks,
+      });
+
+      mockEventDispatch([
+        { toolCallId: 'ec1', content: 'STORED', status: 'success' },
+      ]);
+      await node.invoke(
+        {
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [{ id: 'ec1', name: 'echo', args: { command: 'a' } }],
+            }),
+          ],
+        },
+        { configurable: { run_id: 'run-inplace' } }
+      );
+
+      jest.restoreAllMocks();
+      const capturedRequests: t.ToolCallRequest[] = [];
+      const completions: { args: string; resolved_args?: string }[] = [];
+      jest
+        .spyOn(events, 'safeDispatchCustomEvent')
+        .mockImplementation(async (event, data) => {
+          if (event === 'on_run_step_completed') {
+            completions.push(
+              (data as { result: { tool_call: { args: string; resolved_args?: string } } })
+                .result.tool_call
+            );
+            return;
+          }
+          if (event !== 'on_tool_execute') {
+            return;
+          }
+          const batch = data as t.ToolExecuteBatchRequest;
+          capturedRequests.push(...batch.toolCalls);
+          batch.resolve([
+            { toolCallId: 'ec2', content: 'done', status: 'success' },
+          ]);
+        });
+
+      await node.invoke(
+        {
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [
+                {
+                  id: 'ec2',
+                  name: 'echo',
+                  args: { command: 'cat {{tool0turn0}}' },
+                },
+              ],
+            }),
+          ],
+        },
+        { configurable: { run_id: 'run-inplace' } }
+      );
+
+      expect(capturedRequests[0].args).toEqual({ command: 'cat safe-file' });
+      expect(completions).toHaveLength(1);
+      expect(JSON.parse(completions[0].args)).toEqual({
+        command: 'cat safe-file',
+      });
+      expect(completions[0].resolved_args).toBeUndefined();
+    });
+
     it('gives PermissionDenied the denied args and persists the template', async () => {
       const deniedInputs: Record<string, unknown>[] = [];
       let notifyDenied: () => void = () => {};
