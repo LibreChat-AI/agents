@@ -108,6 +108,58 @@ describe('document citations without their documents', () => {
   });
 });
 
+describe('documents that server tools returned', () => {
+  it('keeps citations into the page a web fetch returned', () => {
+    const fetched = new AIMessage({
+      content: [
+        {
+          type: 'server_tool_use',
+          id: 'srvtoolu_1',
+          name: 'web_fetch',
+          input: { url: 'https://example.com/report' },
+        },
+        {
+          type: 'web_fetch_tool_result',
+          tool_use_id: 'srvtoolu_1',
+          content: {
+            type: 'web_fetch_result',
+            url: 'https://example.com/report',
+            content: {
+              type: 'document',
+              source: { type: 'text', media_type: 'text/plain', data: 'Revenue grew 12%.' },
+              title: 'Report',
+              citations: { enabled: true },
+            },
+          },
+        },
+        {
+          type: 'text',
+          text: 'Revenue grew 12%.',
+          citations: [
+            {
+              type: 'char_location',
+              cited_text: 'Revenue grew 12%.',
+              document_index: 0,
+              document_title: 'Report',
+              start_char_index: 0,
+              end_char_index: 17,
+            },
+          ],
+        },
+      ],
+    });
+    const payload = _convertMessagesToAnthropicPayload([
+      new HumanMessage('Fetch the report.'),
+      fetched,
+      new HumanMessage('Thanks.'),
+    ]);
+
+    const assistant = payload.messages.find((message) => message.role === 'assistant');
+    const text = (assistant?.content as TextBlock[]).find((block) => block.type === 'text');
+    expect(text?.citations?.map((citation) => citation.type)).toEqual(['char_location']);
+  });
+});
+
 describe('a non-streaming request', () => {
   it('sends the reply without the citations that point at a missing document', async () => {
     const bodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];

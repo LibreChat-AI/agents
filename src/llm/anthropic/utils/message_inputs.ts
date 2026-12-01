@@ -32,6 +32,10 @@ import {
   AnthropicSearchResultBlockParam,
   AnthropicCompactionBlockParam,
   AnthropicToolResponse,
+  AnthropicMessageParam,
+  AnthropicTextCitationParam,
+  AnthropicContentBlockParam,
+  AnthropicDocumentCitationParam,
 } from '../types';
 import {
   cloneToolMessageWithContent,
@@ -1224,48 +1228,30 @@ export function _convertMessagesToAnthropicPayload(
   } as AnthropicMessageCreateParams;
 }
 
-/** Citation types that point into a `document` block of the same request by `document_index`. */
-const DOCUMENT_CITATION_TYPES: ReadonlySet<string> = new Set([
-  'char_location',
-  'page_location',
-  'content_block_location',
-]);
+const isDocumentCitation = (
+  citation: AnthropicTextCitationParam
+): citation is AnthropicDocumentCitationParam =>
+  citation.type === 'char_location' ||
+  citation.type === 'page_location' ||
+  citation.type === 'content_block_location';
 
-type CitedBlock = Record<string, unknown>;
-
-const asBlock = (value: unknown): CitedBlock | undefined =>
-  value != null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as CitedBlock)
-    : undefined;
-
-const isDocumentCitation = (citation: unknown): boolean => {
-  const type = asBlock(citation)?.type;
-  return typeof type === 'string' && DOCUMENT_CITATION_TYPES.has(type);
-};
-
-/** Documents a block list carries (including inside tool results) and whether a top-level block cites one. */
-function scanDocuments(blocks: unknown): {
-  documents: number;
-  cites: boolean;
-} {
-  let documents = 0;
-  let cites = false;
-  if (!Array.isArray(blocks)) return { documents, cites };
-  for (const value of blocks) {
-    const block = asBlock(value);
-    if (block === undefined) continue;
-    if (block.type === 'document') {
-      documents++;
-    } else if (block.type === 'tool_result') {
-      documents += scanDocuments(block.content).documents;
-    } else if (
-      Array.isArray(block.citations) &&
-      block.citations.some(isDocumentCitation)
-    ) {
-      cites = true;
-    }
+/**
+ * Documents a block puts in the request: a document block itself, documents a client tool
+ * returned, or the page a web fetch returned. Citations index into all of them.
+ */
+function countDocuments(block: AnthropicContentBlockParam): number {
+  switch (block.type) {
+  case 'document':
+    return 1;
+  case 'tool_result':
+    return Array.isArray(block.content)
+      ? block.content.filter((inner) => inner.type === 'document').length
+      : 0;
+  case 'web_fetch_tool_result':
+    return block.content.type === 'web_fetch_result' ? 1 : 0;
+  default:
+    return 0;
   }
-  return { documents, cites };
 }
 
 /**
@@ -1274,49 +1260,40 @@ function scanDocuments(blocks: unknown): {
  * it without the user message that held the documents, and Anthropic rejects such a request with
  * "Invalid document index". The answer's text stays; only the dangling citation goes.
  */
-function dropOrphanDocumentCitations<M extends { content?: unknown }>(
-  messages: M[]
-): M[] {
+function dropOrphanDocumentCitations(
+  messages: AnthropicMessageParam[]
+): AnthropicMessageParam[] {
   let documentCount = 0;
-  let hasDocumentCitation = false;
+  let citesDocument = false;
   for (const message of messages) {
-    const { documents, cites } = scanDocuments(message.content);
-    documentCount += documents;
-    hasDocumentCitation = hasDocumentCitation || cites;
+    if (typeof message.content === 'string') continue;
+    for (const block of message.content) {
+      documentCount += countDocuments(block);
+      citesDocument ||=
+        block.type === 'text' &&
+        block.citations?.some(isDocumentCitation) === true;
+    }
   }
-  if (!hasDocumentCitation) return messages;
+  if (!citesDocument) return messages;
 
-  const isValid = (citation: unknown): boolean => {
-    if (!isDocumentCitation(citation)) return true;
-    const index = asBlock(citation)?.document_index;
-    return typeof index === 'number' && index < documentCount;
+  const isValid = (citation: AnthropicTextCitationParam): boolean =>
+    !isDocumentCitation(citation) || citation.document_index < documentCount;
+  const pruned = (
+    block: AnthropicContentBlockParam
+  ): AnthropicContentBlockParam => {
+    if (block.type !== 'text' || block.citations == null) return block;
+    const kept = block.citations.filter(isValid);
+    if (kept.length === block.citations.length) return block;
+    const { citations: _dropped, ...rest } = block;
+    return kept.length > 0 ? { ...rest, citations: kept } : rest;
   };
-  const result: M[] = [];
-  for (const message of messages) {
-    if (!Array.isArray(message.content)) {
-      result.push(message);
-      continue;
-    }
-    let changed = false;
-    const content: unknown[] = [];
-    for (const value of message.content) {
-      const block = asBlock(value);
-      if (block === undefined || !Array.isArray(block.citations)) {
-        content.push(value);
-        continue;
-      }
-      const kept = block.citations.filter(isValid);
-      if (kept.length === block.citations.length) {
-        content.push(value);
-        continue;
-      }
-      changed = true;
-      const { citations: _dropped, ...rest } = block;
-      content.push(kept.length > 0 ? { ...rest, citations: kept } : rest);
-    }
-    result.push(changed ? { ...message, content } : message);
-  }
-  return result;
+  return messages.map((message) => {
+    if (typeof message.content === 'string') return message;
+    const content = message.content.map(pruned);
+    return content.some((block, index) => block !== message.content[index])
+      ? { ...message, content }
+      : message;
+  });
 }
 
 /** Claude 4.6 and every later release (5.x, Fable, Mythos) reject a trailing assistant prefill. */

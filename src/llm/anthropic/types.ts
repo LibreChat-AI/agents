@@ -18,6 +18,13 @@ export type AnthropicToolResponse = {
 };
 
 export type AnthropicMessageParam = Anthropic.MessageParam;
+export type AnthropicContentBlockParam = Anthropic.ContentBlockParam;
+export type AnthropicTextCitationParam = Anthropic.TextCitationParam;
+/** Citations that point into a `document` block of the same request by `document_index`. */
+export type AnthropicDocumentCitationParam =
+  | Anthropic.CitationCharLocationParam
+  | Anthropic.CitationPageLocationParam
+  | Anthropic.CitationContentBlockLocationParam;
 export type AnthropicMessageResponse =
   | Anthropic.ContentBlock
   | AnthropicToolResponse;
