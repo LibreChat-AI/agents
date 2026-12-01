@@ -99,15 +99,65 @@ type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;
 /** Anthropic's limit of cache_control blocks per request. */
 const MAX_PROMPT_CACHE_BREAKPOINTS = 4;
 
+/** The last messages the Bedrock tail marker can land on or be stripped from. */
+const BEDROCK_TAIL_WINDOW = 8;
+
+function hasMarkerBefore(messages: readonly BaseMessage[], end: number): boolean {
+  for (let i = 0; i < end; i++) {
+    const content = messages[i].content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    for (const block of content) {
+      if (
+        typeof block === 'object' &&
+        ('cachePoint' in block || 'cache_control' in block)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * `addBedrockTailCacheControl` over the history's last messages only. It rebuilds every message it
+ * visits, which costs milliseconds per call on a long conversation, so the older messages are kept
+ * as they are when none of them carries a marker. Falls back to the whole history when one does,
+ * or when no message in the window can hold the marker, so the result is the same.
+ */
+function addBedrockTailWithinWindow(
+  messages: BaseMessage[],
+  ttl: PromptCacheTtl | undefined
+): BaseMessage[] {
+  const start = messages.length - BEDROCK_TAIL_WINDOW;
+  if (start <= 0 || hasMarkerBefore(messages, start)) {
+    return addBedrockTailCacheControl(messages, ttl);
+  }
+  const window = addBedrockTailCacheControl(messages.slice(start), ttl);
+  if (!hasMarkerBefore(window, window.length)) {
+    return addBedrockTailCacheControl(messages, ttl);
+  }
+  return [...messages.slice(0, start), ...window];
+}
+
+/** Cache markers already in the body; runs on every cached request, so it counts without copying. */
 function countMarkedBlocks(
   messages: BaseMessage[],
   marker: 'cache_control' | 'cachePoint'
 ): number {
-  return messages
-    .flatMap((message) =>
-      Array.isArray(message.content) ? message.content : []
-    )
-    .filter((block) => typeof block === 'object' && marker in block).length;
+  let count = 0;
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (typeof block === 'object' && marker in block) {
+        count++;
+      }
+    }
+  }
+  return count;
 }
 
 type ProgrammaticToolInstructionTarget = {
@@ -1333,7 +1383,7 @@ export class AgentContext {
       const bedrockTtl = this.getBedrockPromptCacheTtl();
       return [
         ...stripBedrockCacheControl(stablePrefix.slice(0, 1)),
-        ...addBedrockTailCacheControl(stablePrefix.slice(1), bedrockTtl),
+        ...addBedrockTailWithinWindow(stablePrefix.slice(1), bedrockTtl),
         ...tail,
         ...addBedrockTailCacheControl(trailingMessages, bedrockTtl),
       ];
