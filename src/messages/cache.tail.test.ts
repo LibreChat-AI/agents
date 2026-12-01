@@ -415,6 +415,36 @@ describe('addBedrockTailCacheControl for Amazon Nova (excludeToolTurns)', () => 
     expect(countCachePoints([result[1], result[2]])).toBe(0);
   });
 
+  test('skips turns whose only tool marker is a content block, wherever it sits', () => {
+    const messages = [
+      { role: 'user', content: [{ type: 'text', text: 'Run the tool' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Calling it' },
+          { type: 'tool_use', id: 't1', name: 'search', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 't1', content: 'result body' },
+          { type: 'text', text: 'Here is the result' },
+        ],
+      },
+    ];
+
+    const result = addBedrockTailCacheControl(messages, undefined, {
+      excludeToolTurns: true,
+    });
+
+    expect(countCachePoints(result)).toBe(1);
+    expect(result[0].content).toEqual([
+      { type: 'text', text: 'Run the tool' },
+      { cachePoint: { type: 'default' } },
+    ]);
+  });
+
   test('never puts a cachePoint next to toolResult or toolUse in the Converse payload', () => {
     const cached = addBedrockTailCacheControl(toolTurn(), undefined, {
       excludeToolTurns: true,
