@@ -9,7 +9,7 @@ import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 import { annotateMessagesForLLM, ToolOutputReferenceRegistry } from '@/tools/toolOutputReferences';
 import { formatAgentMessages } from './format';
 import { createContentAggregator } from '@/stream';
-import { Constants, ContentTypes, GraphEvents } from '@/common';
+import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
 
 describe('formatAgentMessages tool output reference labels', () => {
   it('restores the stored key and unresolved refs, labelled as live', () => {
@@ -802,6 +802,88 @@ describe('formatAgentMessages with tools parameter', () => {
       );
 
       expect(serialized.split('Done.')).toHaveLength(2);
+    });
+
+    it('sends text written between two calls of one response once, in its place', () => {
+      const message = (id: string, text: string) => ({
+        id,
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text, annotations: [] }],
+      });
+      const call = (id: string) => ({
+        id: `fc_${id}`,
+        type: 'function_call',
+        status: 'completed',
+        arguments: '{}',
+        call_id: id,
+        name: 'lookup',
+      });
+      const output = [
+        message('msg_1', 'Looking.'),
+        call('a'),
+        message('msg_2', 'Checking.'),
+        call('b'),
+      ];
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            { type: ContentTypes.TEXT, text: 'Looking.' },
+            toolCall('a', {
+              roundId: 'r1',
+              providerItems: { origin: 'o', items: output.slice(0, 2) },
+            }),
+            { type: ContentTypes.TEXT, text: 'Checking.' },
+            toolCall('b', {
+              roundId: 'r1',
+              providerItems: { origin: 'o', items: output.slice(2) },
+            }),
+            { type: ContentTypes.TEXT, text: 'Done.' },
+          ],
+        },
+      ];
+
+      const { messages } = formatAgentMessages(payload);
+      const ais = messages.filter((m) => m instanceof AIMessage) as AIMessage[];
+
+      expect(ais).toHaveLength(2);
+      expect(ais[0].response_metadata.output).toEqual(output);
+      expect(ais[0].tool_calls?.map((c) => c.id)).toEqual(['a', 'b']);
+      /** The round's output carries "Checking." to the provider; nothing after the results repeats it. */
+      expect(JSON.stringify(ais[1].content)).toContain('Done.');
+      expect(JSON.stringify(ais[1].content)).not.toContain('Checking.');
+    });
+
+    it('keeps text between two calls of one response before the second call', () => {
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            { type: ContentTypes.TEXT, text: 'Looking.' },
+            toolCall('a', { roundId: 'r1' }),
+            { type: ContentTypes.TEXT, text: 'Checking.' },
+            toolCall('b', { roundId: 'r1' }),
+          ],
+        },
+      ];
+
+      const anthropic = formatAgentMessages(payload, undefined, undefined, undefined, {
+        provider: Providers.ANTHROPIC,
+      }).messages.filter((m) => m instanceof AIMessage) as AIMessage[];
+      const generic = formatAgentMessages(payload).messages.filter(
+        (m) => m instanceof AIMessage
+      ) as AIMessage[];
+
+      expect(anthropic).toHaveLength(1);
+      expect(JSON.stringify(anthropic[0].content)).toMatch(/Looking\..*Checking\./);
+      expect(anthropic[0].tool_calls?.map((c) => c.id)).toEqual(['a', 'b']);
+      expect(generic).toHaveLength(1);
+      expect(generic[0].content).toBe('Looking.\nChecking.');
+      expect(generic[0].tool_calls?.map((c) => c.id)).toEqual(['a', 'b']);
     });
 
     it('replays a stored call in the form its part carries', () => {

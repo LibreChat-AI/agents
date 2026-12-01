@@ -1726,6 +1726,36 @@ function formatAssistantMessage(
     return created.message;
   };
 
+  /**
+   * Text the model wrote between two calls of one response belongs to that
+   * response's message, in its place: a Responses round replays it from its
+   * provider items, and other providers get it where it was sent, not as an
+   * extra message after the tool results.
+   */
+  const foldRoundText = (aiMessage: RoleBearingMessage<AIMessage>): void => {
+    const builder = formattedMessageProvenance.get(aiMessage);
+    if (builder != null) {
+      appendProviderProvenanceParts(builder, currentContentProvenance.parts);
+    }
+    if (Array.isArray(aiMessage.content)) {
+      aiMessage.content = [
+        ...(aiMessage.content as MessageContentComplex[]),
+        ...currentContent,
+      ] as MessageContent;
+    } else {
+      const text = currentContent
+        .map(getTextContent)
+        .join(preserveTextContent ? '' : '\n');
+      aiMessage.content = preserveTextContent
+        ? `${aiMessage.content}${text}`
+        : [aiMessage.content, text.trim()]
+          .filter((value) => value !== '')
+          .join('\n');
+    }
+    currentContent = [];
+    currentContentProvenance = createProviderMessageProvenanceBuilder();
+  };
+
   const attachPendingReasoningContent = (aiMessage: AIMessage): void => {
     const reasoning = takePendingReasoningContent();
     if (reasoning.content == null) {
@@ -1999,6 +2029,12 @@ function formatAssistantMessage(
         } else {
           attachPendingReasoningContent(lastAIMessage);
           appendSourcePartIndices(lastAIMessage, 'model', sourcePartIndices);
+          if (
+            currentContent.length > 0 &&
+            currentContent.every((item) => item.type === ContentTypes.TEXT)
+          ) {
+            foldRoundText(lastAIMessage);
+          }
         }
 
         const tool_call: ToolCallPart = _tool_call;
