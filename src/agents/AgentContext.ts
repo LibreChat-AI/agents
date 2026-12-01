@@ -158,11 +158,11 @@ function stripOlderCachePoints(
 }
 
 /**
- * `addBedrockTailCacheControl` over the history's last messages only. It rebuilds every message it
- * visits, which costs milliseconds per call on a long conversation, so the older messages are kept
- * as they are, apart from dropping their cache points: the Graph's pass leaves a second one on an
- * earlier human message, often outside the window. Falls back to the whole history for an
- * Anthropic marker, or when no message in the window can hold the marker, so the result is the same.
+ * `addBedrockTailCacheControl` over the history's last messages only. It walks every content block
+ * of every message it visits, so the older messages are kept as they are, apart from dropping
+ * their cache points: the Graph's pass leaves a second one on an earlier human message, often
+ * outside the window. Falls back to the whole history for an Anthropic marker, or when no message
+ * in the window can hold the marker, so the result is the same.
  */
 function addBedrockTailWithinWindow(
   messages: BaseMessage[],
