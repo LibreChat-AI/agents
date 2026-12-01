@@ -1239,6 +1239,24 @@ describe('custom chat model class smoke tests', () => {
     expect(JSON.stringify(message.toJSON())).toBe(originalSerialized);
   });
 
+  it('gives Azure Responses a different replay origin per base URL', () => {
+    const origin = (baseURL?: string): string =>
+      (
+        new AzureChatOpenAI({
+          ...baseAzureFields,
+          ...(baseURL != null && { configuration: { baseURL } }),
+        }) as unknown as { responses: { replayOrigin: string } }
+      ).responses.replayOrigin;
+
+    expect(origin('https://a.example/openai')).toBe(
+      origin('https://a.example/openai')
+    );
+    expect(origin('https://a.example/openai')).not.toBe(
+      origin('https://b.example/openai')
+    );
+    expect(origin()).not.toBe(origin('https://a.example/openai'));
+  });
+
   it('sanitizes persisted preempted history on direct Azure Responses generation', async () => {
     const model = new AzureChatOpenAI({
       ...baseAzureFields,

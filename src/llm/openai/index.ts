@@ -2804,6 +2804,8 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
         this.azureOpenAIBasePath,
         this.azureOpenAIApiInstanceName,
         this.azureOpenAIApiDeploymentName,
+        /** Selects the backend when no Azure key or token provider is set. */
+        this.clientConfig.baseURL,
       ].join('|')
     );
   }
