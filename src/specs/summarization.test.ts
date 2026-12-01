@@ -1105,7 +1105,6 @@ const hasAnthropic = hasEnv('ANTHROPIC_API_KEY');
         summaryReserveRatio: 0.2,
         maxSummaryTokens: 2048,
         llmConfigOverride: {
-          model: 'claude-sonnet-4-5',
           thinking: {
             type: 'enabled',
             budget_tokens: 1024,
