@@ -1622,3 +1622,233 @@ describe('tool_search mcp_server filtering', () => {
     expect(output).not.toContain('The tool registry is empty');
   });
 });
+
+describe('tool_search loaded status and already-loaded name hits', () => {
+  const buildRegistry = () =>
+    new Map(
+      [
+        {
+          name: 'append_to_file',
+          description: 'Append text to a file',
+          defer_loading: true,
+        },
+        {
+          name: 'read_file',
+          description: 'Read a file from disk',
+          defer_loading: false,
+        },
+        {
+          name: 'write_file_mcp_notes',
+          description: 'Write a note file',
+          defer_loading: false,
+        },
+      ].map((tool) => [
+        tool.name,
+        {
+          ...tool,
+          parameters: { type: 'object', properties: {} },
+        },
+      ])
+    );
+
+  it('marks newly discovered deferred tools as loaded and includes next guidance', async () => {
+    const tool = createToolSearch({
+      mode: 'local',
+      toolRegistry: buildRegistry() as never,
+    });
+    const [raw, artifact] = (await tool.func({
+      query: 'append_to_file',
+    })) as [string, { tool_references: { tool_name: string }[] }];
+    const parsed = JSON.parse(raw);
+
+    expect(parsed.found).toBe(1);
+    expect(parsed.next).toBe(
+      'call these directly; they stay loaded for the rest of the conversation'
+    );
+    expect(parsed.tools[0]).toMatchObject({
+      name: 'append_to_file',
+      status: 'loaded',
+    });
+    expect(artifact.tool_references.map((r) => r.tool_name)).toEqual([
+      'append_to_file',
+    ]);
+  });
+
+  it('returns already-loaded tools matched by base name first with already_loaded status', async () => {
+    const tool = createToolSearch({
+      mode: 'local',
+      toolRegistry: buildRegistry() as never,
+    });
+    const [raw, artifact] = (await tool.func({
+      query: 'read_file',
+    })) as [string, { tool_references: { tool_name: string }[] }];
+    const parsed = JSON.parse(raw);
+
+    expect(parsed.found).toBeGreaterThanOrEqual(1);
+    expect(parsed.next).toBe(
+      'call these directly; they stay loaded for the rest of the conversation'
+    );
+    expect(parsed.tools[0]).toMatchObject({
+      name: 'read_file',
+      status: 'already_loaded',
+    });
+    expect(
+      artifact.tool_references.some((r) => r.tool_name === 'read_file')
+    ).toBe(false);
+  });
+
+  it('matches already-loaded MCP tools by full name or base name inside a multi-word query', async () => {
+    const tool = createToolSearch({
+      mode: 'local',
+      toolRegistry: buildRegistry() as never,
+    });
+
+    const [byFull] = (await tool.func({
+      query: 'use write_file_mcp_notes now',
+    })) as [string, unknown];
+    const parsedFull = JSON.parse(byFull);
+    expect(parsedFull.tools[0]).toMatchObject({
+      name: 'write_file_mcp_notes',
+      status: 'already_loaded',
+    });
+
+    const [byBase] = (await tool.func({
+      query: 'write_file',
+    })) as [string, unknown];
+    const parsedBase = JSON.parse(byBase);
+    expect(parsedBase.tools[0]).toMatchObject({
+      name: 'write_file_mcp_notes',
+      status: 'already_loaded',
+    });
+  });
+
+  it('returns already-loaded name hits even when no deferred tools remain', async () => {
+    const allLoaded = new Map(
+      [
+        {
+          name: 'read_file',
+          description: 'Read a file',
+          defer_loading: false,
+        },
+      ].map((tool) => [
+        tool.name,
+        {
+          ...tool,
+          parameters: { type: 'object', properties: {} },
+        },
+      ])
+    );
+
+    const tool = createToolSearch({
+      mode: 'local',
+      toolRegistry: allLoaded as never,
+    });
+    const [raw, artifact] = (await tool.func({
+      query: 'read_file',
+    })) as [string, { tool_references: { tool_name: string }[] }];
+    const parsed = JSON.parse(raw);
+
+    expect(parsed.found).toBe(1);
+    expect(parsed.tools[0]).toMatchObject({
+      name: 'read_file',
+      status: 'already_loaded',
+    });
+    expect(artifact.tool_references).toEqual([]);
+  });
+
+  it('loads only the deferred tools it lists when loaded hits take display slots', async () => {
+    const registry = new Map(
+      [
+        {
+          name: 'search',
+          description: 'Search the docs',
+          defer_loading: false,
+        },
+        {
+          name: 'search_web',
+          description: 'search the web',
+          defer_loading: true,
+        },
+        {
+          name: 'search_news',
+          description: 'search the news',
+          defer_loading: true,
+        },
+      ].map((entry) => [
+        entry.name,
+        { ...entry, parameters: { type: 'object', properties: {} } },
+      ])
+    );
+    const tool = createToolSearch({
+      mode: 'local',
+      toolRegistry: registry as never,
+    });
+    const [raw, artifact] = (await tool.func({
+      query: 'search',
+      max_results: 2,
+    })) as [string, { tool_references: { tool_name: string }[] }];
+    const parsed = JSON.parse(raw) as {
+      tools: { name: string; status: string }[];
+    };
+
+    expect(parsed.tools).toHaveLength(2);
+    expect(parsed.tools[0]).toMatchObject({
+      name: 'search',
+      status: 'already_loaded',
+    });
+    const listed = parsed.tools
+      .filter((entry) => entry.status === 'loaded')
+      .map((entry) => entry.name);
+    expect(artifact.tool_references.map((ref) => ref.tool_name)).toEqual(
+      listed
+    );
+  });
+
+  it('does not offer a programmatic-only loaded tool as directly callable', async () => {
+    const registry = new Map(
+      [
+        {
+          name: 'run_query',
+          description: 'Run a query',
+          defer_loading: false,
+          allowed_callers: ['code_execution'],
+        },
+        { name: 'run_report', description: 'Run a report', defer_loading: true },
+      ].map((entry) => [entry.name, { ...entry, parameters: { type: 'object', properties: {} } }])
+    );
+    const tool = createToolSearch({ mode: 'local', toolRegistry: registry as never });
+    const [raw] = (await tool.func({ query: 'run_query' })) as [string, unknown];
+    const parsed = JSON.parse(raw) as { tools: { name: string; status: string }[] };
+
+    expect(parsed.tools.some((entry) => entry.status === 'already_loaded')).toBe(false);
+  });
+
+  it('marks a deferred code-only tool and does not tell the model to call it directly', async () => {
+    const registry = new Map(
+      [
+        {
+          name: 'bulk_export',
+          description: 'Export many rows at once',
+          defer_loading: true,
+          allowed_callers: ['code_execution'],
+        },
+      ].map((entry) => [entry.name, { ...entry, parameters: { type: 'object', properties: {} } }])
+    );
+    const tool = createToolSearch({ mode: 'local', toolRegistry: registry as never });
+    const [raw, artifact] = (await tool.func({ query: 'bulk_export' })) as [
+      string,
+      { tool_references: { tool_name: string }[] },
+    ];
+    const parsed = JSON.parse(raw) as {
+      next: string;
+      tools: { name: string; callable_from?: string }[];
+    };
+
+    expect(parsed.tools[0]).toMatchObject({
+      name: 'bulk_export',
+      callable_from: 'code_execution',
+    });
+    expect(parsed.next).toContain('except tools marked callable_from: code_execution');
+    expect(artifact.tool_references.map((ref) => ref.tool_name)).toEqual(['bulk_export']);
+  });
+});
