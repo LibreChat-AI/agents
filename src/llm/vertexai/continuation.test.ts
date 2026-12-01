@@ -179,6 +179,25 @@ describe('Gemini 4 Carbon long decode', () => {
     expect(full.response_metadata.finishReason).toBe('stop');
   });
 
+  it('stops after the segment limit and keeps the last CONTINUATION finish', async () => {
+    const endless = Array.from({ length: 12 }, (_, index) => [
+      modelOutput(`segment ${index}`, {
+        finishReason: 'CONTINUATION',
+        continuationToken: `segment-${index + 1}`,
+        ...usage(100, 1, 0),
+      }),
+    ]);
+    const { model, bodies } = createModel(endless);
+
+    const chunks = await collectMessages(model);
+
+    expect(bodies).toHaveLength(8);
+    const finishReasons = chunks
+      .map((chunk) => chunk.response_metadata.finish_reason)
+      .filter((reason) => reason != null);
+    expect(finishReasons).toEqual(['CONTINUATION']);
+  });
+
   it('passes MAX_TOKENS through without continuing or raising the configured budget', async () => {
     const { model, bodies } = createModel([
       [

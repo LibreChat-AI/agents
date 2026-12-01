@@ -184,6 +184,8 @@ type VertexResponseData = Omit<
   >;
 };
 
+/** Upper bound on long-decode segments in one response (each up to 65,536 output tokens). */
+const MAX_LONG_DECODE_SEGMENTS = 8;
 type ContinuationParams = { continuationToken?: string };
 
 type ContinuationGenerationInfo = {
@@ -700,8 +702,11 @@ export class ChatVertexAI extends ChatGoogle {
     type StreamOptions = this['ParsedCallOptions'] & ContinuationParams;
     let nextOptions = options as StreamOptions;
     let initialPromptTokens: number | undefined;
-    for (;;) {
+    for (let segment = 0; ; segment++) {
       const continued = nextOptions.continuationToken != null;
+      /** The last allowed segment keeps its CONTINUATION finish, so a host sees a cut-off
+       *  answer instead of a silent end when the provider never stops asking for more. */
+      const mayContinue = segment < MAX_LONG_DECODE_SEGMENTS - 1;
       let lastGoodUsage: UsageMetadata | undefined;
       let finishReason: string | undefined;
       let token: string | undefined;
@@ -731,7 +736,8 @@ export class ChatVertexAI extends ChatGoogle {
           }
           sealCompleteStreamedToolCalls(chunk.message);
         }
-        shouldContinue = token != null && finishReason === 'CONTINUATION';
+        shouldContinue =
+          mayContinue && token != null && finishReason === 'CONTINUATION';
         if (
           chunk.generationInfo != null &&
           (info?.continuation_token != null || shouldContinue)
