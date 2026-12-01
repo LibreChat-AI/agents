@@ -426,6 +426,139 @@ export function estimateDocumentBlockTokens(
   return URL_DOCUMENT_FALLBACK_TOKENS;
 }
 
+/** Bedrock `DocumentFormat`s the model reads as text; the rest are binary (Office) formats. */
+const BEDROCK_TEXT_DOCUMENT_FORMATS = new Set(['txt', 'md', 'csv', 'html']);
+
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value != null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+
+/**
+ * Estimates an OpenAI Responses `input_file` block. Inline `file_data` (a `data:` URL or bare
+ * base64) is priced like a base64 file block of the same MIME type; a `file_id` or `file_url`
+ * reference like a remote document. Returns undefined for a block carrying none of them.
+ */
+function estimateInputFileTokens(
+  block: Record<string, unknown>,
+  encoding: EncodingName,
+  getTokenCount: (text: string) => number
+): number | undefined {
+  const fileData = readTokenMetadataProperty(block, 'file_data', 'file_data');
+  if (typeof fileData === 'string' && fileData.length > 0) {
+    let mimeType = '';
+    let data = fileData;
+    if (fileData.startsWith('data:')) {
+      const comma = fileData.indexOf(',');
+      mimeType = fileData.slice(5, comma >= 0 ? comma : undefined).split(';')[0];
+      data = comma >= 0 ? fileData.slice(comma + 1) : '';
+    }
+    return estimateDocumentBlockTokens(
+      { type: 'file', source_type: 'base64', mime_type: mimeType, data },
+      encoding,
+      getTokenCount
+    );
+  }
+  const reference =
+    readTokenMetadataProperty(block, 'file_id', 'file_id') ??
+    readTokenMetadataProperty(block, 'file_url', 'file_url');
+  return typeof reference === 'string' && reference.length > 0
+    ? URL_DOCUMENT_FALLBACK_TOKENS
+    : undefined;
+}
+
+/**
+ * Estimates a Bedrock Converse document, `{ type: 'document', document: { format, source } }`,
+ * whose `source.bytes` is raw bytes or base64: per page for a PDF, by decoded text for a text
+ * format, by decoded size otherwise. Returns undefined for any other block shape.
+ */
+function estimateBedrockDocumentTokens(
+  block: Record<string, unknown>,
+  encoding: EncodingName,
+  getTokenCount: (text: string) => number
+): number | undefined {
+  if (readTokenMetadataProperty(block, 'source', 'source') != null) {
+    return undefined;
+  }
+  const document = asRecord(
+    readTokenMetadataProperty(block, 'document', 'document')
+  );
+  if (document == null) {
+    return undefined;
+  }
+  const source = asRecord(
+    readTokenMetadataProperty(document, 'source', 'document.source')
+  );
+  if (source == null) {
+    return undefined;
+  }
+  const text = readTokenMetadataProperty(source, 'text', 'document.source.text');
+  if (typeof text === 'string') {
+    return getTokenCount(text);
+  }
+  const rawFormat = readTokenMetadataProperty(
+    document,
+    'format',
+    'document.format'
+  );
+  const format = typeof rawFormat === 'string' ? rawFormat.toLowerCase() : '';
+  const bytes = readTokenMetadataProperty(
+    source,
+    'bytes',
+    'document.source.bytes'
+  );
+  let byteLength = 0;
+  if (typeof bytes === 'string') {
+    byteLength = Buffer.byteLength(bytes, 'base64');
+  } else if (bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes)) {
+    byteLength = bytes.byteLength;
+  }
+  if (byteLength === 0) {
+    return URL_DOCUMENT_FALLBACK_TOKENS;
+  }
+  if (format === 'pdf') {
+    const pdfTokensPerPage =
+      encoding === 'claude'
+        ? ANTHROPIC_PDF_TOKENS_PER_PAGE
+        : OPENAI_PDF_TOKENS_PER_PAGE;
+    const base64Chars = Math.ceil((byteLength * 4) / 3);
+    return (
+      Math.max(1, Math.ceil(base64Chars / BASE64_BYTES_PER_PDF_PAGE)) *
+      pdfTokensPerPage
+    );
+  }
+  if (!BEDROCK_TEXT_DOCUMENT_FORMATS.has(format)) {
+    return Math.ceil(byteLength / BINARY_DOCUMENT_BYTES_PER_TOKEN);
+  }
+  if (typeof bytes === 'string') {
+    return getTokenCount(Buffer.from(bytes, 'base64').toString('utf8'));
+  }
+  const view =
+    bytes instanceof ArrayBuffer
+      ? new Uint8Array(bytes)
+      : new Uint8Array(
+        (bytes as ArrayBufferView).buffer,
+        (bytes as ArrayBufferView).byteOffset,
+        byteLength
+      );
+  return getTokenCount(Buffer.from(view).toString('utf8'));
+}
+
+/** File blocks in provider shapes the generic document path does not read. */
+function estimateProviderFileTokens(
+  block: Record<string, unknown>,
+  encoding: EncodingName,
+  getTokenCount: (text: string) => number
+): number | undefined {
+  if (block.type === 'input_file') {
+    return estimateInputFileTokens(block, encoding, getTokenCount);
+  }
+  if (block.type === 'document') {
+    return estimateBedrockDocumentTokens(block, encoding, getTokenCount);
+  }
+  return undefined;
+}
+
 /** Decoded byte length of base64 or a `data:` URL; 0 for any remote URI (http,
  *  gs, s3, file, …) or empty. Base64 never contains `:`, so any scheme prefix
  *  marks a remote reference with no local size. */
@@ -1109,6 +1242,16 @@ export function getTokenCountForMessage(
           }
         }
         if (item.type === ContentTypes.ERROR) {
+          continue;
+        }
+
+        const fileTokens = estimateProviderFileTokens(
+          item,
+          encoding,
+          countText
+        );
+        if (fileTokens != null) {
+          numTokens += Math.ceil(fileTokens * IMAGE_TOKEN_SAFETY_MARGIN);
           continue;
         }
 
