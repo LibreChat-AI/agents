@@ -1011,6 +1011,139 @@ describe('getTokenCountForMessage', () => {
       expect(toJSONCalls).toBe(0);
     }
   );
+  describe('provider file shapes', () => {
+    const count = (
+      block: Record<string, unknown>,
+      encoding: 'o200k_base' | 'claude' = 'o200k_base'
+    ): number =>
+      getTokenCountForMessage(
+        new HumanMessage({ content: [block] as ContentBlock[] }),
+        (text) => text.length,
+        encoding
+      );
+    const text = 'Revenue grew 12% in Q3. '.repeat(100);
+
+    test('prices a Responses input_file PDF per page, not by its base64', () => {
+      const data = 'A'.repeat(150_000);
+      // 3 message tokens + ceil((2 pages * 1500) * 1.05)
+      expect(
+        count({
+          type: 'input_file',
+          filename: 'report.pdf',
+          file_data: `data:application/pdf;base64,${data}`,
+        })
+      ).toBe(3153);
+    });
+
+    test('prices a Responses input_file text file by its decoded text', () => {
+      const fileData = `data:text/plain;base64,${Buffer.from(text).toString('base64')}`;
+      expect(
+        count({ type: 'input_file', filename: 'notes.txt', file_data: fileData })
+      ).toBe(3 + Math.ceil(text.length * 1.05));
+    });
+
+    test('prices a Responses input_file reference like a remote document', () => {
+      expect(count({ type: 'input_file', file_id: 'file-abc' })).toBe(2103);
+      expect(
+        count({ type: 'input_file', file_url: 'https://example.com/a.pdf' })
+      ).toBe(2103);
+    });
+
+    test('reads the file type of bare base64 input_file data from its name', () => {
+      const data = Buffer.from(text).toString('base64');
+      expect(
+        count({ type: 'input_file', filename: 'notes.txt', file_data: data })
+      ).toBe(3 + Math.ceil(text.length * 1.05));
+      expect(
+        count({ type: 'input_file', filename: 'report.pdf', file_data: 'A'.repeat(150_000) })
+      ).toBe(3153);
+      // An unknown extension is priced by decoded size, not as a short PDF.
+      const binary = Buffer.alloc(120_000, 1).toString('base64');
+      expect(
+        count({ type: 'input_file', filename: 'data.bin', file_data: binary })
+      ).toBe(3 + Math.ceil(30_000 * 1.05));
+    });
+
+    test('measures Bedrock bytes restored as a serialized Buffer', () => {
+      const pdf = Buffer.alloc(112_500, 7).toJSON();
+      expect(
+        count(
+          {
+            type: 'document',
+            document: { name: 'report', format: 'pdf', source: { bytes: pdf } },
+          },
+          'claude'
+        )
+      ).toBe(3 + Math.ceil(2 * 2000 * 1.05));
+      const notes = Buffer.from(text).toJSON();
+      expect(
+        count({
+          type: 'document',
+          document: { name: 'notes', format: 'txt', source: { bytes: notes } },
+        })
+      ).toBe(3 + Math.ceil(text.length * 1.05));
+    });
+
+    test('reads Bedrock bytes without running accessors or proxy traps', () => {
+      let calls = 0;
+      const bytes = new Uint8Array(Buffer.from(text));
+      Object.defineProperty(bytes, 'byteLength', {
+        get() {
+          calls++;
+          throw new Error('accessor ran');
+        },
+      });
+      const trapped = new Proxy(new Uint8Array(8), {
+        getPrototypeOf() {
+          calls++;
+          throw new Error('trap ran');
+        },
+      });
+      const documentOf = (value: object): Record<string, unknown> => ({
+        type: 'document',
+        document: { name: 'notes', format: 'txt', source: { bytes: value } },
+      });
+      expect(Number.isFinite(count(documentOf(bytes)))).toBe(true);
+      expect(() => count(documentOf(trapped))).toThrow(
+        UnsafeTokenMeasurementError
+      );
+      expect(calls).toBe(0);
+    });
+
+    test('prices a Bedrock PDF of raw bytes per page', () => {
+      // 112,500 bytes = 150,000 base64 chars = 2 pages
+      const bytes = Buffer.alloc(112_500, 7);
+      expect(
+        count(
+          {
+            type: 'document',
+            document: { name: 'report', format: 'pdf', source: { bytes } },
+          },
+          'claude'
+        )
+      ).toBe(3 + Math.ceil(2 * 2000 * 1.05));
+    });
+
+    test('prices Bedrock text documents by their text, binary ones by size', () => {
+      const bytes = new Uint8Array(Buffer.from(text));
+      expect(
+        count({
+          type: 'document',
+          document: { name: 'notes', format: 'md', source: { bytes } },
+        })
+      ).toBe(3 + Math.ceil(text.length * 1.05));
+      expect(
+        count({
+          type: 'document',
+          document: {
+            name: 'deck',
+            format: 'docx',
+            source: { bytes: Buffer.alloc(4_000, 1).toString('base64') },
+          },
+        })
+      ).toBe(3 + Math.ceil(1_000 * 1.05));
+    });
+  });
 });
 
 describe('estimateImageBlockTokens', () => {

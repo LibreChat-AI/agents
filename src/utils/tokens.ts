@@ -2,6 +2,7 @@ import { Tokenizer } from 'ai-tokenizer';
 import { isProxy } from 'node:util/types';
 import type { AIMessage, BaseMessage } from '@langchain/core/messages';
 import {
+  readNativeBytes,
   isComputerCallOutputContent,
   isAtomicToolContentBlock,
   serializeStructuredValueBounded,
@@ -424,6 +425,229 @@ export function estimateDocumentBlockTokens(
   }
 
   return URL_DOCUMENT_FALLBACK_TOKENS;
+}
+
+/** Bedrock `DocumentFormat`s the model reads as text; the rest are binary (Office) formats. */
+const BEDROCK_TEXT_DOCUMENT_FORMATS = new Set(['txt', 'md', 'csv', 'html']);
+
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value != null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+
+/** MIME types of the file extensions a Responses `input_file` commonly names. */
+const MIME_TYPES_BY_EXTENSION: Record<string, string> = {
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  tsv: 'text/tab-separated-values',
+  html: 'text/html',
+  htm: 'text/html',
+  xml: 'text/xml',
+  json: 'text/plain',
+  yaml: 'text/plain',
+  yml: 'text/plain',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+};
+
+/**
+ * The MIME type a file name implies: '' (read as a PDF, as an untyped file block is) when it has
+ * no extension, and a binary type, priced by size, for an extension it does not know.
+ */
+function mimeTypeOfFilename(filename: string): string {
+  const dot = filename.lastIndexOf('.');
+  if (dot < 0 || dot === filename.length - 1) return '';
+  const extension = filename.slice(dot + 1).toLowerCase();
+  return Object.prototype.hasOwnProperty.call(MIME_TYPES_BY_EXTENSION, extension)
+    ? MIME_TYPES_BY_EXTENSION[extension]
+    : 'application/octet-stream';
+}
+
+/**
+ * Estimates an OpenAI Responses `input_file` block. Inline `file_data` (a `data:` URL or bare
+ * base64) is priced like a base64 file block of the same MIME type; a `file_id` or `file_url`
+ * reference like a remote document. Returns undefined for a block carrying none of them.
+ */
+function estimateInputFileTokens(
+  block: Record<string, unknown>,
+  encoding: EncodingName,
+  getTokenCount: (text: string) => number
+): number | undefined {
+  const fileData = readTokenMetadataProperty(block, 'file_data', 'file_data');
+  if (typeof fileData === 'string' && fileData.length > 0) {
+    const filename = readTokenMetadataProperty(block, 'filename', 'filename');
+    let mimeType =
+      typeof filename === 'string' ? mimeTypeOfFilename(filename) : '';
+    let data = fileData;
+    if (fileData.startsWith('data:')) {
+      const comma = fileData.indexOf(',');
+      mimeType = fileData.slice(5, comma >= 0 ? comma : undefined).split(';')[0];
+      data = comma >= 0 ? fileData.slice(comma + 1) : '';
+    }
+    return estimateDocumentBlockTokens(
+      { type: 'file', source_type: 'base64', mime_type: mimeType, data },
+      encoding,
+      getTokenCount
+    );
+  }
+  const reference =
+    readTokenMetadataProperty(block, 'file_id', 'file_id') ??
+    readTokenMetadataProperty(block, 'file_url', 'file_url');
+  return typeof reference === 'string' && reference.length > 0
+    ? URL_DOCUMENT_FALLBACK_TOKENS
+    : undefined;
+}
+
+/**
+ * Estimates a Bedrock Converse document, `{ type: 'document', document: { format, source } }`,
+ * whose `source.bytes` is raw bytes or base64: per page for a PDF, by decoded text for a text
+ * format, by decoded size otherwise. Returns undefined for any other block shape.
+ */
+function estimateBedrockDocumentTokens(
+  block: Record<string, unknown>,
+  encoding: EncodingName,
+  getTokenCount: (text: string) => number
+): number | undefined {
+  if (readTokenMetadataProperty(block, 'source', 'source') != null) {
+    return undefined;
+  }
+  const document = asRecord(
+    readTokenMetadataProperty(block, 'document', 'document')
+  );
+  if (document == null) {
+    return undefined;
+  }
+  const source = asRecord(
+    readTokenMetadataProperty(document, 'source', 'document.source')
+  );
+  if (source == null) {
+    return undefined;
+  }
+  const text = readTokenMetadataProperty(source, 'text', 'document.source.text');
+  if (typeof text === 'string') {
+    return getTokenCount(text);
+  }
+  const rawFormat = readTokenMetadataProperty(
+    document,
+    'format',
+    'document.format'
+  );
+  const format = typeof rawFormat === 'string' ? rawFormat.toLowerCase() : '';
+  const bytes = readTokenMetadataProperty(
+    source,
+    'bytes',
+    'document.source.bytes'
+  );
+  if (bytes == null) {
+    return URL_DOCUMENT_FALLBACK_TOKENS;
+  }
+  const read = readDocumentBytes(bytes);
+  if (read == null) {
+    return undefined;
+  }
+  if (read.byteLength === 0) {
+    return URL_DOCUMENT_FALLBACK_TOKENS;
+  }
+  if (format === 'pdf') {
+    const pdfTokensPerPage =
+      encoding === 'claude'
+        ? ANTHROPIC_PDF_TOKENS_PER_PAGE
+        : OPENAI_PDF_TOKENS_PER_PAGE;
+    const base64Chars = Math.ceil((read.byteLength * 4) / 3);
+    return (
+      Math.max(1, Math.ceil(base64Chars / BASE64_BYTES_PER_PDF_PAGE)) *
+      pdfTokensPerPage
+    );
+  }
+  const decoded = BEDROCK_TEXT_DOCUMENT_FORMATS.has(format)
+    ? read.decode()
+    : undefined;
+  return decoded == null
+    ? Math.ceil(read.byteLength / BINARY_DOCUMENT_BYTES_PER_TOKEN)
+    : getTokenCount(decoded);
+}
+
+type DocumentBytes = {
+  byteLength: number;
+  /** The bytes as UTF-8 text, or undefined when they cannot be read safely. */
+  decode: () => string | undefined;
+};
+
+/**
+ * Reads a Bedrock document's `source.bytes`: base64, a native byte container, or a Buffer as
+ * JSON serializes it (`{ type: 'Buffer', data: number[] }`, as restored history carries it).
+ * Undefined for any other value, which the structured path then measures.
+ */
+function readDocumentBytes(bytes: unknown): DocumentBytes | undefined {
+  if (typeof bytes === 'string') {
+    return {
+      byteLength: Buffer.byteLength(bytes, 'base64'),
+      decode: () => Buffer.from(bytes, 'base64').toString('utf8'),
+    };
+  }
+  const native = readNativeBytes(bytes);
+  if (native != null) {
+    return {
+      byteLength: native.byteLength,
+      decode: () =>
+        Buffer.from(
+          native.buffer,
+          native.byteOffset,
+          native.byteLength
+        ).toString('utf8'),
+    };
+  }
+  const record = asRecord(bytes);
+  if (
+    record == null ||
+    readTokenMetadataProperty(record, 'type', 'document.source.bytes') !==
+      'Buffer'
+  ) {
+    return undefined;
+  }
+  const data = readTokenMetadataProperty(
+    record,
+    'data',
+    'document.source.bytes.data'
+  );
+  if (!Array.isArray(data) || isProxy(data)) {
+    return undefined;
+  }
+  return {
+    byteLength: data.length,
+    decode: (): string | undefined => {
+      const view = new Uint8Array(data.length);
+      for (let index = 0; index < data.length; index++) {
+        const descriptor = Object.getOwnPropertyDescriptor(data, index);
+        const byte: unknown = descriptor?.value;
+        if (descriptor == null || !('value' in descriptor) || typeof byte !== 'number') {
+          return undefined;
+        }
+        view[index] = byte;
+      }
+      return Buffer.from(view.buffer).toString('utf8');
+    },
+  };
+}
+
+/** File blocks in provider shapes the generic document path does not read. */
+function estimateProviderFileTokens(
+  block: Record<string, unknown>,
+  encoding: EncodingName,
+  getTokenCount: (text: string) => number
+): number | undefined {
+  if (block.type === 'input_file') {
+    return estimateInputFileTokens(block, encoding, getTokenCount);
+  }
+  if (block.type === 'document') {
+    return estimateBedrockDocumentTokens(block, encoding, getTokenCount);
+  }
+  return undefined;
 }
 
 /** Decoded byte length of base64 or a `data:` URL; 0 for any remote URI (http,
@@ -1109,6 +1333,16 @@ export function getTokenCountForMessage(
           }
         }
         if (item.type === ContentTypes.ERROR) {
+          continue;
+        }
+
+        const fileTokens = estimateProviderFileTokens(
+          item,
+          encoding,
+          countText
+        );
+        if (fileTokens != null) {
+          numTokens += Math.ceil(fileTokens * IMAGE_TOKEN_SAFETY_MARGIN);
           continue;
         }
 

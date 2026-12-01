@@ -1395,6 +1395,66 @@ function hasPotentiallyCallableToJSON(
   return current != null;
 }
 
+const intrinsicGetter = (
+  prototype: object,
+  key: string
+): ((this: unknown) => unknown) | undefined =>
+  Object.getOwnPropertyDescriptor(prototype, key)?.get;
+const NATIVE_VIEW_BUFFER_GETTERS = {
+  typed: {
+    buffer: intrinsicGetter(NATIVE_TYPED_ARRAY_PROTOTYPE, 'buffer'),
+    offset: intrinsicGetter(NATIVE_TYPED_ARRAY_PROTOTYPE, 'byteOffset'),
+  },
+  data: {
+    buffer: intrinsicGetter(DataView.prototype, 'buffer'),
+    offset: intrinsicGetter(DataView.prototype, 'byteOffset'),
+  },
+};
+
+/**
+ * The bytes of a native ArrayBuffer, typed array or DataView, read through the intrinsic getters
+ * so that no user-defined accessor or proxy trap runs. Undefined for anything else.
+ */
+export function readNativeBytes(value: unknown): Uint8Array | undefined {
+  if (value == null || typeof value !== 'object' || isProxy(value)) {
+    return undefined;
+  }
+  const bufferLength = readNativeArrayBufferByteLength(value);
+  if (bufferLength != null) {
+    return isSafeNativeArrayBuffer(value as ArrayBuffer)
+      ? new Uint8Array(value as ArrayBuffer, 0, bufferLength)
+      : undefined;
+  }
+  if (!ArrayBuffer.isView(value)) {
+    return undefined;
+  }
+  const view = readSafeNativeArrayBufferView(
+    value,
+    undefined,
+    undefined,
+    false
+  );
+  if (view == null) {
+    return undefined;
+  }
+  const getters =
+    view.name === 'DataView'
+      ? NATIVE_VIEW_BUFFER_GETTERS.data
+      : NATIVE_VIEW_BUFFER_GETTERS.typed;
+  if (getters.buffer == null || getters.offset == null) {
+    return undefined;
+  }
+  try {
+    return new Uint8Array(
+      getters.buffer.call(value) as ArrayBuffer,
+      getters.offset.call(value) as number,
+      view.byteLength
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 type NativeArrayBufferViewRead = {
   byteLength: number;
   name: string;
