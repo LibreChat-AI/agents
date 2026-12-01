@@ -4219,7 +4219,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                   options.promptCacheTtl,
                   options.model
                 ),
-                { excludeToolTurns: isNovaModelId(options.model) }
+                {
+                  excludeToolTurns: isNovaModelId(options.model),
+                  maxCachePoints: 2,
+                }
               )
             )
             : candidate;

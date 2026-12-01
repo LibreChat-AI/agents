@@ -955,6 +955,9 @@ export function addBedrockCacheControl<
   return updatedMessages;
 }
 
+/** Bedrock accepts at most this many cachePoints per request across tools, system and messages. */
+const BEDROCK_MAX_CACHE_POINTS = 4;
+
 /**
  * Whether a Bedrock model id names Amazon Nova (including regional and ARN inference profiles).
  * Nova rejects a cache point in a message that holds a `toolResult` or `toolUse` block.
@@ -991,6 +994,16 @@ function isBedrockToolTurn(
   );
 }
 
+export type BedrockTailCacheOptions = {
+  /** Skip tool results and tool calls as anchors (Amazon Nova rejects a cache point there). */
+  excludeToolTurns?: boolean;
+  /**
+   * 2 also anchors the latest real human message before the tail, while the system messages'
+   * checkpoints and one reserved for the tool list leave room for it.
+   */
+  maxCachePoints?: number;
+};
+
 /**
  * Bedrock Converse API: single tail cache breakpoint (default strategy).
  *
@@ -1006,6 +1019,14 @@ function isBedrockToolTurn(
  * anchored. Synthetic skill/meta messages are skipped as anchors so their
  * volatile content cannot pin the cache.
  *
+ * With `maxCachePoints` of 2, the same pass also anchors the latest real human
+ * message before the tail, unless the system messages' checkpoints, counted in
+ * the same pass, and one reserved for the tool list leave no room for it. Bedrock only looks back about 20 positions from a
+ * cachePoint (a run of tool calls or of tool results counts as one), so after
+ * many sequential tool rounds the previous turn's cached prefix is out of reach
+ * of the tail alone; the human message that opened it still ends exactly where
+ * an earlier tail cached it.
+ *
  * Returns a new array - only clones messages that require modification.
  */
 export function addBedrockTailCacheControl<
@@ -1013,14 +1034,17 @@ export function addBedrockTailCacheControl<
 >(
   messages: T[],
   ttl?: PromptCacheTtl,
-  options: { excludeToolTurns?: boolean } = {}
+  options: BedrockTailCacheOptions = {}
 ): T[] {
+  const maxCachePoints = options.maxCachePoints ?? 1;
   if (!Array.isArray(messages) || messages.length === 0) {
     return messages;
   }
 
   const updatedMessages: T[] = [...messages];
-  let cachePointPlaced = false;
+  let cachePointsPlaced = 0;
+  let systemCachePoints = 0;
+  let secondIndex = -1;
 
   for (let i = updatedMessages.length - 1; i >= 0; i--) {
     const originalMessage = updatedMessages[i];
@@ -1037,7 +1061,15 @@ export function addBedrockTailCacheControl<
     const isSystemMessage =
       messageType === 'system' || messageRole === 'system';
     if (isSystemMessage) {
-      updatedMessages[i] = sanitizeBedrockSystemMessage(originalMessage, ttl);
+      const sanitized = sanitizeBedrockSystemMessage(originalMessage, ttl);
+      updatedMessages[i] = sanitized;
+      if (Array.isArray(sanitized.content)) {
+        for (const block of sanitized.content) {
+          if (isCachePoint(block)) {
+            systemCachePoints++;
+          }
+        }
+      }
       continue;
     }
 
@@ -1056,8 +1088,10 @@ export function addBedrockTailCacheControl<
     const isExcludedToolTurn =
       options.excludeToolTurns === true &&
       isBedrockToolTurn(originalMessage, messageType, messageRole);
+    const isHumanMessage = messageType === 'human' || messageRole === 'user';
     const canPlaceCachePoint =
-      !cachePointPlaced &&
+      (cachePointsPlaced === 0 ||
+        (cachePointsPlaced < maxCachePoints && isHumanMessage)) &&
       !isEmptyString &&
       !isSyntheticMetaMessage(originalMessage) &&
       !isComputerOutput &&
@@ -1104,7 +1138,8 @@ export function addBedrockTailCacheControl<
         workingContent.splice(lastNonEmptyTextIndex + 1, 0, {
           cachePoint: buildBedrockCachePoint(ttl),
         } as MessageContentComplex);
-        cachePointPlaced = true;
+        cachePointsPlaced++;
+        secondIndex = cachePointsPlaced === 2 ? i : secondIndex;
         modified = true;
       }
     } else if (typeof content === 'string' && canPlaceCachePoint) {
@@ -1112,7 +1147,8 @@ export function addBedrockTailCacheControl<
         { type: ContentTypes.TEXT, text: content },
         { cachePoint: buildBedrockCachePoint(ttl) } as MessageContentComplex,
       ];
-      cachePointPlaced = true;
+      cachePointsPlaced++;
+      secondIndex = cachePointsPlaced === 2 ? i : secondIndex;
     } else if (typeof content === 'string' && hasSerializationProps) {
       workingContent = content;
     } else {
@@ -1120,6 +1156,16 @@ export function addBedrockTailCacheControl<
     }
 
     updatedMessages[i] = cloneMessage(originalMessage, workingContent);
+  }
+
+  /** System messages sit at the start, so the pass meets their checkpoints last. */
+  if (
+    secondIndex >= 0 &&
+    BEDROCK_MAX_CACHE_POINTS - 1 - systemCachePoints < cachePointsPlaced
+  ) {
+    updatedMessages[secondIndex] = stripBedrockCacheControl([
+      updatedMessages[secondIndex],
+    ])[0];
   }
 
   return updatedMessages;

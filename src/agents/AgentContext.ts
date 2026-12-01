@@ -16,6 +16,8 @@ import type {
 import type { RunnableConfig, Runnable } from '@langchain/core/runnables';
 import type { ExactTokenCountCache } from '@/llm/contextPressureMeter';
 import type * as t from '@/types';
+import type { BedrockTailCacheOptions,
+  PromptCacheTtl } from '@/messages/cache';
 import {
   type CallerCapabilityProjection,
   allowsToolCaller,
@@ -41,7 +43,6 @@ import {
   supportsBedrockToolCache,
   cloneMessage,
   getCacheControl,
-  type PromptCacheTtl,
 } from '@/messages/cache';
 import {
   isProgrammaticRunnerAutoBound,
@@ -100,12 +101,13 @@ type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;
 /** Anthropic's limit of cache_control blocks per request. */
 const MAX_PROMPT_CACHE_BREAKPOINTS = 4;
 
-type BedrockTailOptions = Parameters<typeof addBedrockTailCacheControl>[2];
-
 /** The last messages the Bedrock tail marker can land on or be stripped from. */
 const BEDROCK_TAIL_WINDOW = 8;
 
-function hasMarkerBefore(messages: readonly BaseMessage[], end: number): boolean {
+function hasMarkerBefore(
+  messages: readonly BaseMessage[],
+  end: number
+): boolean {
   for (let i = 0; i < end; i++) {
     const content = messages[i].content;
     if (!Array.isArray(content)) {
@@ -124,18 +126,52 @@ function hasMarkerBefore(messages: readonly BaseMessage[], end: number): boolean
 }
 
 /**
+ * The messages before `end` without their cache points, in one read of their blocks: only a marked
+ * message is cloned, and a system message keeps its checkpoint, as the full pass keeps it.
+ * `undefined` at an Anthropic marker, which only the full pass removes.
+ */
+function stripOlderCachePoints(
+  messages: readonly BaseMessage[],
+  end: number
+): BaseMessage[] | undefined {
+  const result = messages.slice(0, end);
+  for (let i = 0; i < end; i++) {
+    const content = result[i].content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    let marked = false;
+    for (const block of content) {
+      if (typeof block !== 'object') {
+        continue;
+      }
+      if ('cache_control' in block) {
+        return undefined;
+      }
+      marked ||= 'cachePoint' in block;
+    }
+    if (marked && result[i].getType() !== 'system') {
+      result[i] = stripBedrockCacheControl([result[i]])[0];
+    }
+  }
+  return result;
+}
+
+/**
  * `addBedrockTailCacheControl` over the history's last messages only. It rebuilds every message it
  * visits, which costs milliseconds per call on a long conversation, so the older messages are kept
- * as they are when none of them carries a marker. Falls back to the whole history when one does,
- * or when no message in the window can hold the marker, so the result is the same.
+ * as they are, apart from dropping their cache points: the Graph's pass leaves a second one on an
+ * earlier human message, often outside the window. Falls back to the whole history for an
+ * Anthropic marker, or when no message in the window can hold the marker, so the result is the same.
  */
 function addBedrockTailWithinWindow(
   messages: BaseMessage[],
   ttl: PromptCacheTtl | undefined,
-  options: BedrockTailOptions
+  options: BedrockTailCacheOptions
 ): BaseMessage[] {
   const start = messages.length - BEDROCK_TAIL_WINDOW;
-  if (start <= 0 || hasMarkerBefore(messages, start)) {
+  const older = start > 0 ? stripOlderCachePoints(messages, start) : undefined;
+  if (older == null) {
     return addBedrockTailCacheControl(messages, ttl, options);
   }
   const window = addBedrockTailCacheControl(
@@ -146,7 +182,35 @@ function addBedrockTailWithinWindow(
   if (!hasMarkerBefore(window, window.length)) {
     return addBedrockTailCacheControl(messages, ttl, options);
   }
-  return [...messages.slice(0, start), ...window];
+  for (const message of window) {
+    older.push(message);
+  }
+  return older;
+}
+
+/**
+ * Drops the earliest message cache points until the request fits Bedrock's limit. The tail ones
+ * stay: they write what the next call reads. A system message's checkpoints stay too.
+ */
+function dropEarliestCachePoints(
+  body: BaseMessage[],
+  excess: number
+): BaseMessage[] {
+  const result = [...body];
+  let left = excess;
+  for (let i = 0; i < result.length && left > 0; i++) {
+    const message = result[i];
+    if (message.getType() === 'system') {
+      continue;
+    }
+    const points = countMarkedBlocks([message], 'cachePoint');
+    if (points === 0) {
+      continue;
+    }
+    result[i] = stripBedrockCacheControl([message])[0];
+    left -= points;
+  }
+  return result;
 }
 
 /** Cache markers already in the body; runs on every cached request, so it counts without copying. */
@@ -1318,6 +1382,10 @@ export class AgentContext {
             bedrockCache ? 'cachePoint' : 'cache_control'
           );
         const system = room >= 1 ? systemMessage : buildSystem(false);
+        /** A system message in the history can carry its own checkpoint beside the Graph's two. */
+        if (bedrockCache && room < 0) {
+          body = dropEarliestCachePoints(body, -room);
+        }
         return system ? [system, ...body] : body;
       })
     ).withConfig({ runName: 'prompt' });

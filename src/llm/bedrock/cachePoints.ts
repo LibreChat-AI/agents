@@ -117,15 +117,17 @@ export function stripUnsupportedConversePrefill(
     );
   }
 
-  const survivorsHaveCachePoint = nextMessages.some((message) =>
-    (message.content ?? []).some((block) => isConverseCachePoint(block))
+  /** An earlier anchor (the opening human message) does not stand in for the tail's: the moved
+   *  point replaces the stripped one, so the count stays the same. */
+  const lastIndex = nextMessages.length - 1;
+  const tail = nextMessages[lastIndex];
+  const tailHasCachePoint = (tail.content ?? []).some((block) =>
+    isConverseCachePoint(block)
   );
-  if (strippedCachePoint == null || survivorsHaveCachePoint) {
+  if (strippedCachePoint == null || tailHasCachePoint) {
     return nextMessages;
   }
 
-  const lastIndex = nextMessages.length - 1;
-  const tail = nextMessages[lastIndex];
   nextMessages[lastIndex] = {
     ...tail,
     content: [...(tail.content ?? []), strippedCachePoint],

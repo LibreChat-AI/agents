@@ -88,6 +88,30 @@ describe('stripUnsupportedConversePrefill', () => {
     expect(messages[0].content).toEqual([{ text: 'hi' }]);
   });
 
+  test('moves the tail cache point past an earlier anchor that survives', () => {
+    const cachePoint = { cachePoint: { type: 'default' as const } };
+    const toolResult: Message = {
+      role: 'user',
+      content: [{ toolResult: { toolUseId: 't1', content: [{ text: 'ok' }] } }],
+    };
+    const messages: Message[] = [
+      { role: 'user', content: [{ text: 'hi' }, cachePoint] },
+      {
+        role: 'assistant',
+        content: [{ toolUse: { toolUseId: 't1', name: 'step', input: {} } }],
+      },
+      toolResult,
+      { role: 'assistant', content: [{ text: 'prefill' }, cachePoint] },
+    ];
+    const result = stripUnsupportedConversePrefill(
+      messages,
+      'anthropic.claude-haiku-5-5'
+    );
+    expect(result).toHaveLength(3);
+    expect(result[0]).toBe(messages[0]);
+    expect(result[2].content).toEqual([...toolResult.content!, cachePoint]);
+  });
+
   test('leaves surviving cache points alone', () => {
     const cachePoint = { cachePoint: { type: 'default' as const } };
     const messages: Message[] = [
