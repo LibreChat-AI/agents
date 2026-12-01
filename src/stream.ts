@@ -33,6 +33,7 @@ import {
   CODE_EXECUTION_TOOLS,
   LOCAL_CODING_BUNDLE_NAMES,
 } from '@/common';
+import { resolveClientOptionsModel } from '@/llm/request';
 import {
   getMessageCreationContentMetadata,
   splitAssistantTextContentByPhase,
@@ -472,6 +473,17 @@ function isGoogleServerSideToolContentPart(
   return contentPart.type === 'toolCall' || contentPart.type === 'toolResponse';
 }
 
+function isReasoningContentPart(
+  contentPart: t.MessageContentComplex
+): boolean {
+  return (
+    (contentPart.type?.startsWith(ContentTypes.THINKING) ?? false) ||
+    (contentPart.type?.startsWith(ContentTypes.REASONING) ?? false) ||
+    (contentPart.type?.startsWith(ContentTypes.REASONING_CONTENT) ?? false) ||
+    contentPart.type === 'redacted_thinking'
+  );
+}
+
 function isTextContentPart(contentPart: t.MessageContentComplex): boolean {
   return contentPart.type?.startsWith(ContentTypes.TEXT) ?? false;
 }
@@ -486,6 +498,89 @@ function getReasoningTextFromContentPart(
       ?.text ??
     ''
   );
+}
+
+interface SignedReasoningPart {
+  type?: string;
+  thinking?: string;
+  reasoning?: string;
+  signature?: string;
+  data?: string;
+  reasoningText?: { text?: string; signature?: string };
+  redactedContent?: string;
+}
+
+/** The signed blocks a streamed reasoning part carries, tagged with the model that served the call. */
+function getReasoningReplay(
+  contentPart: t.MessageContentComplex,
+  model: string | undefined
+): t.ProviderReasoningReplay | undefined {
+  const part = contentPart as SignedReasoningPart;
+  if (model == null || model === '') {
+    return undefined;
+  }
+  const hasSignature = typeof part.signature === 'string';
+  if (
+    part.type === ContentTypes.THINKING ||
+    (part.type === ContentTypes.REASONING && hasSignature)
+  ) {
+    const thinking =
+      part.type === ContentTypes.THINKING ? part.thinking : part.reasoning;
+    if (typeof thinking !== 'string' && !hasSignature) {
+      return undefined;
+    }
+    return {
+      anthropic: {
+        model,
+        blocks: [
+          {
+            type: ContentTypes.THINKING,
+            ...(typeof thinking === 'string' && { thinking }),
+            ...(hasSignature && { signature: part.signature }),
+          },
+        ],
+      },
+    };
+  }
+  if (part.type === 'redacted_thinking' && part.data != null && part.data !== '') {
+    return {
+      anthropic: { model, blocks: [{ type: 'redacted_thinking', data: part.data }] },
+    };
+  }
+  if (part.type !== ContentTypes.REASONING_CONTENT) {
+    return undefined;
+  }
+  const { text, signature } = part.reasoningText ?? {};
+  if (typeof text === 'string' || typeof signature === 'string') {
+    return {
+      bedrock: {
+        model,
+        blocks: [
+          {
+            type: ContentTypes.REASONING_CONTENT,
+            reasoningText: {
+              ...(typeof text === 'string' && { text }),
+              ...(typeof signature === 'string' && { signature }),
+            },
+          },
+        ],
+      },
+    };
+  }
+  if (part.redactedContent != null && part.redactedContent !== '') {
+    return {
+      bedrock: {
+        model,
+        blocks: [
+          {
+            type: ContentTypes.REASONING_CONTENT,
+            redactedContent: part.redactedContent,
+          },
+        ],
+      },
+    };
+  }
+  return undefined;
 }
 
 function getReasoningTextFromChunk(
@@ -1460,6 +1555,15 @@ export function getChunkContent({
   }
 
   if (
+    provider === Providers.BEDROCK &&
+    Array.isArray(chunk?.content) &&
+    chunk.content.length > 0 &&
+    chunk.content.every((contentPart) => isReasoningContentPart(contentPart))
+  ) {
+    return chunk.content;
+  }
+
+  if (
     (provider === Providers.OPENAI || provider === Providers.AZURE) &&
     (
       chunk?.additional_kwargs?.reasoning as
@@ -2205,18 +2309,37 @@ hasToolCallChunks: ${hasToolCallChunks}
         metadata
       );
     } else if (content.every((c) => isReasoningContentBlock(c))) {
+      /** Resolved only for an agent that replays reasoning, not per delta of every stream. */
+      let servingModel: string | undefined;
+      if (agentContext.providerReasoningReplay) {
+        const invokedModel = metadata?.[Constants.INVOKED_MODEL];
+        servingModel =
+          typeof invokedModel === 'string' && invokedModel !== ''
+            ? invokedModel
+            : resolveClientOptionsModel(agentContext.clientOptions);
+      }
       await graph.dispatchReasoningDelta(
         stepId,
         {
-          content: content.map((c) => ({
-            type: ContentTypes.THINK,
-            think:
-              (c as t.ThinkingContentText).thinking ??
-              (c as Partial<t.GoogleReasoningContentText>).reasoning ??
-              (c as Partial<t.BedrockReasoningContentText>).reasoningText
-                ?.text ??
-              '',
-          })),
+          content: content.map((c) => {
+            const think: t.ReasoningDeltaUpdate = {
+              type: ContentTypes.THINK,
+              think:
+                (c as t.ThinkingContentText).thinking ??
+                (c as Partial<t.GoogleReasoningContentText>).reasoning ??
+                (c as Partial<t.BedrockReasoningContentText>).reasoningText
+                  ?.text ??
+                '',
+            };
+            const providerReplay =
+              servingModel != null
+                ? getReasoningReplay(c, servingModel)
+                : undefined;
+            if (providerReplay != null) {
+              think.provider_replay = providerReplay;
+            }
+            return think;
+          }),
         },
         metadata
       );
@@ -2308,6 +2431,89 @@ hasToolCallChunks: ${hasToolCallChunks}
     }
     agentContext.lastToken = chunk.content;
   }
+}
+
+type SignedText = Record<string, string | undefined>;
+
+/**
+ * Appends a streamed delta's replay blocks to the stored ones. Copy-on-write:
+ * only the open last block takes text, so it alone is copied and a delta
+ * costs O(blocks) rather than O(reasoning text) over a long thought.
+ */
+function mergeReplayBlocks<B extends object>(
+  existing: { model: string; blocks: B[] } | undefined,
+  incoming: { model: string; blocks: B[] } | undefined,
+  signedText: (block: B) => SignedText | undefined,
+  textKey: 'thinking' | 'text',
+  copy: (block: B) => B
+): { model: string; blocks: B[] } | undefined {
+  if (incoming == null) {
+    return existing;
+  }
+  const blocks =
+    existing?.model === incoming.model ? existing.blocks.slice() : [];
+  let ownsLast = false;
+  for (const block of incoming.blocks) {
+    const next = signedText(block);
+    const last = blocks.length - 1;
+    const current = last >= 0 ? signedText(blocks[last]) : undefined;
+    // A signature closes its block, so later text or a signature of its own starts the next one
+    const startsNewBlock =
+      current?.signature != null &&
+      current.signature !== '' &&
+      (typeof next?.[textKey] === 'string' ||
+        (next?.signature != null && next.signature !== ''));
+    if (next == null || current == null || startsNewBlock) {
+      blocks.push(copy(block));
+      ownsLast = true;
+      continue;
+    }
+    if (!ownsLast) {
+      blocks[last] = copy(blocks[last]);
+      ownsLast = true;
+    }
+    const target = signedText(blocks[last]) as SignedText;
+    const text = next[textKey];
+    if (typeof text === 'string') {
+      target[textKey] = (target[textKey] ?? '') + text;
+    }
+    if (typeof next.signature === 'string') {
+      target.signature = (target.signature ?? '') + next.signature;
+    }
+  }
+  return { model: incoming.model, blocks };
+}
+
+function mergeProviderReasoningReplay(
+  existing: t.ProviderReasoningReplay | undefined,
+  incoming: t.ProviderReasoningReplay | undefined
+): t.ProviderReasoningReplay | undefined {
+  if (incoming == null) {
+    return existing;
+  }
+  const anthropic = mergeReplayBlocks(
+    existing?.anthropic,
+    incoming.anthropic,
+    (block) => (block.type === ContentTypes.THINKING ? block : undefined),
+    'thinking',
+    (block) => ({ ...block })
+  );
+  const bedrock = mergeReplayBlocks(
+    existing?.bedrock,
+    incoming.bedrock,
+    (block) => block.reasoningText,
+    'text',
+    (block) => ({
+      ...block,
+      ...(block.reasoningText != null && {
+        reasoningText: { ...block.reasoningText },
+      }),
+    })
+  );
+  return {
+    ...(anthropic != null && { anthropic }),
+    ...(bedrock != null && { bedrock }),
+  };
 }
 
 export function createContentAggregator(): t.ContentAggregatorResult {
@@ -2554,9 +2760,14 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       typeof contentPart.think === 'string'
     ) {
       const currentContent = contentParts[index] as t.ReasoningDeltaUpdate;
+      const providerReplay = mergeProviderReasoningReplay(
+        currentContent.provider_replay,
+        (contentPart as t.ReasoningContentText).provider_replay
+      );
       const update: t.ReasoningDeltaUpdate = {
         type: ContentTypes.THINK,
         think: (currentContent.think || '') + contentPart.think,
+        ...(providerReplay != null && { provider_replay: providerReplay }),
       };
       contentParts[index] = update;
     } else if (
