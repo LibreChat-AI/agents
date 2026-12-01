@@ -1,4 +1,5 @@
 import {
+  sliceResponsesToolRound,
   OPENAI_RESPONSES_ORIGIN_KEY,
   gateResponsesProviderOutput,
 } from './responsesToolRounds';
@@ -748,6 +749,59 @@ describe('formatAgentMessages with tools parameter', () => {
 
       expect(round.response_metadata.output).toEqual(items);
       expect(round.tool_calls).toHaveLength(1);
+    });
+
+    it('sends text written after the last call once, as its stored text part', () => {
+      const trailing = {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'Done.', annotations: [] }],
+      };
+      const output = [
+        { id: 'rs_1', type: 'reasoning', summary: [] },
+        {
+          id: 'fc_1',
+          type: 'function_call',
+          status: 'completed',
+          arguments: '{}',
+          call_id: 'a',
+          name: 'lookup',
+        },
+        trailing,
+      ];
+      const slices = sliceResponsesToolRound(
+        new AIMessage({
+          content: '',
+          tool_calls: [{ id: 'a', name: 'lookup', args: {} }],
+          response_metadata: {
+            output,
+            created_at: 1,
+            [OPENAI_RESPONSES_ORIGIN_KEY]: 'o',
+          },
+        })
+      );
+      expect(slices?.map((slice) => slice.providerItems.items)).toEqual([
+        output.slice(0, 2),
+      ]);
+
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a', { providerItems: slices?.[0].providerItems }),
+            { type: ContentTypes.TEXT, text: 'Done.' },
+          ],
+        },
+      ];
+      const { messages } = formatAgentMessages(payload);
+      const serialized = JSON.stringify(
+        messages.map((m) => [m.content, m.response_metadata])
+      );
+
+      expect(serialized.split('Done.')).toHaveLength(2);
     });
 
     it('replays a stored call in the form its part carries', () => {

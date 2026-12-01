@@ -67,8 +67,10 @@ export function getResponsesReplayOrigin(
 
 /**
  * Splits a finished tool round's output after every `function_call`, so each
- * stored call part carries the items that precede it; trailing items stay
- * with the last call.
+ * stored call part carries the items that precede it. Items after the last
+ * call are left out: text the model wrote after its calls is stored as a text
+ * part, which restores as its own message, and replaying it here as well would
+ * send it twice.
  */
 export function sliceResponsesToolRound(
   message: AIMessage
@@ -101,7 +103,6 @@ export function sliceResponsesToolRound(
   if (slices.length === 0) {
     return;
   }
-  slices[slices.length - 1].providerItems.items.push(...pending);
   return slices.every(({ providerItems }) =>
     isReplayableProviderItems(providerItems)
   )
