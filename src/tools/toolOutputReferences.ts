@@ -84,6 +84,22 @@ export function buildReferencePrefix(key: string): string {
   return `[ref: ${key}]`;
 }
 
+/**
+ * Whether `args` hold a `{{toolNturnM}}` placeholder anywhere. Only such calls
+ * persist the arguments the model wrote: their substituted form can carry
+ * whole stored outputs.
+ */
+export function hasReferencePlaceholder(args: unknown): boolean {
+  if (args == null) return false;
+  try {
+    return TOOL_OUTPUT_REF_PATTERN.test(
+      typeof args === 'string' ? args : JSON.stringify(args)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Stable registry key for a tool output. */
 export function buildReferenceKey(toolIndex: number, turn: number): string {
   return `tool${toolIndex}turn${turn}`;

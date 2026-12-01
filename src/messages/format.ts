@@ -1875,6 +1875,7 @@ function formatAssistantMessage(
         const {
           ref,
           unresolved_refs,
+          resolved_args: _resolvedArgs,
           output,
           args: _args,
           ..._tool_call

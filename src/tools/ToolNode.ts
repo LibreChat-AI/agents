@@ -125,6 +125,7 @@ import {
   snapshotResolvedArgs,
   buildReferenceKey,
   buildCompletionRefFields,
+  hasReferencePlaceholder,
   ToolOutputReferenceRegistry,
 } from '@/tools/toolOutputReferences';
 import {
@@ -3654,10 +3655,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }
 
       /**
-       * Prefer the post-substitution args when a `{{…}}` placeholder
-       * was resolved in `runTool`. This keeps
-       * `ON_RUN_STEP_COMPLETED.tool_call.args` consistent with what
-       * the tool actually received rather than leaking the template.
+       * `args` keeps what the model wrote, `{{…}}` placeholders included, so
+       * a restored history resends the short template rather than the
+       * substituted outputs. What the tool actually received rides along as
+       * `resolved_args` when a placeholder changed it.
        */
       const effectiveArgs = resolvedArgsByCallId?.get(toolCallId) ?? call.args;
       /** Authored outcomes apply to failed calls too (“Search failed for…”);
@@ -3668,10 +3669,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         { isError: toolMessage.status === 'error' }
       );
       const tool_call: t.ProcessedToolCall = {
-        args: serializeToolContentBounded(
-          (effectiveArgs as unknown) ?? {},
-          this.maxToolResultChars
-        ),
+        ...(hasReferencePlaceholder(call.args)
+          ? this.buildCompletionArgs(
+            call.args as Record<string, unknown>,
+            effectiveArgs as Record<string, unknown>
+          )
+          : this.buildCompletionArgs(effectiveArgs as Record<string, unknown>)),
         name: call.name,
         id: toolCallId,
         ...buildCompletionRefFields(
@@ -3755,11 +3758,34 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const threadId = config.configurable?.thread_id as string | undefined;
     const registry = this.toolOutputRegistry;
     const unresolvedByCallId = new Map<string, string[]>();
+    /**
+     * Arguments as the model wrote them (or a hook rewrote them), before
+     * `{{toolNturnM}}` substitution. Completions persist these: the resolved
+     * form can hold whole stored outputs, which a restored history would then
+     * resend as "a call made earlier" on every later turn.
+     */
+    const persistedArgsByCallId = new Map<string, Record<string, unknown>>();
+    const persistedArgs = (
+      callId: string | undefined,
+      fallback: Record<string, unknown>
+    ): Record<string, unknown> =>
+      (callId != null ? persistedArgsByCallId.get(callId) : undefined) ??
+      fallback;
     const referenceView = preBatchSnapshot ?? registry?.snapshot(registryRunId);
 
     let preToolCalls = toolCalls.map((call, i) => {
       const originalArgs = call.args as Record<string, unknown>;
       let resolvedArgs = originalArgs;
+      if (
+        registry != null &&
+        call.id != null &&
+        hasReferencePlaceholder(originalArgs)
+      ) {
+        persistedArgsByCallId.set(
+          call.id,
+          this.coerceEventToolArgs(call.name, originalArgs)
+        );
+      }
       /**
        * When the caller provided a pre-resolved map (the mixed
        * direct+event path snapshots event args synchronously before
@@ -4031,7 +4057,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         deferredBlockedSideEffects.push({
           callId: entry.call.id!,
           toolName: entry.call.name,
-          args: entry.args,
+          args: persistedArgs(entry.call.id, entry.args),
           contentString,
           reason,
         });
@@ -4096,6 +4122,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             resolved as Record<string, unknown>
           );
           if (entry.call.id != null) {
+            if (hasReferencePlaceholder(nextArgs)) {
+              persistedArgsByCallId.set(
+                entry.call.id,
+                this.coerceEventToolArgs(entry.call.name, nextArgs)
+              );
+            } else {
+              persistedArgsByCallId.delete(entry.call.id);
+            }
             if (unresolved.length > 0) {
               unresolvedByCallId.set(entry.call.id, unresolved);
             } else {
@@ -4422,7 +4456,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             await this.dispatchStepCompleted(
               entry.call.id!,
               entry.call.name,
-              entry.args,
+              persistedArgs(entry.call.id, entry.args),
               truncatedResponse,
               config
             );
@@ -4515,7 +4549,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       await this.dispatchStepCompleted(
         entry.call.id ?? '',
         entry.call.name,
-        entry.args,
+        persistedArgs(entry.call.id, entry.args),
         String(rejection.content),
         config,
         undefined,
@@ -4678,7 +4712,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             { ...result, received_at: receivedAt },
             request,
             config,
-            earlyRefMeta
+            earlyRefMeta,
+            persistedArgs(result.toolCallId, request.args)
           ).then(
             (dispatched) => {
               if (!dispatched) {
@@ -5030,7 +5065,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           await this.dispatchStepCompleted(
             result.toolCallId,
             toolName,
-            request?.args ?? {},
+            persistedArgs(result.toolCallId, request?.args ?? {}),
             contentString,
             config,
             request?.turn,
@@ -5038,7 +5073,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               isError: result.status === 'error',
             }),
             receivedAtById.get(result.toolCallId) ?? result.received_at,
-            refMeta
+            refMeta,
+            request?.args
           );
         }
 
@@ -5305,6 +5341,31 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   }
 
   /**
+   * Completion `args` as the model wrote them, plus `resolved_args` when a
+   * `{{…}}` substitution changed what the tool received. Hosts persist and
+   * replay `args`; `resolved_args` is for display and audit only.
+   */
+  private buildCompletionArgs(
+    args: Record<string, unknown> | undefined,
+    resolvedArgs?: Record<string, unknown>
+  ): { args: string; resolved_args?: string } {
+    const serialized = serializeToolContentBounded(
+      args ?? {},
+      this.maxToolResultChars
+    );
+    if (resolvedArgs == null || resolvedArgs === args) {
+      return { args: serialized };
+    }
+    const resolved = serializeToolContentBounded(
+      resolvedArgs,
+      this.maxToolResultChars
+    );
+    return resolved === serialized
+      ? { args: serialized }
+      : { args: serialized, resolved_args: resolved };
+  }
+
+  /**
    * Whether `name`'s own schema declares a BUSINESS parameter called
    * `intent` (declared, and not the injected label contract — see
    * `isIntentLabelProperty`). Such a parameter must keep participating in
@@ -5342,7 +5403,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     turn?: number,
     outcome?: string,
     receivedAt?: number,
-    refMeta?: t.ToolMessageRefMetadata
+    refMeta?: t.ToolMessageRefMetadata,
+    resolvedArgs?: Record<string, unknown>
   ): Promise<boolean> {
     const stepId = this.toolCallStepIds?.get(toolCallId) ?? '';
     if (!stepId) {
@@ -5362,7 +5424,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           index: turn ?? this.toolUsageCount.get(toolName) ?? 0,
           type: 'tool_call' as const,
           tool_call: {
-            args: serializeToolContentBounded(args, this.maxToolResultChars),
+            ...this.buildCompletionArgs(args, resolvedArgs),
             name: toolName,
             id: toolCallId,
             ...buildCompletionRefFields(refMeta),
@@ -5389,7 +5451,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     result: t.ToolExecuteResult,
     request: t.ToolCallRequest,
     config: RunnableConfig,
-    refMeta?: t.ToolMessageRefMetadata
+    refMeta?: t.ToolMessageRefMetadata,
+    persistedArgs?: Record<string, unknown>
   ): Promise<boolean> {
     const output =
       result.status === 'error'
@@ -5405,7 +5468,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     return this.dispatchStepCompleted(
       result.toolCallId,
       request.name,
-      request.args,
+      persistedArgs ?? request.args,
       output,
       config,
       request.turn,
@@ -5413,7 +5476,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         isError: result.status === 'error',
       }),
       result.received_at,
-      refMeta
+      refMeta,
+      request.args
     );
   }
 

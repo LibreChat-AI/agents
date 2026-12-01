@@ -2676,10 +2676,12 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       if (finalUpdate) {
         newToolCall.progress = 1;
         newToolCall.output = contentPart.tool_call.output;
-        const { ref, unresolved_refs } = contentPart.tool_call as t.ToolCallPart;
+        const { ref, unresolved_refs, resolved_args } =
+          contentPart.tool_call as t.ToolCallPart;
         Object.assign(newToolCall, {
           ...(ref != null && { ref }),
           ...(unresolved_refs != null && { unresolved_refs }),
+          ...(resolved_args != null && { resolved_args }),
         });
         const outcome = (contentPart.tool_call as t.ToolCallPart).outcome;
         if (outcome != null) {

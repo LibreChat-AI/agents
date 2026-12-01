@@ -892,21 +892,23 @@ describe('ToolNode tool output references', () => {
       );
     });
 
-    it('emits resolved args in ON_RUN_STEP_COMPLETED, not the template', async () => {
+    it('keeps the template in args and the substituted form in resolved_args', async () => {
       const capturedArgs: string[] = [];
       const t1 = createEchoTool({
         capturedArgs,
         outputs: ['STORED', 'second'],
       });
       const stepCompletedArgs: string[] = [];
+      const stepResolvedArgs: (string | undefined)[] = [];
       jest
         .spyOn(events, 'safeDispatchCustomEvent')
         .mockImplementation(async (event, data) => {
           if (event === 'on_run_step_completed') {
             const step = data as {
-              result: { tool_call: { args: string } };
+              result: { tool_call: { args: string; resolved_args?: string } };
             };
             stepCompletedArgs.push(step.result.tool_call.args);
+            stepResolvedArgs.push(step.result.tool_call.resolved_args);
           }
         });
 
@@ -936,10 +938,17 @@ describe('ToolNode tool output references', () => {
         'resolved-args'
       );
 
-      // Second step-completed event should reflect the post-
-      // substitution command, not the `{{…}}` template.
+      /** A restored history replays `args`, so it keeps the short template
+       *  (#618); what the tool received is reported apart for display. */
       expect(stepCompletedArgs).toHaveLength(2);
-      expect(JSON.parse(stepCompletedArgs[1]).command).toBe('echo STORED');
+      expect(capturedArgs[1]).toBe('echo STORED');
+      expect(JSON.parse(stepCompletedArgs[1]).command).toBe(
+        'echo {{tool0turn0}}'
+      );
+      expect(JSON.parse(stepResolvedArgs[1] as string).command).toBe(
+        'echo STORED'
+      );
+      expect(stepResolvedArgs[0]).toBeUndefined();
     });
 
     it('rejects missing refs before a multipart result is produced', async () => {
@@ -1102,9 +1111,17 @@ describe('ToolNode tool output references', () => {
 
       jest.restoreAllMocks();
       const capturedRequests: t.ToolCallRequest[] = [];
+      const completions: { args: string; resolved_args?: string }[] = [];
       jest
         .spyOn(events, 'safeDispatchCustomEvent')
         .mockImplementation(async (event, data) => {
+          if (event === 'on_run_step_completed') {
+            completions.push(
+              (data as { result: { tool_call: { args: string; resolved_args?: string } } })
+                .result.tool_call
+            );
+            return;
+          }
           if (event !== 'on_tool_execute') {
             return;
           }
@@ -1137,6 +1154,15 @@ describe('ToolNode tool output references', () => {
 
       expect(capturedRequests).toHaveLength(1);
       expect(capturedRequests[0].args).toEqual({ command: 'see FIRST' });
+      /** The host ran the substituted command, but the persisted call keeps the
+       *  template, so a restored history does not resend the stored output (#618). */
+      expect(completions).toHaveLength(1);
+      expect(JSON.parse(completions[0].args)).toEqual({
+        command: 'see {{tool0turn0}}',
+      });
+      expect(JSON.parse(completions[0].resolved_args as string)).toEqual({
+        command: 'see FIRST',
+      });
     });
 
     it('rejects missing refs without depending on a host error', async () => {

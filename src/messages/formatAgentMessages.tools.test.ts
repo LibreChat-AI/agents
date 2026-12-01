@@ -47,6 +47,36 @@ describe('formatAgentMessages tool output reference labels', () => {
     expect(call).not.toHaveProperty('ref');
   });
 
+  it('replays the template args and never sends resolved_args (#618)', () => {
+    const payload: TPayload = [
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: ContentTypes.TOOL_CALL,
+            tool_call: {
+              id: 'c1',
+              name: 'bash_tool',
+              args: '{"command":"gzip < {{tool2turn0}}"}',
+              resolved_args: `{"command":"gzip < ${'x'.repeat(5000)}"}`,
+              output: 'done',
+              ref: 'tool0turn1',
+            },
+          },
+        ],
+      },
+    ];
+
+    const { messages } = formatAgentMessages(payload);
+    const call = (messages.find((m) => m instanceof AIMessage) as AIMessage)
+      .tool_calls?.[0];
+
+    expect(call?.args).toEqual({ command: 'gzip < {{tool2turn0}}' });
+    expect(call).not.toHaveProperty('resolved_args');
+    expect(JSON.stringify(messages)).not.toContain('x'.repeat(100));
+  });
+
   it('keeps the labels the content aggregator stored with the result', () => {
     const { contentParts, aggregateContent } = createContentAggregator();
     aggregateContent({

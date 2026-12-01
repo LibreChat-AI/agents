@@ -242,6 +242,8 @@ export type ProcessedToolCall = {
   ref?: string;
   /** Placeholder keys that did not resolve for this call. */
   unresolved_refs?: string[];
+  /** Arguments after `{{…}}` substitution, when it changed them; `args` keeps what the model wrote. */
+  resolved_args?: string;
   output: string;
   progress: number;
   /**
@@ -512,6 +514,8 @@ export type ToolCallPart = {
    */
   ref?: string;
   unresolved_refs?: string[];
+  /** Display-only arguments after `{{…}}` substitution; history replay uses `args`. */
+  resolved_args?: string;
   /**
    * Tool-authored settled label for the call (see `ProcessedToolCall.outcome`),
    * preserved through aggregation so it survives persistence/reload.
