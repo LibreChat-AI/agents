@@ -1,6 +1,10 @@
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import { describe, expect, it } from '@jest/globals';
-import { _convertMessagesToAnthropicPayload } from './message_inputs';
+import {
+  dropOrphanDocumentCitations,
+  _convertMessagesToAnthropicPayload,
+} from './message_inputs';
+import type { AnthropicContentBlockParam } from '../types';
 import { CustomAnthropic } from '../index';
 
 /** An answer that cites the first document of the request, as Anthropic returns it. */
@@ -30,6 +34,9 @@ const citedAnswer = (): AIMessage =>
       },
     ],
   });
+
+const citedAnswerContent = (): AnthropicContentBlockParam[] =>
+  citedAnswer().content as unknown as AnthropicContentBlockParam[];
 
 const documentTurn = (): HumanMessage =>
   new HumanMessage({
@@ -105,6 +112,43 @@ describe('document citations without their documents', () => {
 
     expect(assistantText(payload)).not.toHaveProperty('citations');
     expect(assistantText(payload).text).toBe('Page 3 covers it.');
+  });
+});
+
+describe('copying', () => {
+  const longHistory = (): Array<HumanMessage | AIMessage> => [
+    documentTurn(),
+    ...Array.from({ length: 20 }, (_, index) => [
+      citedAnswer(),
+      new HumanMessage(`Follow-up ${index}`),
+    ]).flat(),
+  ];
+
+  it('returns the same array when every cited document is present', () => {
+    const { messages } = _convertMessagesToAnthropicPayload(longHistory());
+    expect(dropOrphanDocumentCitations(messages)).toBe(messages);
+  });
+
+  it('copies only the messages that held a dangling citation', () => {
+    // The converter already drops dangling citations, so put one back to exercise the pass.
+    const raw = _convertMessagesToAnthropicPayload([
+      new HumanMessage('Start'),
+      new AIMessage('No citations here.'),
+      new HumanMessage('Then'),
+      citedAnswer(),
+      new HumanMessage('Summarize.'),
+    ]).messages;
+    const dangling = raw.map((message, index) =>
+      index === 3
+        ? { ...message, content: citedAnswerContent() }
+        : message
+    );
+    const result = dropOrphanDocumentCitations(dangling);
+    expect(result).not.toBe(dangling);
+    expect(result.filter((message, index) => message !== dangling[index])).toEqual([result[3]]);
+    expect(assistantText({ messages: [result[3]] } as never).citations?.map((c) => c.type)).toEqual([
+      'web_search_result_location',
+    ]);
   });
 });
 
