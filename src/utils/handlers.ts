@@ -111,6 +111,15 @@ export function createHandlers(callbacks?: HandlerCallbacks): {
       },
     },
 
+    [GraphEvents.ON_PROVIDER_OUTPUT_ITEMS]: {
+      handle: (event: string, data: t.StreamEventData): void => {
+        aggregateContent({
+          event: event as GraphEvents,
+          data: data as t.ProviderOutputItemsEvent,
+        });
+      },
+    },
+
     [GraphEvents.ON_SUMMARIZE_DELTA]: {
       handle: (event: string, data: t.StreamEventData): void => {
         aggregateContent({

@@ -6,6 +6,7 @@ import type {
 } from '@langchain/aws';
 import type * as Bedrock from '@aws-sdk/client-bedrock-runtime';
 import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/message_inputs';
+import { isNovaModelId } from '@/messages/cache';
 
 function isConverseCachePoint(block: unknown): boolean {
   return Boolean(
@@ -47,7 +48,7 @@ export function applyCachePointsToConversePayload(fields: {
     return;
   }
 
-  const isNovaModel = modelId.toLowerCase().includes('amazon.nova');
+  const isNovaModel = isNovaModelId(modelId);
   const cacheBlock = createConverseCachePointBlock(cacheControl, isNovaModel);
 
   if (
@@ -116,15 +117,17 @@ export function stripUnsupportedConversePrefill(
     );
   }
 
-  const survivorsHaveCachePoint = nextMessages.some((message) =>
-    (message.content ?? []).some((block) => isConverseCachePoint(block))
+  /** An earlier anchor (the opening human message) does not stand in for the tail's: the moved
+   *  point replaces the stripped one, so the count stays the same. */
+  const lastIndex = nextMessages.length - 1;
+  const tail = nextMessages[lastIndex];
+  const tailHasCachePoint = (tail.content ?? []).some((block) =>
+    isConverseCachePoint(block)
   );
-  if (strippedCachePoint == null || survivorsHaveCachePoint) {
+  if (strippedCachePoint == null || tailHasCachePoint) {
     return nextMessages;
   }
 
-  const lastIndex = nextMessages.length - 1;
-  const tail = nextMessages[lastIndex];
   nextMessages[lastIndex] = {
     ...tail,
     content: [...(tail.content ?? []), strippedCachePoint],

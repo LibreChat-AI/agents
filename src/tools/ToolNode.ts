@@ -124,6 +124,8 @@ import {
 import {
   snapshotResolvedArgs,
   buildReferenceKey,
+  buildCompletionRefFields,
+  hasReferencePlaceholder,
   ToolOutputReferenceRegistry,
 } from '@/tools/toolOutputReferences';
 import {
@@ -138,6 +140,8 @@ import {
   StreamLimitExceededError,
   RUN_BREAKER_SCOPE_CONFIG_KEY,
 } from '@/llm/streamLimits';
+import { isPauseTurn } from '@/llm/truncation';
+import { isAnthropicServerToolResultType } from '@/messages/anthropicServerTools';
 import {
   resolveLocalToolRegistry,
   resolveLocalExecutionTools,
@@ -334,6 +338,17 @@ function isRunSafetyError(error: unknown): boolean {
 type SettledDirectToolResult = SettledToolBatchResult;
 
 /** Positional identity is safe within the immutable full-proposal batch key. */
+/** Tool args as JSON for an equality check; `undefined` when they cannot be. */
+function serializeForComparison(
+  args: Record<string, unknown>
+): string | undefined {
+  try {
+    return JSON.stringify(args);
+  } catch {
+    return undefined;
+  }
+}
+
 function directReplayKey(call: ToolCall, batchIndex: number): string {
   return call.id == null || call.id === ''
     ? JSON.stringify(['position', batchIndex])
@@ -894,6 +909,29 @@ function retainCodeSessionInputs(
   });
 }
 
+/** Tools that can create files a `read_file` in the same batch is about to read. */
+const CODE_WRITING_TOOL_NAMES = new Set<string>([
+  Constants.EXECUTE_CODE,
+  'bash_tool',
+]);
+const READ_FILE_TOOL_NAME = 'read_file';
+
+function hasCodeWriterAndReadFile(calls: ReadonlyArray<ToolCall>): boolean {
+  let hasCodeWriter = false;
+  let hasReadFile = false;
+  for (const call of calls) {
+    if (CODE_WRITING_TOOL_NAMES.has(call.name)) {
+      hasCodeWriter = true;
+    } else if (call.name === READ_FILE_TOOL_NAME) {
+      hasReadFile = true;
+    }
+    if (hasCodeWriter && hasReadFile) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private toolMap: Map<string, StructuredToolInterface | RunnableToolLike>;
@@ -926,6 +964,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
    * the Run ends.
    */
   private directPathTurns: Map<string, number> = new Map();
+  /**
+   * The args a direct call was written with (by the model, or by a hook or
+   * approval edit), before `{{toolNturnM}}` substitution, keyed by the
+   * substituted args object the completion reads. Completions persist the
+   * template so a restored history does not resend the substituted outputs.
+   */
+  private readonly argTemplates = new WeakMap<object, Record<string, unknown>>();
   /** Terminal direct results that must survive a LangGraph replay of the
    * containing ToolNode. Includes the sidecar data the fresh batch needs for
    * hook-context injection and completion-event deduplication. */
@@ -1805,6 +1850,27 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     return tool.invoke(invokeParams, runtime);
   }
 
+  /**
+   * Whether a batch may run its code tools before its `read_file` calls, in two phases. Never when
+   * an approval could pause between the phases: LangGraph re-runs the whole node on resume and
+   * would execute the code again. Nor when result-altering or `PostToolBatch` hooks expect the
+   * batch as one unit: each dispatch fires batch hooks on its own partial set.
+   */
+  private canDeferReadFile(
+    calls: ReadonlyArray<ToolCall>,
+    config: RunnableConfig
+  ): boolean {
+    if (!hasCodeWriterAndReadFile(calls)) {
+      return false;
+    }
+    const runId = (config.configurable?.run_id as string | undefined) ?? '';
+    return (
+      this.humanInTheLoop?.enabled !== true &&
+      this.hookRegistry?.hasResultAlteringHooks(runId) !== true &&
+      this.hookRegistry?.hasHookFor('PostToolBatch', runId) !== true
+    );
+  }
+
   /** Only Graph's built-in subagent binding is allowed to call this seam. */
   prestartSubagent(
     call: ToolCall,
@@ -1968,9 +2034,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
      * on a shared turn field.
      */
     const refKey =
-      registry != null && batchIndex != null && turn != null
-        ? buildReferenceKey(batchIndex, turn)
-        : undefined;
+      registry != null ? this.getReferenceKey(batchIndex, turn) : undefined;
     /**
      * Use the caller-provided `batchScopeId` when threaded from
      * `run()` (so anonymous batches get their own unique scope).
@@ -2043,6 +2107,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           resolvedArgsByCallId.set(
             call.id,
             resolved as Record<string, unknown>
+          );
+          this.argTemplates.set(
+            resolved,
+            this.argTemplates.get(call.args) ??
+              (call.args as Record<string, unknown>)
           );
         }
       }
@@ -2703,6 +2772,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     if (resolvedArgs !== originalResolvedArgs) {
       inputResolution = { resolved: resolvedArgs, unresolved: [] };
     }
+    /** What the call was written as before substitution; see `argTemplates`. */
+    let templateArgs: Record<string, unknown> =
+      resolvedArgs === originalResolvedArgs
+        ? (call.args as Record<string, unknown>)
+        : resolvedArgs;
     let effectiveCall = { ...call, args: resolvedArgs };
     if (
       hasPreHook ||
@@ -2712,6 +2786,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     ) {
       const hookBaseline =
         referenceView == null ? undefined : snapshotResolvedArgs(resolvedArgs);
+      /** A hook may edit `toolInput` in place and return no `updatedInput`;
+       *  that edit, not the template, is what the call then persists. */
+      const beforeHook =
+        templateArgs !== resolvedArgs && hasReferencePlaceholder(templateArgs)
+          ? serializeForComparison(resolvedArgs)
+          : undefined;
       const preResult: AggregatedHookResult | undefined =
         hookRegistry == null
           ? {
@@ -2756,6 +2836,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               }
           );
 
+      if (
+        beforeHook != null &&
+        serializeForComparison(resolvedArgs) !== beforeHook
+      ) {
+        templateArgs = resolvedArgs;
+      }
+
       if (preResult != null && preResult.additionalContexts.length > 0) {
         replayAdditionalContexts.push(...preResult.additionalContexts);
         batchContext.additionalContextsSink?.push(
@@ -2764,10 +2851,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }
 
       if (preResult?.updatedInput != null) {
+        templateArgs = preResult.updatedInput;
         resolvedArgs = resolveDirectArgs(preResult.updatedInput, hookBaseline);
         effectiveCall = { ...call, args: resolvedArgs };
       } else if (preResult != null && reviewedApproval != null) {
         resolvedArgs = reviewedApproval.request.arguments;
+        templateArgs = resolvedArgs;
         inputResolution = { resolved: resolvedArgs, unresolved: [] };
         effectiveCall = { ...call, args: resolvedArgs };
       } else if (referenceView != null) {
@@ -3051,6 +3140,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 effectiveCall.args as Record<string, unknown>
               );
             }
+            templateArgs = updatedInput as Record<string, unknown>;
             effectiveCall = {
               ...call,
               args: resolveDirectArgs(
@@ -3096,6 +3186,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         call.id,
         effectiveCall.args as Record<string, unknown>
       );
+    }
+    if (templateArgs !== effectiveCall.args) {
+      this.argTemplates.set(effectiveCall.args, templateArgs);
     }
 
     const output = await this.runTool(effectiveCall, replayConfig, {
@@ -3302,6 +3395,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       name: call.name,
       tool_call_id: call.id ?? '',
     });
+  }
+
+  private getReferenceKey(
+    batchIndex: number | undefined,
+    turn: number | undefined
+  ): string | undefined {
+    return batchIndex != null && turn != null
+      ? buildReferenceKey(batchIndex, turn)
+      : undefined;
   }
 
   /**
@@ -3585,6 +3687,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }
 
       let contentString: string;
+      let outputFormat: t.ToolOutputFormat | undefined;
       if (isComputerCallOutputMessage(toolMessage)) {
         contentString = truncateToolResultContent(
           '[Computer screenshot omitted from completion event]',
@@ -3597,15 +3700,22 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           toolMessage.content,
           this.maxToolResultChars
         ).content;
+        outputFormat = 'blocks';
       }
 
       /**
-       * Prefer the post-substitution args when a `{{…}}` placeholder
-       * was resolved in `runTool`. This keeps
-       * `ON_RUN_STEP_COMPLETED.tool_call.args` consistent with what
-       * the tool actually received rather than leaking the template.
+       * `args` keeps what the model wrote, `{{…}}` placeholders included, so
+       * a restored history resends the short template rather than the
+       * substituted outputs. What the tool actually received rides along as
+       * `resolved_args` when a placeholder changed it.
        */
       const effectiveArgs = resolvedArgsByCallId?.get(toolCallId) ?? call.args;
+      /** A substituted form with no recorded template (a replayed subagent
+       *  output, a terminal rewrite) persists as it ran, as before. */
+      const template =
+        effectiveArgs === call.args
+          ? call.args
+          : this.argTemplates.get(effectiveArgs);
       /** Authored outcomes apply to failed calls too (“Search failed for…”);
        *  without one, an error call simply stays unlabeled. */
       const outcome = resolveToolOutcome(
@@ -3614,15 +3724,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         { isError: toolMessage.status === 'error' }
       );
       const tool_call: t.ProcessedToolCall = {
-        args: serializeToolContentBounded(
-          (effectiveArgs as unknown) ?? {},
-          this.maxToolResultChars
-        ),
+        ...(template != null && hasReferencePlaceholder(template)
+          ? this.buildCompletionArgs(
+            template as Record<string, unknown>,
+            effectiveArgs as Record<string, unknown>
+          )
+          : this.buildCompletionArgs(effectiveArgs as Record<string, unknown>)),
         name: call.name,
         id: toolCallId,
+        ...buildCompletionRefFields(
+          toolMessage.additional_kwargs as t.ToolMessageRefMetadata
+        ),
         output: contentString,
         progress: 1,
         ...(outcome != null && { outcome }),
+        ...(outputFormat != null && { outputFormat }),
       };
 
       await safeDispatchCustomEvent(
@@ -3698,11 +3814,40 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const threadId = config.configurable?.thread_id as string | undefined;
     const registry = this.toolOutputRegistry;
     const unresolvedByCallId = new Map<string, string[]>();
+    /**
+     * Arguments as the model wrote them (or a hook rewrote them), before
+     * `{{toolNturnM}}` substitution. Completions persist these: the resolved
+     * form can hold whole stored outputs, which a restored history would then
+     * resend as "a call made earlier" on every later turn.
+     */
+    const persistedArgsByCallId = new Map<string, Record<string, unknown>>();
+    const persistedArgs = (
+      callId: string | undefined,
+      fallback: Record<string, unknown>
+    ): Record<string, unknown> =>
+      (callId != null ? persistedArgsByCallId.get(callId) : undefined) ??
+      fallback;
+    /**
+     * The substituted args of each call with a saved template, serialized
+     * before any hook runs, so a hook that edits `toolInput` in place (and
+     * returns no `updatedInput`) is still told apart from one that only looked.
+     */
+    const substitutedByCallId = new Map<string, string>();
     const referenceView = preBatchSnapshot ?? registry?.snapshot(registryRunId);
 
     let preToolCalls = toolCalls.map((call, i) => {
       const originalArgs = call.args as Record<string, unknown>;
       let resolvedArgs = originalArgs;
+      if (
+        registry != null &&
+        call.id != null &&
+        hasReferencePlaceholder(originalArgs)
+      ) {
+        persistedArgsByCallId.set(
+          call.id,
+          this.coerceEventToolArgs(call.name, originalArgs)
+        );
+      }
       /**
        * When the caller provided a pre-resolved map (the mixed
        * direct+event path snapshots event args synchronously before
@@ -3730,10 +3875,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           unresolvedByCallId.set(call.id, unresolved);
         }
       }
+      const args = this.coerceEventToolArgs(call.name, resolvedArgs);
+      if (call.id != null && persistedArgsByCallId.has(call.id)) {
+        const serialized = serializeForComparison(args);
+        if (serialized != null) substitutedByCallId.set(call.id, serialized);
+      }
       return {
         call,
         stepId: this.toolCallStepIds?.get(call.id!) ?? '',
-        args: this.coerceEventToolArgs(call.name, resolvedArgs),
+        args,
         batchIndex: batchIndices?.[i],
       };
     });
@@ -3937,7 +4087,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       const deferredBlockedSideEffects: Array<{
         callId: string;
         toolName: string;
+        /** The effective args the decision saw; `PermissionDenied` gets these. */
         args: Record<string, unknown>;
+        /** What the completion persists: the template when there is one. */
+        persistedArgs: Record<string, unknown>;
         contentString: string;
         reason: string;
       }> = [];
@@ -3975,6 +4128,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           callId: entry.call.id!,
           toolName: entry.call.name,
           args: entry.args,
+          persistedArgs: persistedArgs(entry.call.id, entry.args),
           contentString,
           reason,
         });
@@ -3993,9 +4147,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           await this.dispatchStepCompleted(
             item.callId,
             item.toolName,
-            item.args,
+            item.persistedArgs,
             item.contentString,
-            config
+            config,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            item.args
           );
           if (hookRegistry?.hasHookFor('PermissionDenied', runId) === true) {
             executeHooks({
@@ -4028,6 +4187,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         nextArgs: Record<string, unknown>
       ): void => {
         if (registry != null) {
+          /** Revalidating the current (already substituted) args is no edit,
+           *  so it keeps the template the model wrote; an in-place change is. */
+          const before =
+            entry.call.id == null
+              ? undefined
+              : substitutedByCallId.get(entry.call.id);
+          const edited =
+            nextArgs !== entry.args ||
+            (before != null && serializeForComparison(nextArgs) !== before);
           const { resolved, unresolved } = referenceView!.resolve(nextArgs, {
             previouslyResolved: referenceBaselines?.get(entry),
             substituteIntentKey: this.toolDeclaresBusinessIntent(
@@ -4039,6 +4207,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             resolved as Record<string, unknown>
           );
           if (entry.call.id != null) {
+            if (edited && hasReferencePlaceholder(nextArgs)) {
+              persistedArgsByCallId.set(
+                entry.call.id,
+                this.coerceEventToolArgs(entry.call.name, nextArgs)
+              );
+              const serialized = serializeForComparison(entry.args);
+              if (serialized != null) {
+                substitutedByCallId.set(entry.call.id, serialized);
+              } else {
+                substitutedByCallId.delete(entry.call.id);
+              }
+            } else if (edited) {
+              persistedArgsByCallId.delete(entry.call.id);
+              substitutedByCallId.delete(entry.call.id);
+            }
             if (unresolved.length > 0) {
               unresolvedByCallId.set(entry.call.id, unresolved);
             } else {
@@ -4365,7 +4548,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             await this.dispatchStepCompleted(
               entry.call.id!,
               entry.call.name,
-              entry.args,
+              persistedArgs(entry.call.id, entry.args),
               truncatedResponse,
               config
             );
@@ -4454,12 +4637,17 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     }
 
     for (const entry of referenceFailures) {
+      const rejection = messageByCallId.get(entry.call.id ?? '')!;
       await this.dispatchStepCompleted(
         entry.call.id ?? '',
         entry.call.name,
-        entry.args,
-        String(messageByCallId.get(entry.call.id ?? '')!.content),
-        config
+        persistedArgs(entry.call.id, entry.args),
+        String(rejection.content),
+        config,
+        undefined,
+        undefined,
+        undefined,
+        rejection.additional_kwargs as t.ToolMessageRefMetadata
       );
     }
     const injected: BaseMessage[] = [];
@@ -4601,11 +4789,23 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         }
         earlyCompletionDispatchedIds.add(result.toolCallId);
         receivedAtById.set(result.toolCallId, receivedAt);
+        const earlyRefMeta: t.ToolMessageRefMetadata = {
+          _refKey:
+            result.status === 'error' || this.toolOutputRegistry == null
+              ? undefined
+              : this.getReferenceKey(
+                batchIndexByCallId.get(result.toolCallId),
+                turn
+              ),
+          _unresolvedRefs: unresolvedByCallId.get(result.toolCallId),
+        };
         earlyCompletionDispatches.push(
           this.dispatchEarlyToolCompletion(
             { ...result, received_at: receivedAt },
             request,
-            config
+            config,
+            earlyRefMeta,
+            persistedArgs(result.toolCallId, request.args)
           ).then(
             (dispatched) => {
               if (!dispatched) {
@@ -4863,10 +5063,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         } else {
           const batchIndex = batchIndexByCallId.get(result.toolCallId);
           const refKey =
-            this.toolOutputRegistry != null &&
-            batchIndex != null &&
-            turn != null
-              ? buildReferenceKey(batchIndex, turn)
+            this.toolOutputRegistry != null
+              ? this.getReferenceKey(batchIndex, turn)
               : undefined;
           let serialized = serializeToolOutputWithinLimits(
             result.content,
@@ -4944,21 +5142,31 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           });
         }
 
+        const refMeta =
+          toolMessage.additional_kwargs as t.ToolMessageRefMetadata;
+        /**
+         * The stream emits an eager completion before ToolNode claims the
+         * batch turn, so it cannot carry the reference key; re-emit with it
+         * (same as the hook-rewrite case above) so the key is persisted.
+         */
         if (
-          !eagerCompletionDispatchedIds.has(result.toolCallId) &&
+          (!eagerCompletionDispatchedIds.has(result.toolCallId) ||
+            Object.keys(buildCompletionRefFields(refMeta)).length > 0) &&
           !earlyCompletionDispatchedIds.has(result.toolCallId)
         ) {
           await this.dispatchStepCompleted(
             result.toolCallId,
             toolName,
-            request?.args ?? {},
+            persistedArgs(result.toolCallId, request?.args ?? {}),
             contentString,
             config,
             request?.turn,
             resolveToolOutcome(request?.args, outcomeFieldsFromResult(result), {
               isError: result.status === 'error',
             }),
-            receivedAtById.get(result.toolCallId) ?? result.received_at
+            receivedAtById.get(result.toolCallId) ?? result.received_at,
+            refMeta,
+            request?.args
           );
         }
 
@@ -5225,6 +5433,31 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   }
 
   /**
+   * Completion `args` as the model wrote them, plus `resolved_args` when a
+   * `{{…}}` substitution changed what the tool received. Hosts persist and
+   * replay `args`; `resolved_args` is for display and audit only.
+   */
+  private buildCompletionArgs(
+    args: Record<string, unknown> | undefined,
+    resolvedArgs?: Record<string, unknown>
+  ): { args: string; resolved_args?: string } {
+    const serialized = serializeToolContentBounded(
+      args ?? {},
+      this.maxToolResultChars
+    );
+    if (resolvedArgs == null || resolvedArgs === args) {
+      return { args: serialized };
+    }
+    const resolved = serializeToolContentBounded(
+      resolvedArgs,
+      this.maxToolResultChars
+    );
+    return resolved === serialized
+      ? { args: serialized }
+      : { args: serialized, resolved_args: resolved };
+  }
+
+  /**
    * Whether `name`'s own schema declares a BUSINESS parameter called
    * `intent` (declared, and not the injected label contract — see
    * `isIntentLabelProperty`). Such a parameter must keep participating in
@@ -5261,7 +5494,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     config: RunnableConfig,
     turn?: number,
     outcome?: string,
-    receivedAt?: number
+    receivedAt?: number,
+    refMeta?: t.ToolMessageRefMetadata,
+    resolvedArgs?: Record<string, unknown>
   ): Promise<boolean> {
     const stepId = this.toolCallStepIds?.get(toolCallId) ?? '';
     if (!stepId) {
@@ -5281,9 +5516,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           index: turn ?? this.toolUsageCount.get(toolName) ?? 0,
           type: 'tool_call' as const,
           tool_call: {
-            args: serializeToolContentBounded(args, this.maxToolResultChars),
+            ...this.buildCompletionArgs(args, resolvedArgs),
             name: toolName,
             id: toolCallId,
+            ...buildCompletionRefFields(refMeta),
             output,
             progress: 1,
             ...(outcome != null && { outcome }),
@@ -5306,7 +5542,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private async dispatchEarlyToolCompletion(
     result: t.ToolExecuteResult,
     request: t.ToolCallRequest,
-    config: RunnableConfig
+    config: RunnableConfig,
+    refMeta?: t.ToolMessageRefMetadata,
+    persistedArgs?: Record<string, unknown>
   ): Promise<boolean> {
     const output =
       result.status === 'error'
@@ -5322,14 +5560,16 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     return this.dispatchStepCompleted(
       result.toolCallId,
       request.name,
-      request.args,
+      persistedArgs ?? request.args,
       output,
       config,
       request.turn,
       resolveToolOutcome(request.args, outcomeFieldsFromResult(result), {
         isError: result.status === 'error',
       }),
-      result.received_at
+      result.received_at,
+      refMeta,
+      request.args
     );
   }
 
@@ -5513,14 +5753,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       return restoreResult(call, result);
     };
 
-    const interrupting = this.interruptingToolNames;
-    const hasInterrupting =
-      interrupting != null &&
-      directCalls.some((call) => interrupting.has(call.name));
-
-    if (!hasInterrupting) {
+    /** Runs positions concurrently and returns their outputs in order, preferring a real failure
+     *  over a graph interrupt when both are rejected. */
+    const settle = async (
+      positions: number[]
+    ): Promise<(BaseMessage | Command)[]> => {
       const results = await Promise.allSettled(
-        directCalls.map((call, i) => runOne(call, i))
+        positions.map((pos) => runOne(directCalls[pos], pos))
       );
       this.throwIfBreakerTripped(config);
       const failed =
@@ -5537,6 +5776,45 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         }
         return result.value.output;
       });
+    };
+
+    /** Runs a group, with code tools before `read_file` when {@link canDeferReadFile} allows it. */
+    const runPositionsGroup = async (
+      positions: number[]
+    ): Promise<(BaseMessage | Command)[]> => {
+      const groupCalls = positions.map((pos) => directCalls[pos]);
+      if (!this.canDeferReadFile(groupCalls, config)) {
+        return settle(positions);
+      }
+      const primarySlots: number[] = [];
+      const readFileSlots: number[] = [];
+      positions.forEach((pos, slot) => {
+        (directCalls[pos].name === READ_FILE_TOOL_NAME
+          ? readFileSlots
+          : primarySlots
+        ).push(slot);
+      });
+      const groupOutputs: (BaseMessage | Command)[] = new Array(
+        positions.length
+      );
+      for (const phaseSlots of [primarySlots, readFileSlots]) {
+        const phaseOutputs = await settle(
+          phaseSlots.map((slot) => positions[slot])
+        );
+        phaseSlots.forEach((slot, k) => {
+          groupOutputs[slot] = phaseOutputs[k];
+        });
+      }
+      return groupOutputs;
+    };
+
+    const interrupting = this.interruptingToolNames;
+    const hasInterrupting =
+      interrupting != null &&
+      directCalls.some((call) => interrupting.has(call.name));
+
+    if (!hasInterrupting) {
+      return runPositionsGroup(directCalls.map((_, i) => i));
     }
 
     const outputs: (BaseMessage | Command)[] = new Array(directCalls.length);
@@ -5632,11 +5910,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     this.throwIfBreakerTripped(config);
 
     // No interrupting call suspended — safe to run the remaining siblings.
-    const regularOutputs = await Promise.all(
-      regularPositions.map((i) => runOne(directCalls[i], i))
-    );
+    const regularOutputs = await runPositionsGroup(regularPositions);
     regularPositions.forEach((i, k) => {
-      outputs[i] = regularOutputs[k].output;
+      outputs[i] = regularOutputs[k];
     });
 
     return outputs;
@@ -5660,6 +5936,48 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     input: any,
     batchContext: DispatchBatchContext = {}
   ): Promise<T> {
+    if (this.canDeferReadFile(toolCalls, config)) {
+      const primaryIndices: number[] = [];
+      const readFileIndices: number[] = [];
+      for (let i = 0; i < toolCalls.length; i++) {
+        if (toolCalls[i].name === READ_FILE_TOOL_NAME) {
+          readFileIndices.push(i);
+        } else {
+          primaryIndices.push(i);
+        }
+      }
+      const sliceBatchContext = (indices: number[]): DispatchBatchContext => ({
+        ...batchContext,
+        ...(batchContext.batchIndices != null && {
+          batchIndices: indices.map((i) => batchContext.batchIndices![i]),
+        }),
+      });
+      const primaryResult = await this.dispatchToolEvents(
+        primaryIndices.map((i) => toolCalls[i]),
+        config,
+        sliceBatchContext(primaryIndices)
+      );
+      this.throwIfBreakerTripped(config);
+      const readFileResult = await this.dispatchToolEvents(
+        readFileIndices.map((i) => toolCalls[i]),
+        config,
+        sliceBatchContext(readFileIndices)
+      );
+      const orderedToolMessages: BaseMessage[] = new Array(toolCalls.length);
+      primaryIndices.forEach((origIdx, k) => {
+        orderedToolMessages[origIdx] = primaryResult.toolMessages[k];
+      });
+      readFileIndices.forEach((origIdx, k) => {
+        orderedToolMessages[origIdx] = readFileResult.toolMessages[k];
+      });
+      const outputs: BaseMessage[] = [
+        ...orderedToolMessages,
+        ...primaryResult.injected,
+        ...readFileResult.injected,
+      ];
+      return (Array.isArray(input) ? outputs : { messages: outputs }) as T;
+    }
+
     const { toolMessages, injected } = await this.dispatchToolEvents(
       toolCalls,
       config,
@@ -5738,6 +6056,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const incomingRunId = config.configurable?.run_id as string | undefined;
     const batchScopeId = incomingRunId ?? `\0anon-${this.anonBatchCounter++}`;
     const resumedReferenceState = referenceReplay.state;
+    /**
+     * Continue numbering past the keys already in the state's history:
+     * restored outputs keep their labels, so reusing `tool0turn0` would make
+     * one placeholder name two outputs. The state includes history a
+     * checkpointer restored, which the run's own input lacks.
+     */
+    const stateMessages = Array.isArray(input)
+      ? input
+      : (input as { messages?: unknown }).messages;
+    if (resumedReferenceState == null && Array.isArray(stateMessages)) {
+      this.toolOutputRegistry?.seedTurnFromHistory(
+        batchScopeId,
+        stateMessages as BaseMessage[]
+      );
+    }
     const replayInputSnapshot =
       resumedReferenceState == null
         ? undefined
@@ -6442,15 +6775,71 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   }
 }
 
+/**
+ * Ids of Anthropic server tool calls (`srvtoolu_`) whose result block already
+ * sits in the message content. The provider executes server tools inside the
+ * same response and returns its result block (for example
+ * `code_execution_tool_result`, or a `web_search_tool_result` holding an error
+ * or no hits; see `ANTHROPIC_SERVER_TOOL_RESULT_TYPES`) next to the call, so such a call is settled even when
+ * `handleAnthropicSearchResults` never marked it invoked.
+ */
+function getSettledServerToolCallIds(
+  content: AIMessage['content']
+): Set<string> {
+  const settled = new Set<string>();
+  if (!Array.isArray(content)) return settled;
+  for (const block of content) {
+    const { type, tool_use_id: toolUseId } = block as {
+      type?: unknown;
+      tool_use_id?: unknown;
+    };
+    if (
+      typeof type === 'string' &&
+      isAnthropicServerToolResultType(type) &&
+      typeof toolUseId === 'string' &&
+      toolUseId.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX)
+    ) {
+      settled.add(toolUseId);
+    }
+  }
+  return settled;
+}
+
+const NO_TOOL_IDS: ReadonlySet<string> = new Set();
+
+/**
+ * Whether every tool call is already settled: it is in `invokedToolIds`, or it
+ * is a server call whose result block is already in the message content (see
+ * {@link getSettledServerToolCallIds}). Routing a settled server call to the
+ * tool node would run nothing (ToolNode skips `srvtoolu_` calls) and the graph
+ * would call the model again, so the answer is written twice.
+ *
+ * A `pause_turn` stop is excluded from the content check: Anthropic paused a
+ * long server tool loop and expects the request to be repeated to continue,
+ * and routing back is the only way the turn continues.
+ *
+ * The content is scanned only when `invokedToolIds` alone does not settle every
+ * call, since this runs on every routing decision.
+ */
 function areToolCallsInvoked(
   message: AIMessage,
   invokedToolIds?: Set<string>
 ): boolean {
-  if (!invokedToolIds || invokedToolIds.size === 0) return false;
-  return (
-    message.tool_calls?.every(
-      (toolCall) => toolCall.id != null && invokedToolIds.has(toolCall.id)
-    ) ?? false
+  const calls = message.tool_calls;
+  if (calls == null) return false;
+  const invoked: ReadonlySet<string> = invokedToolIds ?? NO_TOOL_IDS;
+  if (
+    invoked.size > 0 &&
+    calls.every((call) => call.id != null && invoked.has(call.id))
+  ) {
+    return true;
+  }
+  if (isPauseTurn(message)) return false;
+  const settledIds = getSettledServerToolCallIds(message.content);
+  if (settledIds.size === 0) return false;
+  return calls.every(
+    (call) =>
+      call.id != null && (invoked.has(call.id) || settledIds.has(call.id))
   );
 }
 
@@ -6643,9 +7032,10 @@ export function toolsCondition<T extends string>(
    * call is provider-server-executed (`srvtoolu_` — ToolNode's batch filter
    * excludes those before execution, so nothing re-runs): that covers both the
    * invalid-only turn and the Anthropic server-call + malformed-client-call
-   * mix, where `handleAnthropicSearchResults` marks the server call invoked
-   * and the first branch declines. A valid NON-server call that was invoked
-   * externally stays conservative (no routing) — ToolNode does not filter on
+   * mix, where the server call is settled (marked invoked by
+   * `handleAnthropicSearchResults`, or its result block is in the
+   * message content) and the first branch declines. A valid NON-server call
+   * that was invoked externally stays conservative (no routing) — ToolNode does not filter on
    * `invokedToolIds`, so entering it would re-execute that call.
    *
    * Mirrors ToolNode's own gating exactly, or the routed turn would no-op and

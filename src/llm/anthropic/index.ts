@@ -32,7 +32,10 @@ import {
   resolveStreamDelay,
   isSignalAborted,
 } from '@/llm/stream/smoother';
-import { _makeMessageChunkFromAnthropicEvent } from './utils/message_outputs';
+import {
+  anthropicResponseToChatMessages,
+  _makeMessageChunkFromAnthropicEvent,
+} from './utils/message_outputs';
 import { convertAnthropicStream } from './utils/stream_events';
 import { getCurrentClaudeDefaultMaxTokens } from './defaults';
 import { withCurrentTurnContainer } from './utils/container';
@@ -56,6 +59,13 @@ interface AnthropicEventStream
   extends AsyncIterable<AnthropicMessageStreamEvent> {
   controller?: { abort: () => void };
 }
+
+type BoundThinkingConfig = Anthropic.ThinkingConfigParam & {
+  block_binding: { prefix_mismatch_behavior: 'drop_block' };
+};
+
+/** The `block_binding` field is a 400 without this beta header, so they are sent together. */
+const THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01' as AnthropicBeta;
 
 const ANTHROPIC_TOOL_BETAS: Partial<Record<string, AnthropicBeta>> = {
   tool_search_tool_regex_20251119: 'advanced-tool-use-2025-11-20',
@@ -435,6 +445,7 @@ export type CustomAnthropicInput = AnthropicInput & {
   outputConfig?: AnthropicOutputConfig;
   inferenceGeo?: string;
   contextManagement?: AnthropicContextManagementConfigParam;
+  dropMismatchedThinkingBlocks?: boolean;
 } & BaseChatModelParams;
 
 export type CustomAnthropicCallOptions = {
@@ -467,11 +478,13 @@ export class CustomAnthropic extends ChatAnthropicMessages {
   outputConfig?: AnthropicOutputConfig;
   inferenceGeo?: string;
   contextManagement?: AnthropicContextManagementConfigParam;
+  dropMismatchedThinkingBlocks?: boolean;
   constructor(fields?: CustomAnthropicInput) {
     super(fields);
     if (fields?.maxTokens == null) {
       this.maxTokens = resolveDefaultMaxTokens(this.model, this.maxTokens);
     }
+    this.dropMismatchedThinkingBlocks = fields?.dropMismatchedThinkingBlocks;
     this.resetTokenEvents();
     this.setDirectFields(fields);
     this._lc_stream_delay = resolveStreamDelay(fields?._lc_stream_delay);
@@ -528,12 +541,24 @@ export class CustomAnthropic extends ChatAnthropicMessages {
       }
     );
 
+    const requestedThinking = this.thinkingExplicitlySet
+      ? this.thinking
+      : undefined;
+    const bindsThinking =
+      this.dropMismatchedThinkingBlocks === true &&
+      requestedThinking != null &&
+      isThinkingEnabled(requestedThinking);
     const sharedParams = {
       tools: formattedTools,
       tool_choice,
       // Match upstream: omit `thinking` unless the user set it, so we don't send
       // `{ type: 'disabled' }` (an unsupported param on some models) by default.
-      thinking: this.thinkingExplicitlySet ? this.thinking : undefined,
+      thinking: bindsThinking
+        ? ({
+          ...requestedThinking,
+          block_binding: { prefix_mismatch_behavior: 'drop_block' },
+        } as BoundThinkingConfig)
+        : requestedThinking,
       context_management: contextManagement,
       ...this.invocationKwargs,
       container: callOptions?.container,
@@ -542,7 +567,8 @@ export class CustomAnthropic extends ChatAnthropicMessages {
         callOptions?.betas,
         toolBetas,
         compactionBetas,
-        taskBudgetBetas
+        taskBudgetBetas,
+        bindsThinking ? [THINKING_BINDING_BETA] : undefined
       ),
       output_config: mergedOutputConfig,
       inference_geo: inferenceGeo,
@@ -636,6 +662,28 @@ export class CustomAnthropic extends ChatAnthropicMessages {
       stripUnsupportedAssistantPrefill(request),
       options
     );
+  }
+
+  /**
+   * LangChain's own non-streaming path formats messages with its converter, which skips this
+   * package's (document citations without their documents, among others); format them here instead.
+   */
+  override async _generateNonStreaming(
+    messages: BaseMessage[],
+    params: Parameters<ChatAnthropicMessages['_generateNonStreaming']>[1],
+    requestOptions: AnthropicRequestOptions
+  ): ReturnType<ChatAnthropicMessages['_generateNonStreaming']> {
+    const formattedMessages = _convertMessagesToAnthropicPayload(messages);
+    const { content, ...additionalKwargs } = await this.completionWithRetry(
+      { ...params, stream: false, ...formattedMessages },
+      requestOptions
+    );
+    const generations = anthropicResponseToChatMessages(
+      content,
+      additionalKwargs
+    );
+    const { role: _role, type: _type, ...rest } = additionalKwargs;
+    return { generations, llmOutput: rest };
   }
 
   async *_streamChatModelEvents(

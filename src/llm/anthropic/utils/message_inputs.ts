@@ -32,6 +32,10 @@ import {
   AnthropicSearchResultBlockParam,
   AnthropicCompactionBlockParam,
   AnthropicToolResponse,
+  AnthropicMessageParam,
+  AnthropicTextCitationParam,
+  AnthropicContentBlockParam,
+  AnthropicDocumentCitationParam,
 } from '../types';
 import {
   cloneToolMessageWithContent,
@@ -304,6 +308,27 @@ function unwrapToolMessageResultContent(content: ToolMessage['content']): {
   }
 }
 
+/**
+ * A lone plain text block is the same tool result as its string, which is
+ * how restored history carries it; the tail cache marker turns a string into
+ * that block, so collapsing it keeps the bytes stable when the marker moves.
+ */
+function toPlainTextResult(
+  content: string | MessageContentComplex[]
+): string | MessageContentComplex[] {
+  if (!Array.isArray(content) || content.length !== 1) {
+    return content;
+  }
+  const [block] = content;
+  const isPlainText =
+    typeof block === 'object' &&
+    block.type === 'text' &&
+    typeof block.text === 'string' &&
+    block.text !== '' &&
+    Object.keys(block).every((key) => key === 'type' || key === 'text');
+  return isPlainText ? (block.text as string) : content;
+}
+
 function _ensureMessageContents(
   messages: BaseMessage[]
 ): (SystemMessage | HumanMessage | AIMessage)[] {
@@ -367,12 +392,14 @@ function _ensureMessageContents(
             ? hoistToolResultCacheControl(formattedContent)
             : { content: undefined, cacheControl: undefined };
         const cacheControl = unwrapped.cacheControl ?? innerCacheControl;
+        const resultContent =
+          hoistedContent != null ? toPlainTextResult(hoistedContent) : undefined;
         updatedMsgs.push(
           new HumanMessage({
             content: [
               {
                 type: 'tool_result',
-                ...(hoistedContent != null ? { content: hoistedContent } : {}),
+                ...(resultContent != null ? { content: resultContent } : {}),
                 ...(unwrapped.isError != null
                   ? { is_error: unwrapped.isError }
                   : {}),
@@ -1219,9 +1246,87 @@ export function _convertMessagesToAnthropicPayload(
     }
   });
   return {
-    messages: mergeMessages(formattedMessages),
+    messages: dropOrphanDocumentCitations(mergeMessages(formattedMessages)),
     system,
   } as AnthropicMessageCreateParams;
+}
+
+const isDocumentCitation = (
+  citation: AnthropicTextCitationParam
+): citation is AnthropicDocumentCitationParam =>
+  citation.type === 'char_location' ||
+  citation.type === 'page_location' ||
+  citation.type === 'content_block_location';
+
+/**
+ * Documents a block puts in the request: a document block itself, documents a client tool
+ * returned, or the page a web fetch returned. Citations index into all of them.
+ */
+function countDocuments(block: AnthropicContentBlockParam): number {
+  switch (block.type) {
+  case 'document':
+    return 1;
+  case 'tool_result':
+    return Array.isArray(block.content)
+      ? block.content.filter((inner) => inner.type === 'document').length
+      : 0;
+  case 'web_fetch_tool_result':
+    return block.content.type === 'web_fetch_result' ? 1 : 0;
+  default:
+    return 0;
+  }
+}
+
+/**
+ * Removes document citations whose `document_index` points past the documents this request
+ * carries. A replayed answer keeps the citations it was given, but compaction or pruning can send
+ * it without the user message that held the documents, and Anthropic rejects such a request with
+ * "Invalid document index". The answer's text stays; only the dangling citation goes.
+ */
+export function dropOrphanDocumentCitations(
+  messages: AnthropicMessageParam[]
+): AnthropicMessageParam[] {
+  let documentCount = 0;
+  let maxCitedIndex = -1;
+  for (const message of messages) {
+    if (typeof message.content === 'string') continue;
+    for (const block of message.content) {
+      documentCount += countDocuments(block);
+      if (block.type !== 'text' || block.citations == null) continue;
+      for (const citation of block.citations) {
+        if (
+          isDocumentCitation(citation) &&
+          citation.document_index > maxCitedIndex
+        ) {
+          maxCitedIndex = citation.document_index;
+        }
+      }
+    }
+  }
+  /** Every cited document is in the request (or nothing cites one): nothing to drop or copy. */
+  if (maxCitedIndex < documentCount) return messages;
+
+  const isValid = (citation: AnthropicTextCitationParam): boolean =>
+    !isDocumentCitation(citation) || citation.document_index < documentCount;
+  const result = messages.slice();
+  for (let index = 0; index < result.length; index++) {
+    const { content } = result[index];
+    if (typeof content === 'string') continue;
+    let pruned: AnthropicContentBlockParam[] | undefined;
+    for (let blockIndex = 0; blockIndex < content.length; blockIndex++) {
+      const block = content[blockIndex];
+      if (block.type !== 'text' || block.citations == null) continue;
+      const kept = block.citations.filter(isValid);
+      if (kept.length === block.citations.length) continue;
+      pruned ??= content.slice();
+      const { citations: _dropped, ...rest } = block;
+      pruned[blockIndex] = kept.length > 0 ? { ...rest, citations: kept } : rest;
+    }
+    if (pruned != null) {
+      result[index] = { ...result[index], content: pruned };
+    }
+  }
+  return result;
 }
 
 /** Claude 4.6 and every later release (5.x, Fable, Mythos) reject a trailing assistant prefill. */

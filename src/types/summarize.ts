@@ -118,11 +118,19 @@ export interface SummarizeResult {
   provider?: string;
 }
 
+/** Atomically consumes a host request. `terminal` is the last safe boundary of a graph segment. */
+export type ClaimQueuedCompaction = (
+  boundary: 'model' | 'terminal',
+  signal?: AbortSignal
+) => boolean | Promise<boolean>;
+
 export interface SummarizationNodeInput {
   remainingContextTokens: number;
   agentId: string;
   /** Pruned, masked provider history from the turn requesting compaction. */
   windowMessages?: BaseMessage[];
+  /** Preflighted recency cut for a queued request. */
+  queuedTailStartIndex?: number;
   /**
    * Why the detour was requested.
    *
@@ -133,9 +141,10 @@ export interface SummarizationNodeInput {
    *   variant performs no model call — the corrected budget alone is what the
    *   retry needs.
    * - `manual`: the host asked for a summary outright (a summarize-only run).
-   *   Uses the same bounded recent-tail policy as automatic compaction.
+   * - `queued`: the host requested compaction without ending the active run.
+   *   Always retains a recent tail, even when configured to retain zero turns.
    */
-  reason?: 'trigger' | 'overflow' | 'manual';
+  reason?: 'trigger' | 'overflow' | 'manual' | 'queued';
   /**
    * Whether an overflow recovery may spend a summarization model call.
    *

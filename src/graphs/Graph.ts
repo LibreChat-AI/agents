@@ -5,15 +5,23 @@ import { tool } from '@langchain/core/tools';
 import { ToolNode } from '@langchain/langgraph/prebuilt';
 import { ContextOverflowError } from '@langchain/core/errors';
 import { Runnable, RunnableConfig } from '@langchain/core/runnables';
-import { START, END, StateGraph, Annotation } from '@langchain/langgraph';
 import {
   ToolMessage,
   HumanMessage,
   AIMessageChunk,
 } from '@langchain/core/messages';
+import {
+  START,
+  END,
+  task,
+  getConfig,
+  StateGraph,
+  Annotation,
+} from '@langchain/langgraph';
 import type {
   UsageMetadata,
   BaseMessage,
+  AIMessage,
   MessageContent,
 } from '@langchain/core/messages';
 import type { BaseChannel, OverwriteValue } from '@langchain/langgraph';
@@ -60,6 +68,7 @@ import {
   addTailCacheControl,
   resolvePromptCacheTtl,
   resolveBedrockPromptCacheTtl,
+  isNovaModelId,
   isSyntheticProviderContextMessage,
   compactSyntheticProviderContextMessage,
   getMessageId,
@@ -74,6 +83,7 @@ import {
   appendPredecessorHandoffCue,
   appendInstructionlessHandoffCue,
   stampSyntheticProviderMessage,
+  sliceResponsesToolRound,
 } from '@/messages';
 import {
   Constants,
@@ -169,6 +179,10 @@ import {
   ToolResultProtectionError,
 } from '@/protection/toolResult';
 import {
+  createSummarizeNode,
+  resolveSummaryRecencyWindow,
+} from '@/summarization/node';
+import {
   appendCallbacks,
   findCallback,
   type CallbackEntry,
@@ -183,6 +197,7 @@ import {
 } from '@/messages/reducer';
 import {
   isThinkingEnabled,
+  resolveClientOptionsModel,
   getConfiguredCompletionTokens,
 } from '@/llm/request';
 import { handleNativeSearchCitations, handleToolCalls } from '@/tools/handlers';
@@ -203,13 +218,13 @@ import { buildSubagentToolParams } from '@/tools/SubagentTool';
 import { initializeLangfuseTracing } from '@/instrumentation';
 import { isRunStepResumeState } from '@/tools/runStepResume';
 import { resolveLocalToolsForBinding } from '@/tools/local';
-import { createSummarizeNode } from '@/summarization/node';
 import { getTruncationStopReason } from '@/llm/truncation';
 import { SearchCitations } from '@/tools/search/citations';
 import { createSchemaOnlyTools } from '@/tools/schema';
 import { AgentContext } from '@/agents/AgentContext';
 import { createFakeStreamingLLM } from '@/llm/fake';
 import { handoffStateAnnotation } from './handoff';
+import { stripSignedReasoning } from '@/llm/bedrock/reasoningRetry';
 import { resolveMaxSeals } from '@/llm/preempt';
 import { initializeModel } from '@/llm/init';
 import { HandlerRegistry } from '@/events';
@@ -813,6 +828,8 @@ export abstract class Graph<
   stepKeyIds: Map<string, string[]> = new Map<string, string[]>();
   contentIndexMap: Map<string, number> = new Map();
   toolCallStepIds: Map<string, string> = new Map();
+  /** Model-call step base key -> round id stamped on its tool-calls steps. */
+  toolRoundIds: Map<string, string> = new Map();
   /** Step ID -> tool call IDs whose completions have not yet arrived. */
   pendingToolCallsByStep: Map<string, Set<string>> = new Map();
   /**
@@ -949,6 +966,7 @@ export abstract class Graph<
     this.streamSegment = 0;
     this.contentIndexMap = new Map();
     this.stepKeyIds = new Map();
+    this.toolRoundIds = new Map();
     this.toolCallStepIds.clear();
     this.pendingToolCallsByStep.clear();
     this.latestCompletionByStep.clear();
@@ -1376,6 +1394,15 @@ export abstract class Graph<
   }
 }
 
+type SummarizeNodeResult = Awaited<
+  ReturnType<ReturnType<typeof createSummarizeNode>>
+>;
+type CheckpointedCompaction = {
+  result?: SummarizeNodeResult;
+  deferred: number | null;
+  nextContentIndex?: number;
+};
+
 export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   readonly runName: string = STANDARD_GRAPH_RUN_NAME;
   overrideModel?: t.ChatModel;
@@ -1447,6 +1474,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
    * these on every streamed chunk event.
    */
   streamLimits: ResolvedStreamLimits;
+  /** A single compaction claim per logical run, including Stop continuations. */
+  private readonly claimQueuedCompaction?: t.ClaimQueuedCompaction;
+  private queuedCompactionClaimed = false;
+  private queuedCompactionSummaryRestored = false;
+  private queuedCompactionDeferredCount: number | null = null;
   /** Default-off mandatory provider prose release. */
   providerTextProtection?: t.StandardGraphInput['providerTextProtection'];
   /** Default-off host inspection of selected tools' result text. */
@@ -1631,6 +1663,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       subagentContext,
       onSubagentResolutionFailure,
       preemption,
+      claimQueuedCompaction,
       streamLimits,
       providerTextProtection,
       toolResultProtection,
@@ -1663,6 +1696,14 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     this.subagentContext = subagentContext;
     this.onSubagentResolutionFailure = onSubagentResolutionFailure;
     this.preemption = preemption;
+    if (
+      !this.subagentScope &&
+      !this.isMultiAgentGraph() &&
+      providerTextProtection == null &&
+      (clientDelegatedToolNames?.length ?? 0) === 0
+    ) {
+      this.claimQueuedCompaction = claimQueuedCompaction;
+    }
     this.streamLimits = resolveStreamLimits(streamLimits);
     if (providerTextProtection != null)
       validateProviderTextProtection(providerTextProtection);
@@ -1787,6 +1828,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   /* Init */
 
   resetValues(keepContent?: boolean, checkpointScope?: string): void {
+    this.queuedCompactionClaimed = false;
+    this.queuedCompactionSummaryRestored = false;
+    this.queuedCompactionDeferredCount = null;
     this.preparedSubagents.clear();
     this.resetSubagentCheckpointThreadIds();
     this.messages = [];
@@ -1804,6 +1848,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       this.contentIndexMap = resetIfNotEmpty(this.contentIndexMap, new Map());
     }
     this.stepKeyIds = resetIfNotEmpty(this.stepKeyIds, new Map());
+    this.toolRoundIds = resetIfNotEmpty(this.toolRoundIds, new Map());
     /**
      * Clear in-place instead of replacing with a new Map to preserve the
      * shared reference held by ToolNode (passed at construction time).
@@ -2673,6 +2718,49 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     return joinKeys(keyList);
   }
 
+  /** Hands a finished tool round's provider items to the content aggregator. */
+  private async dispatchProviderOutputItems(
+    message: AIMessage,
+    metadata?: Record<string, unknown>
+  ): Promise<void> {
+    const handler = this.handlerRegistry?.getHandler(
+      GraphEvents.ON_PROVIDER_OUTPUT_ITEMS
+    );
+    const toolCalls = handler != null ? sliceResponsesToolRound(message) : undefined;
+    if (handler == null || toolCalls == null) {
+      return;
+    }
+    await handler.handle(
+      GraphEvents.ON_PROVIDER_OUTPUT_ITEMS,
+      { tool_calls: toolCalls },
+      metadata,
+      this
+    );
+  }
+
+  /**
+   * Parallel calls of one model response share a round id; the next model
+   * call starts a new one, so restored history can keep sequential rounds
+   * apart.
+   */
+  private getToolRoundId(
+    metadata: Record<string, unknown>,
+    stepId: string
+  ): string | undefined {
+    let baseKey: string;
+    try {
+      baseKey = this.getStepBaseKey(metadata);
+    } catch {
+      return undefined;
+    }
+    const existing = this.toolRoundIds.get(baseKey);
+    if (existing != null) {
+      return existing;
+    }
+    this.toolRoundIds.set(baseKey, stepId);
+    return stepId;
+  }
+
   getStepIdByKey(stepKey: string, index?: number): string {
     const stepIds = this.stepKeyIds.get(stepKey);
     if (!stepIds) {
@@ -2714,7 +2802,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       agentContext.currentTokenType === ContentTypes.THINK ||
       agentContext.currentTokenType === 'think_and_text'
     ) {
-      keyList.push('reasoning');
+      // Reasoning resumed after text keeps its own part, so replayed blocks stay in order
+      keyList.push(
+        agentContext.providerReasoningReplay &&
+          agentContext.reasoningTransitionCount > 0
+          ? `reasoning-${agentContext.reasoningTransitionCount}`
+          : 'reasoning'
+      );
     } else if (agentContext.tokenTypeSwitch === 'content') {
       keyList.push(`post-reasoning-${agentContext.reasoningTransitionCount}`);
     }
@@ -3257,7 +3351,25 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       'usage_metadata' in finalMessage &&
       finalMessage.usage_metadata != null
     ) {
-      return finalMessage.usage_metadata as Partial<UsageMetadata>;
+      const usage = finalMessage.usage_metadata as Partial<UsageMetadata>;
+      /** Long decode re-prefills each segment for billing, but only the first
+       * prompt describes the conversation context. Cumulative cache details
+       * must not be reused with that smaller input count. */
+      const initial = (
+        finalMessage.response_metadata as {
+          initial_prompt_token_count?: number;
+        }
+      ).initial_prompt_token_count;
+      if (typeof initial === 'number' && Number.isFinite(initial)) {
+        const output = usage.output_tokens ?? 0;
+        return {
+          input_tokens: initial,
+          output_tokens: output,
+          total_tokens: initial + output,
+          output_token_details: usage.output_token_details,
+        };
+      }
+      return usage;
     }
   }
 
@@ -3449,6 +3561,70 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       meta
     );
     return { messages: [] };
+  }
+
+  private async takeQueuedCompaction(
+    boundary: 'model' | 'terminal',
+    agentContext: AgentContext,
+    state: t.AgentSubgraphState,
+    config?: RunnableConfig
+  ): Promise<t.SummarizationNodeInput | undefined> {
+    const claim = this.claimQueuedCompaction;
+    const signal = config?.signal ?? this.signal;
+    const deferred =
+      state.queuedCompactionDeferredCount === undefined
+        ? this.queuedCompactionDeferredCount
+        : state.queuedCompactionDeferredCount;
+    this.queuedCompactionDeferredCount = deferred;
+    if (
+      claim == null ||
+      (this.queuedCompactionClaimed && deferred == null) ||
+      agentContext.summarizeOnly === true ||
+      agentContext.summarizationEnabled !== true ||
+      this.preemptHaltReason != null ||
+      this.preemptIncomplete ||
+      this.outputTruncatedIncomplete ||
+      signal?.aborted === true
+    ) {
+      return;
+    }
+    if (deferred === state.messages.length) return;
+    try {
+      if (deferred == null && !(await claim(boundary, signal))) return;
+    } catch {
+      emitAgentLog(
+        config,
+        'warn',
+        'graph',
+        'Could not read the queued compaction request'
+      );
+      return;
+    }
+    signal?.throwIfAborted();
+    this.queuedCompactionClaimed = true;
+    if (agentContext.tokenCalculationPromise != null)
+      await agentContext.tokenCalculationPromise;
+    const windowMessages = agentContext.getProviderProjectedMessages(
+      state.messages
+    );
+    const split = await resolveSummaryRecencyWindow(
+      agentContext,
+      windowMessages,
+      true
+    );
+    signal?.throwIfAborted();
+    if (split.head.length === 0 || split.tail.length === 0) {
+      this.queuedCompactionDeferredCount = state.messages.length;
+      return;
+    }
+    this.queuedCompactionDeferredCount = null;
+    return {
+      agentId: agentContext.agentId,
+      remainingContextTokens: 0,
+      reason: 'queued',
+      windowMessages,
+      queuedTailStartIndex: split.tailStartIndex,
+    };
   }
 
   createCallModel(agentId = 'default') {
@@ -4099,7 +4275,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                 resolveBedrockPromptCacheTtl(
                   options.promptCacheTtl,
                   options.model
-                )
+                ),
+                {
+                  excludeToolTurns: isNovaModelId(options.model),
+                  maxCachePoints: 2,
+                }
               )
             )
             : candidate;
@@ -4838,12 +5018,26 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                       contextBudget: fallbackContextBudget,
                       forceRawRecount: true,
                     });
+                  /** Restored signed reasoning is bound to the primary model. */
+                  const replaySafeMessages =
+                    agentContext.providerReasoningReplay &&
+                    (fallbackProvider !== agentContext.provider ||
+                      resolveClientOptionsModel(fallbackClientOptions) !==
+                        resolveClientOptionsModel(agentContext.clientOptions))
+                      ? trackProviderMessageOrigins(
+                        fallbackMessages,
+                        stripSignedReasoning(
+                          fallbackMessages,
+                          agentContext.provider
+                        )
+                      )
+                      : fallbackMessages;
                   const source = agentContext.useLegacyContent
                     ? trackProviderMessageOrigins(
-                      fallbackMessages,
-                      formatContentStrings(fallbackMessages)
+                      replaySafeMessages,
+                      formatContentStrings(replaySafeMessages)
                     )
-                    : fallbackMessages;
+                    : replaySafeMessages;
                   const boundedSource = trackProviderMessageOrigins(
                     source,
                     projectToolMessagesForProvider(
@@ -5110,6 +5304,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         }
 
         await handleToolCalls(toolCalls as ToolCall[], metadata, this);
+        await this.dispatchProviderOutputItems(
+          responseMessage as AIMessage,
+          metadata
+        );
       }
 
       /**
@@ -5443,8 +5641,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     return buildRunStepStateAnnotation();
   }
 
-  createAgentNode(agentId: string): t.CompiledAgentWorfklow {
-    const getConfig = (): RunnableConfig | undefined => this.config;
+  createAgentNode(
+    agentId: string,
+    summarizer?: ReturnType<typeof createSummarizeNode>
+  ): t.CompiledAgentWorfklow {
     const agentContext = this.agentContexts.get(agentId);
     if (!agentContext) {
       throw new Error(`Agent context not found for agentId: ${agentId}`);
@@ -5751,6 +5951,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         state.manualSummary.length > 0;
       return {
         ...result,
+        ...(this.claimQueuedCompaction == null
+          ? {}
+          : {
+            queuedCompactionDeferredCount: this.queuedCompactionDeferredCount,
+          }),
         ...(clearsManualSummary ? { manualSummary: '' } : {}),
         runStepState: this.createRunStepResumeState(),
       };
@@ -5832,6 +6037,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         },
         default: () => [],
       }),
+      queuedCompactionApplied: Annotation<boolean | undefined>(),
+      queuedCompactionSummary:
+        Annotation<t.AgentSubgraphState['queuedCompactionSummary']>(),
+      queuedCompactionDeferredCount: Annotation<number | null>(),
       summarizationRequest: Annotation<t.SummarizationNodeInput | undefined>({
         reducer: (
           _: t.SummarizationNodeInput | undefined,
@@ -5847,6 +6056,127 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       handoffState: handoffStateAnnotation(),
     });
 
+    const summarize = summarizer ?? this.createGraphSummarizer(agentContext);
+    const checkpointedCompaction = async (
+      state: t.AgentSubgraphState
+    ): Promise<CheckpointedCompaction> => {
+      const execution = { ran: false };
+      const compact = task(
+        'queued_compaction',
+        async (input: t.AgentSubgraphState) => {
+          execution.ran = true;
+          const result = await this.compactAtBoundary(
+            'model',
+            input,
+            agentContext,
+            summarize,
+            getConfig(),
+            true
+          );
+          return {
+            result,
+            deferred: this.queuedCompactionDeferredCount,
+            nextContentIndex:
+              result == null ? undefined : this.nextContentIndex,
+          };
+        }
+      );
+      for (;;) {
+        const outcome = await compact(state);
+        // A replayed miss is not a claim: check the live queue before calling the model.
+        if (execution.ran || outcome.result != null || outcome.deferred != null)
+          return outcome;
+      }
+    };
+    const restoreSummary = (
+      summary: t.AgentSubgraphState['queuedCompactionSummary']
+    ): void => {
+      if (summary == null || this.queuedCompactionSummaryRestored) return;
+      this.queuedCompactionClaimed = true;
+      this.queuedCompactionSummaryRestored = true;
+      if (
+        agentContext.getSummaryText() !== summary.text ||
+        !agentContext.hasPendingCompactionSummary()
+      ) {
+        agentContext.setSummary(summary.text, summary.tokenCount, {
+          precedesMessages: summary.precedesMessages,
+        });
+        agentContext.rebuildTokenMapAfterSummarization({});
+        if (summary.retainedMessageCount != null) {
+          agentContext.markSummarizationTriggered(summary.retainedMessageCount);
+        }
+      }
+    };
+    const invokeModel = async (
+      state: t.AgentSubgraphState,
+      config?: RunnableConfig
+    ): Promise<Partial<t.AgentSubgraphState>> => {
+      if (this.claimQueuedCompaction == null) return callModel(state, config);
+      restoreSummary(state.queuedCompactionSummary);
+      let compacted;
+      if (
+        this.hasCompiledCheckpointer &&
+        state.queuedCompactionSummary == null
+      ) {
+        /** Pregel saves the task result even when its enclosing answer call fails. */
+        const { result, deferred, nextContentIndex } =
+          await checkpointedCompaction(state);
+        if (nextContentIndex != null) {
+          this.nextContentIndex = Math.max(
+            this.nextContentIndex,
+            nextContentIndex
+          );
+        }
+        this.queuedCompactionDeferredCount = deferred;
+        if (result != null || deferred != null)
+          this.queuedCompactionClaimed = true;
+        compacted = result;
+      } else {
+        compacted = await this.compactAtBoundary(
+          'model',
+          state,
+          agentContext,
+          summarize,
+          config
+        );
+      }
+      if (compacted?.messages == null) return callModel(state, config);
+      restoreSummary(compacted.queuedCompactionSummary);
+
+      const messages = compacted.messages.slice(1);
+      agentContext.invalidateProviderProjectionForMessageUpdates(
+        compacted.messages
+      );
+      const result = await callModel({ ...state, messages }, config);
+      return {
+        ...compacted,
+        ...result,
+        messages:
+          result.messages == null
+            ? compacted.messages
+            : [
+              compacted.messages[0],
+              ...messagesStateReducer(messages, result.messages),
+            ],
+      };
+    };
+    return new StateGraph(StateAnnotation)
+      .addNode(agentNode, (state, config) =>
+        invokeWithRunStepState(state, config, () => invokeModel(state, config))
+      )
+      .addNode(toolNode, callTools)
+      .addNode(summarizeNode, summarize)
+      .addEdge(START, agentNode)
+      .addConditionalEdges(agentNode, routeMessage)
+      .addEdge(summarizeNode, agentNode)
+      .addEdge(toolNode, agentContext.toolEnd ? END : agentNode)
+      .compile({ name: STANDARD_GRAPH_RUN_NAME });
+  }
+
+  private createGraphSummarizer(
+    agentContext: AgentContext
+  ): ReturnType<typeof createSummarizeNode> {
+    const getConfig = (): RunnableConfig | undefined => this.config;
     const readChargeCredits = ():
       | WeakMap<object, Map<string, number>>
       | undefined => this.streamLimitChargeCredits;
@@ -5862,182 +6192,209 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       this.streamLimitChargeCredits = value;
     };
 
-    const workflow = new StateGraph(StateAnnotation)
-      .addNode(agentNode, (state, config) =>
-        invokeWithRunStepState(state, config, () => callModel(state, config))
-      )
-      .addNode(toolNode, callTools)
-      .addNode(
-        summarizeNode,
-        createSummarizeNode({
-          agentContext,
-          graph: {
-            contentData: this.contentData,
-            contentIndexMap: this.contentIndexMap,
-            get config() {
-              return getConfig();
-            },
-            runId: this.runId,
-            resolveAttachment: this.resolveAttachment,
-            isMultiAgent: this.isMultiAgentGraph(),
-            getSubagentExecutionContext: () => this.subagentExecutionContext,
-            hookRegistry: this.hookRegistry,
-            getToolsForBinding: (
-              provider: t.ProviderName,
-              clientOptions: t.ClientOptions | undefined
-            ): t.GraphTools | undefined =>
-              this.getPreparedToolsForBinding(
-                agentContext,
-                provider,
-                clientOptions
-              ),
-            /**
-             * Live references (both maps are cleared in place, never
-             * replaced), so summarization streams share the run's event
-             * budget accounting under their own generation key.
-             */
-            streamLimits: this.streamLimits,
-            streamDeltaEventCounts: this.streamDeltaEventCounts,
-            streamedToolCallArgTallies: this.streamedToolCallArgTallies,
-            /** Accessor pair, not a value copy: unlike the two maps above,
-             * the credit map is REPLACED by graph resets rather than cleared
-             * in place, and the guards' lazy `??=` must install onto the
-             * graph — a copy held here would survive resets and grow one
-             * attempt-stamped entry per compaction for a retained reused
-             * chunk object. */
-            get streamLimitChargeCredits() {
-              return readChargeCredits();
-            },
-            set streamLimitChargeCredits(
-              value: WeakMap<object, Map<string, number>> | undefined
-            ) {
-              writeChargeCredits(value);
-            },
-            /** Live epoch, so summary tallies are creation-tagged and the
-             * resetValues grace sweep treats them like model-attempt
-             * entries. */
-            get breakerEpoch(): number {
-              return readBreakerEpoch();
-            },
-            /** Accessor pair like the charge credits: summary attempts
-             * lease their generations on the GRAPH's active set, and the
-             * lazy `??=` in the lease helper must install there. */
-            get activeStreamLimitGenerations(): Set<string> | undefined {
-              return readActiveGenerations();
-            },
-            set activeStreamLimitGenerations(value: Set<string> | undefined) {
-              writeActiveGenerations(value);
-            },
-            /** Read per attempt: a sibling branch tripping the run breaker
-             * must also cancel in-flight summarization model calls. */
-            getBreakerSignal: (): AbortSignal => this.breakerAbort.signal,
-            /** The node captures this at entry so its own chunk handler's
-             * breach trips the run that STARTED the summarization, not a
-             * controller installed by a later reset. */
-            getBreakerController: (): AbortController => this.breakerAbort,
-            /** Captured at node entry and stamped into the summary attempt
-             * metadata, so the wire consumer epoch-gates old-run summary
-             * chunks exactly like model-attempt chunks. */
-            getBreakerEpoch: (): number => this.breakerEpoch,
-            dispatchRunStep: async (runStep, nodeConfig) => {
-              const resolvedConfig = nodeConfig ?? this.config;
-              if (runStep.agentId != null) {
-                const groupId = this.resolveParallelGroupId(
-                  runStep.agentId,
-                  resolvedConfig?.metadata
-                );
-                if (groupId != null) {
-                  runStep.groupId = groupId;
-                }
-              }
-              runStep.status ??= 'in_progress';
-              await this.trackDispatchedRunStep(
+    return createSummarizeNode({
+      agentContext,
+      graph: {
+        contentData: this.contentData,
+        contentIndexMap: this.contentIndexMap,
+        get config() {
+          return getConfig();
+        },
+        runId: this.runId,
+        resolveAttachment: this.resolveAttachment,
+        isMultiAgent: this.isMultiAgentGraph(),
+        getSubagentExecutionContext: () => this.subagentExecutionContext,
+        hookRegistry: this.hookRegistry,
+        getToolsForBinding: (
+          provider: t.ProviderName,
+          clientOptions: t.ClientOptions | undefined
+        ): t.GraphTools | undefined =>
+          this.getPreparedToolsForBinding(
+            agentContext,
+            provider,
+            clientOptions
+          ),
+        /**
+         * Live references (both maps are cleared in place, never
+         * replaced), so summarization streams share the run's event
+         * budget accounting under their own generation key.
+         */
+        streamLimits: this.streamLimits,
+        streamDeltaEventCounts: this.streamDeltaEventCounts,
+        streamedToolCallArgTallies: this.streamedToolCallArgTallies,
+        /** Accessor pair, not a value copy: unlike the two maps above,
+         * the credit map is REPLACED by graph resets rather than cleared
+         * in place, and the guards' lazy `??=` must install onto the
+         * graph — a copy held here would survive resets and grow one
+         * attempt-stamped entry per compaction for a retained reused
+         * chunk object. */
+        get streamLimitChargeCredits() {
+          return readChargeCredits();
+        },
+        set streamLimitChargeCredits(
+          value: WeakMap<object, Map<string, number>> | undefined
+        ) {
+          writeChargeCredits(value);
+        },
+        /** Live epoch, so summary tallies are creation-tagged and the
+         * resetValues grace sweep treats them like model-attempt
+         * entries. */
+        get breakerEpoch(): number {
+          return readBreakerEpoch();
+        },
+        /** Accessor pair like the charge credits: summary attempts
+         * lease their generations on the GRAPH's active set, and the
+         * lazy `??=` in the lease helper must install there. */
+        get activeStreamLimitGenerations(): Set<string> | undefined {
+          return readActiveGenerations();
+        },
+        set activeStreamLimitGenerations(value: Set<string> | undefined) {
+          writeActiveGenerations(value);
+        },
+        /** Read per attempt: a sibling branch tripping the run breaker
+         * must also cancel in-flight summarization model calls. */
+        getBreakerSignal: (): AbortSignal => this.breakerAbort.signal,
+        /** The node captures this at entry so its own chunk handler's
+         * breach trips the run that STARTED the summarization, not a
+         * controller installed by a later reset. */
+        getBreakerController: (): AbortController => this.breakerAbort,
+        /** Captured at node entry and stamped into the summary attempt
+         * metadata, so the wire consumer epoch-gates old-run summary
+         * chunks exactly like model-attempt chunks. */
+        getBreakerEpoch: (): number => this.breakerEpoch,
+        dispatchRunStep: async (runStep, nodeConfig) => {
+          const resolvedConfig = nodeConfig ?? this.config;
+          if (runStep.agentId != null) {
+            const groupId = this.resolveParallelGroupId(
+              runStep.agentId,
+              resolvedConfig?.metadata
+            );
+            if (groupId != null) {
+              runStep.groupId = groupId;
+            }
+          }
+          runStep.status ??= 'in_progress';
+          await this.trackDispatchedRunStep(
+            runStep,
+            resolvedConfig?.metadata,
+            false
+          );
+
+          const handler = this.handlerRegistry?.getHandler(
+            GraphEvents.ON_RUN_STEP
+          );
+          if (handler) {
+            await handler.handle(
+              GraphEvents.ON_RUN_STEP,
+              runStep,
+              resolvedConfig?.configurable,
+              this
+            );
+            this.handlerDispatchedStepIds.add(runStep.id);
+          }
+
+          const unmarkHandlerDispatchedEvent = handler
+            ? this.markHandlerDispatchedEvent(
+              GraphEvents.ON_RUN_STEP,
+              runStep.id
+            )
+            : undefined;
+          try {
+            if (resolvedConfig) {
+              await safeDispatchCustomEvent(
+                GraphEvents.ON_RUN_STEP,
                 runStep,
-                resolvedConfig?.metadata,
-                false
+                resolvedConfig
               );
+            }
+          } finally {
+            unmarkHandlerDispatchedEvent?.();
+          }
+        },
+        closeRunStep: async (
+          stepId: string,
+          status: Exclude<t.RunStepStatus, 'in_progress'>,
+          nodeConfig?: RunnableConfig
+        ) => {
+          await this.closeRunStep(stepId, status, {
+            metadata: (nodeConfig ?? this.config)?.metadata,
+          });
+        },
+        dispatchRunStepCompleted: async (
+          stepId: string,
+          result: t.StepCompleted,
+          nodeConfig?: RunnableConfig
+        ) => {
+          const resolvedConfig = nodeConfig ?? this.config;
+          const completedAt = Date.now();
+          const runStep = this.getRunStep(stepId);
+          const handler = this.handlerRegistry?.getHandler(
+            GraphEvents.ON_RUN_STEP_COMPLETED
+          );
+          if (handler) {
+            await handler.handle(
+              GraphEvents.ON_RUN_STEP_COMPLETED,
+              {
+                result: {
+                  ...result,
+                  id: stepId,
+                  index: runStep?.index ?? 0,
+                  completed_at: completedAt,
+                },
+              },
+              resolvedConfig?.configurable,
+              this
+            );
+          }
+          await this.recordStepCompletion(stepId, {
+            metadata: resolvedConfig?.metadata,
+            at: completedAt,
+          });
+        },
+      },
+      generateStepId: (stepKey: string) => this.generateStepId(stepKey),
+    });
+  }
 
-              const handler = this.handlerRegistry?.getHandler(
-                GraphEvents.ON_RUN_STEP
-              );
-              if (handler) {
-                await handler.handle(
-                  GraphEvents.ON_RUN_STEP,
-                  runStep,
-                  resolvedConfig?.configurable,
-                  this
-                );
-                this.handlerDispatchedStepIds.add(runStep.id);
-              }
-
-              const unmarkHandlerDispatchedEvent = handler
-                ? this.markHandlerDispatchedEvent(
-                  GraphEvents.ON_RUN_STEP,
-                  runStep.id
-                )
-                : undefined;
-              try {
-                if (resolvedConfig) {
-                  await safeDispatchCustomEvent(
-                    GraphEvents.ON_RUN_STEP,
-                    runStep,
-                    resolvedConfig
-                  );
-                }
-              } finally {
-                unmarkHandlerDispatchedEvent?.();
-              }
-            },
-            closeRunStep: async (
-              stepId: string,
-              status: Exclude<t.RunStepStatus, 'in_progress'>,
-              nodeConfig?: RunnableConfig
-            ) => {
-              await this.closeRunStep(stepId, status, {
-                metadata: (nodeConfig ?? this.config)?.metadata,
-              });
-            },
-            dispatchRunStepCompleted: async (
-              stepId: string,
-              result: t.StepCompleted,
-              nodeConfig?: RunnableConfig
-            ) => {
-              const resolvedConfig = nodeConfig ?? this.config;
-              const completedAt = Date.now();
-              const runStep = this.getRunStep(stepId);
-              const handler = this.handlerRegistry?.getHandler(
-                GraphEvents.ON_RUN_STEP_COMPLETED
-              );
-              if (handler) {
-                await handler.handle(
-                  GraphEvents.ON_RUN_STEP_COMPLETED,
-                  {
-                    result: {
-                      ...result,
-                      id: stepId,
-                      index: runStep?.index ?? 0,
-                      completed_at: completedAt,
-                    },
-                  },
-                  resolvedConfig?.configurable,
-                  this
-                );
-              }
-              await this.recordStepCompletion(stepId, {
-                metadata: resolvedConfig?.metadata,
-                at: completedAt,
-              });
-            },
-          },
-          generateStepId: (stepKey: string) => this.generateStepId(stepKey),
-        })
-      )
-      .addEdge(START, agentNode)
-      .addConditionalEdges(agentNode, routeMessage)
-      .addEdge(summarizeNode, agentNode)
-      .addEdge(toolNode, agentContext.toolEnd ? END : agentNode);
-
-    return workflow.compile({ name: STANDARD_GRAPH_RUN_NAME });
+  /** A manual request shares the existing node's step budget, but keeps summary event identity. */
+  private async compactAtBoundary(
+    boundary: 'model' | 'terminal',
+    state: t.AgentSubgraphState,
+    agentContext: AgentContext,
+    summarize: ReturnType<typeof createSummarizeNode>,
+    config?: RunnableConfig,
+    replayableTask = false
+  ): Promise<
+    Awaited<ReturnType<ReturnType<typeof createSummarizeNode>>> | undefined
+  > {
+    const request = await this.takeQueuedCompaction(
+      boundary,
+      agentContext,
+      state,
+      config
+    );
+    if (request == null) return;
+    let callbacks = config?.callbacks;
+    if (replayableTask && callbacks != null && !Array.isArray(callbacks)) {
+      /** Nested task dispatch can inherit the same handlers twice. */
+      callbacks = callbacks.copy();
+      callbacks.handlers = [...new Set(callbacks.handlers)];
+      callbacks.inheritableHandlers = [
+        ...new Set(callbacks.inheritableHandlers),
+      ];
+    }
+    return summarize(
+      { messages: state.messages, summarizationRequest: request },
+      {
+        ...config,
+        callbacks,
+        signal: config?.signal ?? this.signal,
+        metadata: {
+          ...config?.metadata,
+          langgraph_node: `${SUMMARIZE}${agentContext.agentId}`,
+        },
+      }
+    );
   }
 
   createWorkflow(): t.CompiledStateWorkflow {
@@ -6048,7 +6405,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     ) {
       throw new ProviderTextProtectionError('unsupported');
     }
-    const agentNode = this.createAgentNode(this.defaultAgentId);
+    const agentContext = this.agentContexts.get(this.defaultAgentId);
+    if (agentContext == null)
+      throw new Error(
+        `Agent context not found for agentId: ${this.defaultAgentId}`
+      );
+    const summarize = this.createGraphSummarizer(agentContext);
+    const agentNode = this.createAgentNode(this.defaultAgentId, summarize);
     const StateAnnotation = Annotation.Root({
       messages: Annotation<BaseMessage[]>({
         reducer: (a, b) => {
@@ -6072,12 +6435,55 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     const compactingAgentNode = async (
       state: t.AgentSubgraphState,
       config?: RunnableConfig
-    ): Promise<Partial<t.AgentSubgraphState>> =>
-      this.propagateManualCompaction(await agentNode.invoke(state, config));
+    ): Promise<Partial<t.AgentSubgraphState>> => {
+      let agentConfig = config;
+      if (
+        this.claimQueuedCompaction != null &&
+        config?.configurable != null &&
+        'checkpoint_id' in config.configurable
+      ) {
+        const { checkpoint_id, ...configurable } = config.configurable;
+        /** LangGraph treats the presence of this key as explicit replay, even when undefined. */
+        if (checkpoint_id === undefined)
+          agentConfig = { ...config, configurable };
+      }
+      let result = await agentNode.invoke(state, agentConfig);
+      if (this.claimQueuedCompaction != null) {
+        const terminal = await this.compactAtBoundary(
+          'terminal',
+          result,
+          agentContext,
+          summarize,
+          config
+        );
+        if (terminal != null) {
+          result = {
+            ...result,
+            ...terminal,
+            messages: terminal.messages?.slice(1) ?? result.messages,
+            runStepState: this.createRunStepResumeState(),
+          };
+        }
+      }
+      if (result.queuedCompactionApplied !== true) {
+        return this.propagateManualCompaction(result);
+      }
+      /** The retained suffix must replace the outer checkpoint's copy too. */
+      const inputTailId = state.messages[this.startIndex - 1]?.id;
+      this.startIndex =
+        inputTailId == null
+          ? 0
+          : result.messages.findIndex((message) => message.id === inputTailId) +
+            1;
+      return {
+        ...result,
+        messages: [createRemoveAllMessage(), ...result.messages],
+      };
+    };
     const workflow = new StateGraph(StateAnnotation)
       .addNode(
         this.defaultAgentId,
-        this.summarizeOnlyAgentId != null
+        this.summarizeOnlyAgentId != null || this.claimQueuedCompaction != null
           ? compactingAgentNode
           : (agentNode as Runnable<
               t.AgentSubgraphState,
@@ -6208,6 +6614,14 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     const runId = this.runId ?? '';
     if (runId) {
       runStep.runId = runId;
+    }
+
+    const roundId =
+      stepDetails.type === StepTypes.TOOL_CALLS && metadata != null
+        ? this.getToolRoundId(metadata, stepId)
+        : undefined;
+    if (roundId != null) {
+      runStep.roundId = roundId;
     }
 
     /**

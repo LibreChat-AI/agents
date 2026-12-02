@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { tool } from '@langchain/core/tools';
 import { MemorySaver } from '@langchain/langgraph';
 import { Runnable } from '@langchain/core/runnables';
 import { describe, expect, it, jest } from '@jest/globals';
@@ -30,7 +32,8 @@ class RecordingModel extends Runnable<BaseMessage[], AIMessageChunk> {
 
   constructor(
     private readonly reply: string,
-    private readonly failure?: Error
+    private readonly failure?: Error,
+    private readonly respond?: (call: number) => AIMessageChunk
   ) {
     super();
   }
@@ -40,7 +43,10 @@ class RecordingModel extends Runnable<BaseMessage[], AIMessageChunk> {
     if (this.failure != null) {
       throw this.failure;
     }
-    return new AIMessageChunk({ content: this.reply });
+    return (
+      this.respond?.(this.calls.length) ??
+      new AIMessageChunk({ content: this.reply })
+    );
   }
 }
 
@@ -82,6 +88,7 @@ interface Harness {
   summarizer: RecordingModel;
   snapshots: t.ContextUsageEvent[];
   completions: t.SummarizeCompleteEvent[];
+  steps: t.RunStep[];
   restore: () => void;
 }
 
@@ -100,11 +107,18 @@ interface HarnessOptions {
   /** Shared across harnesses to replay a checkpointed thread. */
   checkpointer?: MemorySaver;
   hooks?: HookRegistry;
+  claimQueuedCompaction?: t.ClaimQueuedCompaction;
+  agentReply?: (call: number) => AIMessageChunk;
+  throughProviderBinding?: boolean;
+  humanInTheLoop?: t.RunConfig['humanInTheLoop'];
+  tools?: t.GenericTool[];
+  clientDelegatedToolNames?: string[];
 }
 
 async function createHarness(options: HarnessOptions): Promise<Harness> {
   const snapshots: t.ContextUsageEvent[] = [];
   const completions: t.SummarizeCompleteEvent[] = [];
+  const steps: t.RunStep[] = [];
   const withBudget = options.withBudget !== false;
   const llmConfig = {
     provider: Providers.ANTHROPIC,
@@ -147,6 +161,7 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
       : {
         type: 'standard',
         llmConfig,
+        tools: options.tools,
         ...agentFields,
       };
   if (options.checkpointer != null) {
@@ -156,10 +171,21 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
     runId: options.runId,
     graphConfig,
     hooks: options.hooks,
+    humanInTheLoop: options.humanInTheLoop,
+    clientDelegatedToolNames: options.clientDelegatedToolNames,
+    claimQueuedCompaction: options.claimQueuedCompaction,
     returnContent: true,
     skipCleanup: true,
     ...(withBudget ? { tokenCounter } : {}),
     customHandlers: {
+      ...(options.clientDelegatedToolNames && {
+        [GraphEvents.ON_MODEL_RESPONSE]: { handle: (): void => {} },
+      }),
+      [GraphEvents.ON_RUN_STEP]: {
+        handle: (_event: string, data: t.StreamEventData): void => {
+          steps.push(data as t.RunStep);
+        },
+      },
       [GraphEvents.ON_CONTEXT_USAGE]: {
         handle: (_event: string, data: t.StreamEventData): void => {
           snapshots.push(data as t.ContextUsageEvent);
@@ -175,19 +201,32 @@ async function createHarness(options: HarnessOptions): Promise<Harness> {
   if (!run.Graph) {
     throw new Error('Expected graph to be initialized');
   }
-  const agentModel = new RecordingModel('the agent must not answer');
-  run.Graph.overrideModel = agentModel;
+  const agentModel = new RecordingModel(
+    'agent answer',
+    undefined,
+    options.agentReply
+  );
+  if (options.throughProviderBinding !== true)
+    run.Graph.overrideModel = agentModel;
   const summarizer = new RecordingModel(
     'CHECKPOINT: everything so far',
     options.summarizerFailure
   );
-  const spy = jest.spyOn(init, 'initializeModel').mockReturnValue(summarizer);
+  const spy = jest
+    .spyOn(init, 'initializeModel')
+    .mockImplementation((params) =>
+      options.throughProviderBinding === true &&
+      params.disableToolCalling !== true
+        ? agentModel
+        : summarizer
+    );
   return {
     run,
     agentModel,
     summarizer,
     snapshots,
     completions,
+    steps,
     restore: () => spy.mockRestore(),
   };
 }
@@ -581,9 +620,502 @@ describe('summarize-only runs', () => {
 
       expect(harness.agentModel.calls).toHaveLength(1);
       expect(harness.summarizer.calls).toHaveLength(0);
-      expect(content).toEqual([
-        { type: 'text', text: 'the agent must not answer' },
+      expect(content).toEqual([{ type: 'text', text: 'agent answer' }]);
+    } finally {
+      harness.restore();
+    }
+  });
+});
+
+describe('queued manual compaction', () => {
+  const history = (): BaseMessage[] => [
+    ...buildHistory(3),
+    new HumanMessage({ id: 'current-user', content: 'current question' }),
+  ];
+
+  it('finishes the tool batch, compacts once, then continues the same reply', async () => {
+    const order: string[] = [];
+    let queued = false;
+    const inspect = tool(
+      async () => {
+        queued = true;
+        order.push('tool');
+        return 'the tool result';
+      },
+      { name: 'inspect', description: 'Inspect', schema: z.object({}) }
+    );
+    const harness = await createHarness({
+      runId: 'queued-tool',
+      summarizeOnly: false,
+      summarizationConfig: { retainRecent: { turns: 0 } },
+      tools: [inspect],
+      agentReply: (call) => {
+        order.push(`model ${call}`);
+        return call === 1
+          ? new AIMessageChunk({
+            content: '',
+            tool_calls: [{ id: 'call-1', name: 'inspect', args: {} }],
+          })
+          : new AIMessageChunk({ content: 'final reply' });
+      },
+      claimQueuedCompaction: (boundary) => {
+        order.push(boundary);
+        return queued;
+      },
+    });
+    try {
+      await harness.run.processStream({ messages: history() }, streamConfig);
+      expect(order).toEqual(['model', 'model 1', 'tool', 'model', 'model 2']);
+      expect(harness.summarizer.calls).toHaveLength(1);
+      expect(harness.completions[0].summary).toMatchObject({
+        initiatedBy: 'user',
+      });
+      const nextPrompt = harness.agentModel.calls[1];
+      expect(nextPrompt.map((message) => message.content)).toEqual(
+        expect.arrayContaining(['current question', 'the tool result'])
+      );
+      expect(nextPrompt.map((message) => message.content)).not.toContain(
+        'question 0'
+      );
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('compacts at the terminal boundary without asking the answer model again', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(
+      (boundary) => boundary === 'terminal'
+    );
+    const harness = await createHarness({
+      runId: 'queued-terminal',
+      summarizeOnly: false,
+      claimQueuedCompaction: claim,
+    });
+    try {
+      await harness.run.processStream({ messages: history() }, streamConfig);
+      expect(claim.mock.calls.map(([boundary]) => boundary)).toEqual([
+        'model',
+        'terminal',
       ]);
+      expect(harness.agentModel.calls).toHaveLength(1);
+      expect(harness.completions[0].summary?.initiatedBy).toBe('user');
+      expect(harness.run.getRunMessages()?.at(-1)?.content).toBe(
+        'agent answer'
+      );
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('keeps compacted history out of the outer checkpoint', async () => {
+    const checkpointer = new MemorySaver();
+    const harness = await createHarness({
+      runId: 'queued-checkpoint',
+      summarizeOnly: false,
+      checkpointer,
+      claimQueuedCompaction: (boundary) => boundary === 'terminal',
+    });
+    try {
+      await harness.run.processStream({ messages: history() }, streamConfig);
+      const snapshot = await checkpointer.getTuple(streamConfig);
+      const messages = snapshot?.checkpoint.channel_values
+        .messages as BaseMessage[];
+      expect(messages.map((message) => message.content)).toEqual([
+        'question 2',
+        'answer 2',
+        'current question',
+        'agent answer',
+      ]);
+      expect(
+        harness.run.getRunMessages()?.map((message) => message.content)
+      ).toEqual(['agent answer']);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('rechecks a claimed compaction only when later context can make it eligible', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
+    const inspect = tool(async () => 'tool result', {
+      name: 'inspect',
+      description: 'Inspect',
+      schema: z.object({}),
+    });
+    const harness = await createHarness({
+      runId: 'queued-deferred',
+      summarizeOnly: false,
+      claimQueuedCompaction: claim,
+      tools: [inspect],
+      summarizationConfig: { retainRecent: { turns: 2, tokens: 30 } },
+      agentReply: (call) =>
+        call === 1
+          ? new AIMessageChunk({
+            content: '',
+            tool_calls: [{ id: 'call-1', name: 'inspect', args: {} }],
+          })
+          : new AIMessageChunk({ content: 'final reply' }),
+    });
+    try {
+      await harness.run.processStream(
+        {
+          messages: [...buildHistory(1), new HumanMessage('current question')],
+        },
+        streamConfig
+      );
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(harness.summarizer.calls).toHaveLength(1);
+      expect(
+        harness.agentModel.calls[1].map((message) => message.content)
+      ).not.toContain('question 0');
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('keeps deferred compaction across a Stop continuation without a checkpointer', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
+    const hooks = new HookRegistry();
+    hooks.register('Stop', {
+      hooks: [
+        ({ continuationCount }) =>
+          continuationCount === 0
+            ? {
+              decision: 'block',
+              injectedMessages: [{ role: 'user', content: 'follow-up' }],
+            }
+            : {},
+      ],
+    });
+    const harness = await createHarness({
+      runId: 'queued-stop-continuation',
+      summarizeOnly: false,
+      hooks,
+      claimQueuedCompaction: claim,
+      summarizationConfig: { retainRecent: { turns: 2, tokens: 40 } },
+    });
+    try {
+      await harness.run.processStream(
+        {
+          messages: [...buildHistory(1), new HumanMessage('current question')],
+        },
+        streamConfig
+      );
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(harness.agentModel.calls).toHaveLength(2);
+      expect(harness.summarizer.calls).toHaveLength(1);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('does not claim a compaction when the graph delegates tools to its caller', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
+    const harness = await createHarness({
+      runId: 'queued-client-tools',
+      summarizeOnly: false,
+      claimQueuedCompaction: claim,
+      clientDelegatedToolNames: ['host_tool'],
+      agentReply: () =>
+        new AIMessageChunk({
+          content: '',
+          tool_calls: [{ id: 'call-1', name: 'host_tool', args: {} }],
+        }),
+    });
+    try {
+      await harness.run.processStream({ messages: history() }, streamConfig);
+      expect(harness.agentModel.calls).toHaveLength(1);
+      expect(claim).not.toHaveBeenCalled();
+      expect(harness.summarizer.calls).toHaveLength(0);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it.each(['model', 'terminal'] as const)(
+    'keeps a successful reply within its recursion limit when compacting at %s',
+    async (boundary) => {
+      let toolFinished = false;
+      const inspect = tool(
+        async () => {
+          toolFinished = true;
+          return 'tool result';
+        },
+        { name: 'inspect', description: 'Inspect', schema: z.object({}) }
+      );
+      const harness = await createHarness({
+        runId: `queue-at-limit-${boundary}`,
+        summarizeOnly: false,
+        tools: [inspect],
+        claimQueuedCompaction: (entry) => toolFinished && entry === boundary,
+        agentReply: (call) =>
+          call === 1
+            ? new AIMessageChunk({
+              content: '',
+              tool_calls: [{ id: 'call-1', name: 'inspect', args: {} }],
+            })
+            : new AIMessageChunk({ content: 'final reply' }),
+      });
+      try {
+        await harness.run.processStream(
+          { messages: history() },
+          { ...streamConfig, recursionLimit: 4 }
+        );
+        expect(harness.agentModel.calls).toHaveLength(2);
+        expect(harness.completions[0].summary?.initiatedBy).toBe('user');
+        expect(harness.run.getRunMessages()?.at(-1)?.content).toBe(
+          'final reply'
+        );
+      } finally {
+        harness.restore();
+      }
+    }
+  );
+
+  it.each([false, true])(
+    'keeps a committed compaction when retrying an answer (rebuilt: %s)',
+    async (rebuilt) => {
+      const checkpointer = new MemorySaver();
+      const cfg = {
+        ...streamConfig,
+        configurable: { thread_id: `queued-answer-retry-${rebuilt}` },
+      };
+      let accepted = false;
+      let fails = true;
+      const options: HarnessOptions = {
+        runId: `queued-answer-retry-${rebuilt}`,
+        throughProviderBinding: true,
+        summarizeOnly: false,
+        checkpointer,
+        claimQueuedCompaction: () => {
+          if (accepted) return false;
+          accepted = true;
+          return true;
+        },
+        agentReply: () => {
+          if (fails) {
+            fails = false;
+            throw new Error('one answer failure');
+          }
+          return new AIMessageChunk({ content: 'retried answer' });
+        },
+      };
+      const first = await createHarness(options);
+      let resumed = first;
+      try {
+        await expect(
+          first.run.processStream({ messages: history() }, cfg)
+        ).rejects.toThrow('one answer failure');
+        expect(first.completions).toHaveLength(1);
+        if (rebuilt) {
+          first.restore();
+          resumed = await createHarness(options);
+        }
+        await resumed.run.resume([], cfg);
+        const retryPrompt = resumed.agentModel.calls.at(-1) ?? [];
+        expect(retryPrompt.map((message) => message.content)).not.toContain(
+          'question 0'
+        );
+        expect(
+          retryPrompt.some((message) =>
+            JSON.stringify(message.content).includes(
+              'CHECKPOINT: everything so far'
+            )
+          )
+        ).toBe(true);
+        expect(resumed.summarizer.calls).toHaveLength(rebuilt ? 0 : 1);
+        if (rebuilt) {
+          const summaryIndex = first.steps.find(
+            (step) => step.summary != null
+          )?.index;
+          expect(summaryIndex).toBe(0);
+          expect(resumed.steps[0]?.index).toBeGreaterThan(summaryIndex ?? -1);
+        }
+        const checkpoint = await checkpointer.getTuple(cfg);
+        const messages = checkpoint?.checkpoint.channel_values
+          .messages as BaseMessage[];
+        expect(messages.map((message) => message.content)).not.toContain(
+          'question 0'
+        );
+      } finally {
+        resumed.restore();
+      }
+    }
+  );
+
+  it('rechecks an empty queue read when retrying an answer', async () => {
+    const checkpointer = new MemorySaver();
+    const cfg = {
+      ...streamConfig,
+      configurable: { thread_id: 'queue-after-empty-read' },
+    };
+    let requested = false;
+    const claim = jest.fn<t.ClaimQueuedCompaction>((boundary) => {
+      if (boundary !== 'model' || !requested) return false;
+      requested = false;
+      return true;
+    });
+    const options: HarnessOptions = {
+      runId: 'queue-after-empty-read',
+      summarizeOnly: false,
+      checkpointer,
+      throughProviderBinding: true,
+      claimQueuedCompaction: claim,
+    };
+    const first = await createHarness({
+      ...options,
+      agentReply: () => {
+        requested = true;
+        throw new Error('answer failed');
+      },
+    });
+    try {
+      await expect(
+        first.run.processStream({ messages: history() }, cfg)
+      ).rejects.toThrow('answer failed');
+      expect(first.summarizer.calls).toHaveLength(0);
+    } finally {
+      first.restore();
+    }
+    const resumed = await createHarness(options);
+    try {
+      await resumed.run.resume([], cfg);
+      expect(claim.mock.calls.map(([boundary]) => boundary)).toEqual([
+        'model',
+        'model',
+      ]);
+      expect(resumed.summarizer.calls).toHaveLength(1);
+      const prompt = JSON.stringify(
+        resumed.agentModel.calls[0].map((message) => message.content)
+      );
+      expect(prompt).toContain('CHECKPOINT: everything so far');
+      expect(prompt).not.toContain('question 0');
+    } finally {
+      resumed.restore();
+    }
+  });
+
+  it('keeps the compacted prompt after approval on a rebuilt run', async () => {
+    const checkpointer = new MemorySaver();
+    const hooks = new HookRegistry();
+    hooks.register('PreToolUse', { hooks: [() => ({ decision: 'ask' })] });
+    const inspect = jest.fn(async () => 'the approved result');
+    const options: HarnessOptions = {
+      runId: 'queued-before-approval',
+      summarizeOnly: false,
+      checkpointer,
+      hooks,
+      humanInTheLoop: { enabled: true },
+      throughProviderBinding: true,
+      claimQueuedCompaction: jest
+        .fn<t.ClaimQueuedCompaction>()
+        .mockReturnValueOnce(true)
+        .mockReturnValue(false),
+      tools: [
+        tool(inspect, {
+          name: 'inspect',
+          description: 'Inspect',
+          schema: z.object({}),
+        }),
+      ],
+    };
+    const cfg = {
+      ...streamConfig,
+      configurable: { thread_id: 'queued-before-approval', user_id: 'owner' },
+    };
+    const paused = await createHarness({
+      ...options,
+      agentReply: () =>
+        new AIMessageChunk({
+          content: '',
+          tool_calls: [{ id: 'inspect-1', name: 'inspect', args: {} }],
+        }),
+    });
+    try {
+      await paused.run.processStream({ messages: history() }, cfg);
+      expect(paused.run.getInterrupt()?.interruptId).toBeTruthy();
+      expect(paused.summarizer.calls).toHaveLength(1);
+      expect(inspect).not.toHaveBeenCalled();
+    } finally {
+      paused.restore();
+    }
+    const resumed = await createHarness(options);
+    const context = resumed.run.Graph?.agentContexts.get('default');
+    if (context == null) throw new Error('Expected an agent context');
+    const guard = jest.spyOn(context, 'markSummarizationTriggered');
+    try {
+      await resumed.run.resume([{ type: 'approve' }], cfg);
+      // The checkpoint retained one previous exchange and the current question.
+      expect(guard).toHaveBeenCalledWith(3);
+      expect(inspect).toHaveBeenCalledTimes(1);
+      expect(resumed.summarizer.calls).toHaveLength(0);
+      expect(resumed.agentModel.calls).toHaveLength(1);
+      const prompt = JSON.stringify(
+        resumed.agentModel.calls[0].map((message) => message.content)
+      );
+      expect(prompt).toContain('CHECKPOINT: everything so far');
+      expect(prompt).toContain('the approved result');
+      expect(prompt).not.toContain('question 0');
+    } finally {
+      resumed.restore();
+    }
+  });
+
+  it('does not extend the tool loop when nothing is queued', async () => {
+    const toolCalls: number[] = [];
+    for (const queuedCompaction of [false, true]) {
+      let called = 0;
+      const inspect = tool(
+        async () => {
+          called++;
+          return 'inspect result';
+        },
+        { name: 'inspect', description: 'Inspect', schema: z.object({}) }
+      );
+      const harness = await createHarness({
+        runId: `queue-budget-${queuedCompaction}`,
+        summarizeOnly: false,
+        tools: [inspect],
+        claimQueuedCompaction: queuedCompaction ? () => false : undefined,
+        agentReply: (call) =>
+          new AIMessageChunk({
+            content: '',
+            tool_calls: [{ id: `call-${call}`, name: 'inspect', args: {} }],
+          }),
+      });
+      try {
+        await expect(
+          harness.run.processStream(
+            { messages: history() },
+            {
+              ...streamConfig,
+              recursionLimit: 4,
+            }
+          )
+        ).rejects.toThrow(/recursion limit/i);
+        toolCalls.push(called);
+      } finally {
+        harness.restore();
+      }
+    }
+    expect(toolCalls[0]).toBeGreaterThan(0);
+    expect(toolCalls[1]).toBe(toolCalls[0]);
+  });
+
+  it('does not fail the reply when there is nothing to compact', async () => {
+    const claim = jest.fn<t.ClaimQueuedCompaction>(() => true);
+    const harness = await createHarness({
+      runId: 'queued-no-history',
+      summarizeOnly: false,
+      claimQueuedCompaction: claim,
+    });
+    try {
+      await harness.run.processStream(
+        { messages: [new HumanMessage('first question')] },
+        streamConfig
+      );
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(harness.summarizer.calls).toHaveLength(0);
+      expect(harness.agentModel.calls).toHaveLength(1);
     } finally {
       harness.restore();
     }
