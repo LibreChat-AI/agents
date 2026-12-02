@@ -23,6 +23,7 @@ import {
   getBoundedCacheControlledTextToolContent,
   getBoundedSingleTextToolContent,
   getComputerCallOutputScreenshot,
+  getToolContentImageUrl,
   hasComputerCallOutputMarker,
   isComputerCallOutputMessage,
   serializeToolContentBounded,
@@ -42,7 +43,10 @@ import {
   stampSyntheticProviderMessage,
 } from './provenance';
 import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
-import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
+import {
+  HARD_MAX_TOOL_RESULT_CHARS,
+  HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
+} from '@/utils/truncation';
 import { isReasoningContentBlock } from './reasoningTypes';
 import { stripAnthropicCacheControl } from './cache';
 import { ContentTypes, Providers } from '@/common';
@@ -530,6 +534,10 @@ interface BoundedContentAccumulator {
   readonly blocks: t.MessageContentComplex[];
   hasContent: boolean;
   remainingChars: number;
+  /** Image URL characters, budgeted apart from `remainingChars`: an image's
+   * context cost follows its pixel size, which the serving payload measure
+   * estimates, not the length of its base64 encoding. */
+  remainingImageChars: number;
 }
 
 function createBoundedContentAccumulator(
@@ -541,7 +549,23 @@ function createBoundedContentAccumulator(
     remainingChars: Number.isFinite(maxChars)
       ? Math.max(0, Math.floor(maxChars))
       : Number.MAX_SAFE_INTEGER,
+    remainingImageChars: HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
   };
+}
+
+/** Appends a well-formed `image_url` block against the image budget. */
+function appendBoundedImageBlock(
+  accumulator: BoundedContentAccumulator,
+  block: unknown
+): boolean {
+  const url = getToolContentImageUrl(block);
+  if (url == null || url.length > accumulator.remainingImageChars) {
+    return false;
+  }
+  accumulator.blocks.push(block as t.MessageContentComplex);
+  accumulator.hasContent = true;
+  accumulator.remainingImageChars -= url.length;
+  return true;
 }
 
 /** Appends a segment only when at least one of its provider-visible bytes fits.
@@ -592,7 +616,18 @@ function appendBoundedContentContribution(
   }
   const retainedContentPartIndices = new Set<number>();
   let complete = true;
+  /** Once text cannot fit, later text is dropped, but images still have their
+   *  own budget, so the scan goes on for them instead of stopping. */
+  let textExhausted = false;
   for (let index = 0; index < next.length; index++) {
+    if (appendBoundedImageBlock(accumulator, next[index])) {
+      retainedContentPartIndices.add(index);
+      continue;
+    }
+    if (textExhausted) {
+      complete = false;
+      continue;
+    }
     const projection = appendBoundedContentSegment(accumulator, [next[index]]);
     if (!projection.complete) {
       complete = false;
@@ -600,10 +635,7 @@ function appendBoundedContentContribution(
     if (!projection.contributed) {
       const separatorChars = accumulator.hasContent ? 1 : 0;
       if (accumulator.remainingChars <= separatorChars) {
-        if (index < next.length - 1) {
-          complete = false;
-        }
-        break;
+        textExhausted = true;
       }
       continue;
     }
@@ -2088,7 +2120,8 @@ function projectOpenAIToolMessageContentInternal(
   messages: BaseMessage[],
   maxChars: number,
   nativeResponsesProjection: boolean,
-  cacheControlledTextProjection: CacheControlledTextProjection
+  cacheControlledTextProjection: CacheControlledTextProjection,
+  projectAssistant?: (message: AIMessage) => AIMessage
 ): BaseMessage[] {
   const pendingComputerCallIds: string[] = [];
   const seenComputerCallIds = new Set<string>();
@@ -2110,6 +2143,12 @@ function projectOpenAIToolMessageContentInternal(
           projected ??= [...messages];
           projected[i] = replaySafeMessage;
           assistantMessage = replaySafeMessage;
+        }
+        const extraProjected = projectAssistant?.(assistantMessage);
+        if (extraProjected != null && extraProjected !== assistantMessage) {
+          projected ??= [...messages];
+          projected[i] = extraProjected;
+          assistantMessage = extraProjected;
         }
       }
       const parsedComputerCallIds = new Set<string>();
@@ -2296,16 +2335,22 @@ export function projectOpenRouterToolMessageContent(
   );
 }
 
-/** Projects Responses tool content and collapses parsed/raw computer-call mirrors. */
+/**
+ * Projects Responses tool content and collapses parsed/raw computer-call
+ * mirrors. `projectAssistant` rewrites each assistant message in the same
+ * pass, so a caller's own per-message projection costs no second walk.
+ */
 export function projectOpenAIResponsesToolMessageContent(
   messages: BaseMessage[],
-  maxChars = HARD_MAX_TOOL_RESULT_CHARS
+  maxChars = HARD_MAX_TOOL_RESULT_CHARS,
+  projectAssistant?: (message: AIMessage) => AIMessage
 ): BaseMessage[] {
   return projectOpenAIToolMessageContentInternal(
     messages,
     maxChars,
     true,
-    'text'
+    'text',
+    projectAssistant
   );
 }
 

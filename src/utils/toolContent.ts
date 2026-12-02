@@ -1395,6 +1395,66 @@ function hasPotentiallyCallableToJSON(
   return current != null;
 }
 
+const intrinsicGetter = (
+  prototype: object,
+  key: string
+): ((this: unknown) => unknown) | undefined =>
+  Object.getOwnPropertyDescriptor(prototype, key)?.get;
+const NATIVE_VIEW_BUFFER_GETTERS = {
+  typed: {
+    buffer: intrinsicGetter(NATIVE_TYPED_ARRAY_PROTOTYPE, 'buffer'),
+    offset: intrinsicGetter(NATIVE_TYPED_ARRAY_PROTOTYPE, 'byteOffset'),
+  },
+  data: {
+    buffer: intrinsicGetter(DataView.prototype, 'buffer'),
+    offset: intrinsicGetter(DataView.prototype, 'byteOffset'),
+  },
+};
+
+/**
+ * The bytes of a native ArrayBuffer, typed array or DataView, read through the intrinsic getters
+ * so that no user-defined accessor or proxy trap runs. Undefined for anything else.
+ */
+export function readNativeBytes(value: unknown): Uint8Array | undefined {
+  if (value == null || typeof value !== 'object' || isProxy(value)) {
+    return undefined;
+  }
+  const bufferLength = readNativeArrayBufferByteLength(value);
+  if (bufferLength != null) {
+    return isSafeNativeArrayBuffer(value as ArrayBuffer)
+      ? new Uint8Array(value as ArrayBuffer, 0, bufferLength)
+      : undefined;
+  }
+  if (!ArrayBuffer.isView(value)) {
+    return undefined;
+  }
+  const view = readSafeNativeArrayBufferView(
+    value,
+    undefined,
+    undefined,
+    false
+  );
+  if (view == null) {
+    return undefined;
+  }
+  const getters =
+    view.name === 'DataView'
+      ? NATIVE_VIEW_BUFFER_GETTERS.data
+      : NATIVE_VIEW_BUFFER_GETTERS.typed;
+  if (getters.buffer == null || getters.offset == null) {
+    return undefined;
+  }
+  try {
+    return new Uint8Array(
+      getters.buffer.call(value) as ArrayBuffer,
+      getters.offset.call(value) as number,
+      view.byteLength
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 type NativeArrayBufferViewRead = {
   byteLength: number;
   name: string;
@@ -1956,6 +2016,17 @@ export type CompactToolContentResult = {
   originalChars: number;
 };
 
+/** Whether `value` has a control or space character before index `end`. */
+function hasUrlControlChars(value: string, end: number): boolean {
+  for (let i = 0; i < end; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isProviderImageUrl(value: unknown): value is string {
   if (typeof value !== 'string' || value === '') {
     return false;
@@ -1969,26 +2040,26 @@ function isProviderImageUrl(value: unknown): value is string {
   ) {
     return false;
   }
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) {
-      return false;
-    }
-  }
   if (isDataImage) {
     const separator = value.indexOf(',');
     if (
       separator < 0 ||
+      hasUrlControlChars(value, separator) ||
       !value.slice(0, separator).toLowerCase().endsWith(';base64')
     ) {
       return false;
     }
+    /** The base64 alphabet excludes every control and space character, so the
+     *  payload, up to megabytes of it, needs no separate character scan. */
     const payload = value.slice(separator + 1);
     return (
       payload.length > 0 &&
       payload.length % 4 === 0 &&
       /^[a-z0-9+/]+={0,2}$/i.test(payload)
     );
+  }
+  if (hasUrlControlChars(value, value.length)) {
+    return false;
   }
   try {
     const url = new URL(value);
@@ -2281,26 +2352,66 @@ export function getComputerCallOutputScreenshot(
         file_id: validFileId as string,
       };
   }
-  if (
-    type.value === 'image_url' &&
-    !fileId.found &&
-    hasOnlyEnumerableKeys(block, IMAGE_URL_KEYS)
-  ) {
-    if (hasImageUrl) {
-      return { type: 'input_image', image_url: validImageUrl };
-    }
-    if (
-      imageUrl.found &&
-      isRecord(imageUrl.value) &&
-      hasOnlyEnumerableKeys(imageUrl.value, NESTED_IMAGE_URL_KEYS)
-    ) {
-      const url = readOwnEnumerableDataProperty(imageUrl.value, 'url');
-      if (url.found && isProviderImageUrl(url.value)) {
-        return { type: 'input_image', image_url: url.value };
-      }
-    }
+  if (type.value === 'image_url') {
+    const url = readImageUrlBlockUrl(block, type, imageUrl, fileId);
+    return url != null ? { type: 'input_image', image_url: url } : undefined;
   }
   return undefined;
+}
+
+function readImageUrlBlockUrl(
+  block: Record<string, unknown>,
+  type: OwnDataProperty,
+  imageUrl: OwnDataProperty,
+  fileId: OwnDataProperty
+): string | undefined {
+  if (
+    !type.found ||
+    type.value !== 'image_url' ||
+    fileId.found ||
+    !imageUrl.found ||
+    !hasOnlyEnumerableKeys(block, IMAGE_URL_KEYS)
+  ) {
+    return undefined;
+  }
+  if (isProviderImageUrl(imageUrl.value)) {
+    return imageUrl.value;
+  }
+  if (
+    !isRecord(imageUrl.value) ||
+    !hasOnlyEnumerableKeys(imageUrl.value, NESTED_IMAGE_URL_KEYS)
+  ) {
+    return undefined;
+  }
+  const url = readOwnEnumerableDataProperty(imageUrl.value, 'url');
+  return url.found && isProviderImageUrl(url.value) ? url.value : undefined;
+}
+
+/**
+ * Returns the URL of a well-formed `image_url` block (an `http(s)` URL or a
+ * base64 image data URL within the inline image ceiling), reading only own
+ * data properties and never invoking serialization hooks.
+ */
+export function getToolContentImageUrl(block: unknown): string | undefined {
+  try {
+    if (!isRecord(block) || isProxy(block)) {
+      return undefined;
+    }
+    /** Every content block passes through here; settle the type from its own
+     *  data property before walking the block for serialization hooks. */
+    const type = readOwnEnumerableDataProperty(block, 'type');
+    if (type.value !== 'image_url' || hasUnsafeCallableToJSON(block)) {
+      return undefined;
+    }
+    return readImageUrlBlockUrl(
+      block,
+      type,
+      readOwnEnumerableDataProperty(block, 'image_url'),
+      readOwnEnumerableDataProperty(block, 'file_id')
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 /** Returns the provider image URL when a screenshot is URL-backed. */

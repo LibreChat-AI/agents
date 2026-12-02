@@ -292,12 +292,18 @@ export function anthropicResponseToChatMessages(
   };
   const usage = additionalKwargs.usage as AnthropicUsageData | null | undefined;
   const usageMetadata = getAnthropicUsageMetadata(usage);
-  if (messages.length === 1 && messages[0].type === 'text') {
+  const [only] = messages;
+  /** A lone uncited text block collapses to a string; citations need the block kept. */
+  if (
+    messages.length === 1 &&
+    only.type === 'text' &&
+    (only.citations == null || only.citations.length === 0)
+  ) {
     return [
       {
-        text: messages[0].text,
+        text: only.text,
         message: new AIMessage({
-          content: messages[0].text,
+          content: only.text,
           additional_kwargs: additionalKwargs,
           usage_metadata: usageMetadata,
           response_metadata: responseMetadata,
