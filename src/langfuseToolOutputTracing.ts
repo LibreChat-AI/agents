@@ -17,9 +17,11 @@ import {
   resolveToolOutputTracingConfig,
   resolveLangfuseContentRedactionText,
   resolveLangfusePrivacyConfig,
+  suppressesLangfuseContent,
 } from '@/langfuseConfig';
 import {
   getObservationMetadataAttribute,
+  parseMetadataAttributeValue,
   shapeLangfuseSpan,
   shouldDropLangfuseSpan,
 } from '@/langfuseTraceShaping';
@@ -947,6 +949,15 @@ const PRESERVED_TRACE_IDENTITY_KEY_SET = new Set<string>(
   PRESERVED_TRACE_IDENTITY_KEYS
 );
 
+/** A flattened entry holds an identifier only when it decodes to a scalar. */
+function isFlattenedTraceIdentity(value: unknown): boolean {
+  const decoded = parseMetadataAttributeValue(value);
+  return (
+    isTraceIdentityValue(decoded) &&
+    !(typeof decoded === 'string' && /^\s*[{[]/.test(decoded))
+  );
+}
+
 function redactFlattenedMetadata(attributes: Record<string, unknown>): void {
   const prefixes = [
     `${LangfuseOtelSpanAttributes.OBSERVATION_METADATA}.`,
@@ -957,7 +968,10 @@ function redactFlattenedMetadata(attributes: Record<string, unknown>): void {
     if (prefix == null) {
       continue;
     }
-    if (PRESERVED_TRACE_IDENTITY_KEY_SET.has(key.slice(prefix.length))) {
+    if (
+      PRESERVED_TRACE_IDENTITY_KEY_SET.has(key.slice(prefix.length)) &&
+      isFlattenedTraceIdentity(attributes[key])
+    ) {
       continue;
     }
     delete attributes[key];
@@ -986,7 +1000,7 @@ function redactFlattenedMetadata(attributes: Record<string, unknown>): void {
  */
 function redactLangfuseSpanContent(
   span: ReadableSpan,
-  privacy: t.LangfusePrivacyConfig
+  privacy?: t.LangfusePrivacyConfig
 ): void {
   const redactionText = resolveLangfuseContentRedactionText(privacy);
   const attributes = span.attributes;
@@ -1070,7 +1084,7 @@ export function prepareLangfuseSpanForExport(
     redactLangfuseSpanToolOutputs(span, config);
   }
   shapeLangfuseSpan(span);
-  if (privacy?.mode === 'metricsOnly') {
+  if (suppressesLangfuseContent(privacy)) {
     redactLangfuseSpanContent(span, privacy);
   }
 }

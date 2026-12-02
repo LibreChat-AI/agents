@@ -89,7 +89,7 @@ describe('Langfuse span registry', () => {
     );
   });
 
-  it('disables media upload under metricsOnly privacy', () => {
+  it('disables media upload under metricsOnly privacy @scenario:metrics-only-exports-no-content', () => {
     const params = getLangfuseSpanProcessorParams(
       tenantConfig({
         mediaUploadEnabled: true,
@@ -104,7 +104,17 @@ describe('Langfuse span registry', () => {
     expect(params?.mask).toBeUndefined();
   });
 
-  it('leaves content params untouched in full privacy mode', () => {
+  it('disables media upload under a privacy mode it does not recognize @scenario:unrecognized-mode-fails-closed', () => {
+    const params = getLangfuseSpanProcessorParams(
+      tenantConfig({
+        mediaUploadEnabled: true,
+        privacy: { mode: 'redacted' as t.LangfusePrivacyConfig['mode'] },
+      })
+    );
+    expect(params?.mediaUploadEnabled).toBe(false);
+  });
+
+  it('leaves content params untouched in full privacy mode @scenario:full-mode-unchanged', () => {
     const params = getLangfuseSpanProcessorParams(
       tenantConfig({ mediaUploadEnabled: true, privacy: { mode: 'full' } })
     );

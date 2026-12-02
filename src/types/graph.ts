@@ -968,7 +968,8 @@ export type LangfusePrivacyConfig = {
    * `metricsOnly` replaces every exported trace and observation input,
    * output, and metadata value with `redactionText` and disables media
    * upload, while trace structure, timing, model, usage, and status stay
-   * intact. The default `full` mode exports content unchanged.
+   * intact. The default `full` mode exports content unchanged; any other
+   * value is treated as `metricsOnly`.
    */
   mode?: 'full' | 'metricsOnly';
   /** Replacement text used for suppressed content. */

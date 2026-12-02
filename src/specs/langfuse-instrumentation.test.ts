@@ -203,7 +203,7 @@ describe('Langfuse instrumentation', () => {
     );
   });
 
-  it('constructs the span processor with media upload disabled under metricsOnly', async () => {
+  it('constructs the span processor with media upload disabled under metricsOnly @scenario:metrics-only-exports-no-content', async () => {
     const { initializeLangfuseTracing } = await import('@/instrumentation');
     initializeLangfuseTracing({
       publicKey: 'pk-config',

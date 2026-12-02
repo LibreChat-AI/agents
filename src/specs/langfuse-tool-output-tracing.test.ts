@@ -4,7 +4,7 @@ import { AIMessage, ToolMessage, HumanMessage } from '@langchain/core/messages';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { Context } from '@opentelemetry/api';
-import type { TPayload } from '@/types';
+import type { LangfusePrivacyConfig, TPayload } from '@/types';
 import {
   LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
   LANGFUSE_OBSERVATION_METADATA_ARTIFACT_KEY,
@@ -1772,7 +1772,7 @@ describe('Langfuse tool output tracing redaction', () => {
     });
   });
 
-  it('keeps privacy run-level and fails closed on agent overlays', () => {
+  it('keeps privacy run-level and fails closed on agent overlays @scenario:overlay-cannot-set-privacy', () => {
     const credentials = {
       publicKey: 'pk-run',
       secretKey: 'sk-run',
@@ -1801,6 +1801,12 @@ describe('Langfuse tool output tracing redaction', () => {
         privacy: { mode: 'metricsOnly', redactionText: '[agent]' },
       })?.privacy
     ).toBeUndefined();
+    // A mistyped overlay mode counts as metricsOnly, so it fails closed too.
+    expect(
+      resolveLangfuseConfig(credentials, {
+        privacy: { mode: 'redacted' as LangfusePrivacyConfig['mode'] },
+      })
+    ).toMatchObject({ enabled: false });
     // Agent-only configs cannot carry privacy either.
     expect(
       resolveLangfuseConfig(undefined, {

@@ -158,6 +158,17 @@ export function hasToolOutputTracingConfig(
 }
 
 /**
+ * Whether the policy suppresses content. Every mode other than `full` counts,
+ * so a mistyped or future mode cannot silently export what the host meant to
+ * hold back.
+ */
+export function suppressesLangfuseContent(
+  privacy?: t.LangfusePrivacyConfig
+): boolean {
+  return privacy?.mode != null && privacy.mode !== 'full';
+}
+
+/**
  * Resolves the effective privacy policy. Privacy is a run-level deployment
  * policy, not a per-agent knob: shared spans (the root trace, conversation
  * payloads, activity-phase traces, parent generations embedding subagent
@@ -178,8 +189,8 @@ export function hasUnsupportedAgentPrivacy(
   agentLangfuse?: t.LangfuseConfig
 ): boolean {
   return (
-    agentLangfuse?.privacy?.mode === 'metricsOnly' &&
-    runLangfuse?.privacy?.mode !== 'metricsOnly'
+    suppressesLangfuseContent(agentLangfuse?.privacy) &&
+    !suppressesLangfuseContent(runLangfuse?.privacy)
   );
 }
 
@@ -256,7 +267,7 @@ export function resolveLangfuseConfig(
     // No run config exists to carry a run-level policy, so the overlay's
     // privacy cannot be enforced either: strip it, failing closed when it
     // asked for metricsOnly.
-    if (agentLangfuse?.privacy?.mode === 'metricsOnly') {
+    if (suppressesLangfuseContent(agentLangfuse?.privacy)) {
       return { ...agentLangfuse, privacy: undefined, enabled: false };
     }
     return agentLangfuse?.privacy == null

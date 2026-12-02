@@ -81,7 +81,7 @@ describe('Langfuse privacy masking', () => {
     return exporter.exportedSpans[0];
   }
 
-  it('replaces content attributes while keeping operational data', async () => {
+  it('replaces content attributes while keeping operational data @scenario:metrics-only-keeps-operational-data', async () => {
     const span = await exportSpanWithPrivacy(
       { mode: 'metricsOnly', redactionText: '[private]' },
       {
@@ -143,7 +143,7 @@ describe('Langfuse privacy masking', () => {
     ).toBe(JSON.stringify({ input: 120, output: 34 }));
   });
 
-  it('preserves run-correlation identity from masked metadata', async () => {
+  it('preserves run-correlation identity from masked metadata @scenario:metrics-only-keeps-operational-data', async () => {
     const span = await exportSpanWithPrivacy(
       { mode: 'metricsOnly' },
       {
@@ -176,7 +176,7 @@ describe('Langfuse privacy masking', () => {
     ).toBe(JSON.stringify({ messageId: 'run-1' }));
   });
 
-  it('drops identity keys whose values are not scalar identifiers', async () => {
+  it('drops identity keys whose values are not scalar identifiers @scenario:identity-values-must-be-scalar', async () => {
     const span = await exportSpanWithPrivacy(
       { mode: 'metricsOnly' },
       {
@@ -199,7 +199,128 @@ describe('Langfuse privacy masking', () => {
     ).toBe('[CONTENT REDACTED]');
   });
 
-  it('does not preserve identity keys from content attributes', async () => {
+  it('keeps flattened identity entries only when they decode to scalars @scenario:identity-values-must-be-scalar', async () => {
+    const flattened = (key: string): string =>
+      `${LangfuseOtelSpanAttributes.OBSERVATION_METADATA}.${key}`;
+    const span = await exportSpanWithPrivacy(
+      { mode: 'metricsOnly' },
+      {
+        [flattened('messageId')]: JSON.stringify('run-1'),
+        [flattened('parentMessageId')]: 'run-0',
+        [flattened('agentId')]: JSON.stringify({ secret: 'user content' }),
+        [flattened('agentName')]: '[{"secret":"user content"}]',
+        [flattened('responseId')]: '{"secret": unparsable',
+        [flattened('sourceRunId')]: 42,
+        [`${LangfuseOtelSpanAttributes.TRACE_METADATA}.messageId`]:
+          JSON.stringify({ secret: 'user content' }),
+      }
+    );
+
+    expect(span?.attributes[flattened('messageId')]).toBe('"run-1"');
+    expect(span?.attributes[flattened('parentMessageId')]).toBe('run-0');
+    expect(span?.attributes[flattened('sourceRunId')]).toBe(42);
+    expect(span?.attributes[flattened('agentId')]).toBeUndefined();
+    expect(span?.attributes[flattened('agentName')]).toBeUndefined();
+    expect(span?.attributes[flattened('responseId')]).toBeUndefined();
+    expect(
+      span?.attributes[`${LangfuseOtelSpanAttributes.TRACE_METADATA}.messageId`]
+    ).toBeUndefined();
+  });
+
+  it('treats a privacy mode it does not recognize as metricsOnly @scenario:unrecognized-mode-fails-closed', async () => {
+    const span = await exportSpanWithPrivacy(
+      { mode: 'redacted' as t.LangfusePrivacyConfig['mode'] },
+      {
+        [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: 'plain prompt',
+        [LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT]: 'plain completion',
+      },
+      { statusMessage: 'rejected sk-secret' }
+    );
+
+    expect(span?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]).toBe(
+      '[CONTENT REDACTED]'
+    );
+    expect(
+      span?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT]
+    ).toBe('[CONTENT REDACTED]');
+    expect(span?.status.message).toBe('[CONTENT REDACTED]');
+  });
+
+  /**
+   * Every attribute the installed Langfuse SDK defines is either redacted in
+   * metricsOnly or judged operational here. An SDK upgrade that adds an
+   * attribute fails this until the new one is classified, so a content
+   * attribute cannot start exporting unredacted by accident.
+   */
+  describe('SDK attribute classification', () => {
+    const A = LangfuseOtelSpanAttributes;
+    const content = [
+      A.OBSERVATION_INPUT,
+      A.OBSERVATION_OUTPUT,
+      A.TRACE_INPUT,
+      A.TRACE_OUTPUT,
+      A.OBSERVATION_METADATA,
+      A.TRACE_METADATA,
+      A.OBSERVATION_MODEL_PARAMETERS,
+      A.OBSERVATION_STATUS_MESSAGE,
+    ];
+    const operational = [
+      A.TRACE_NAME,
+      A.TRACE_USER_ID,
+      A.TRACE_SESSION_ID,
+      A.TRACE_TAGS,
+      A.TRACE_PUBLIC,
+      A.TRACE_COMPAT_USER_ID,
+      A.TRACE_COMPAT_SESSION_ID,
+      A.OBSERVATION_TYPE,
+      A.OBSERVATION_LEVEL,
+      A.OBSERVATION_SKILLS_AVAILABLE,
+      A.OBSERVATION_COMPLETION_START_TIME,
+      A.OBSERVATION_MODEL,
+      A.OBSERVATION_USAGE_DETAILS,
+      A.OBSERVATION_COST_DETAILS,
+      A.OBSERVATION_PROMPT_NAME,
+      A.OBSERVATION_PROMPT_VERSION,
+      A.ENVIRONMENT,
+      A.RELEASE,
+      A.VERSION,
+      A.AS_ROOT,
+      A.IS_APP_ROOT,
+    ];
+    /** Experiment runs set these on spans the agent runtime never creates. */
+    const notEmitted = Object.values(A).filter((name) =>
+      name.startsWith('langfuse.experiment.')
+    );
+
+    it('classifies every attribute the SDK defines @scenario:sdk-attributes-classified', () => {
+      const classified = new Set<string>([
+        ...content,
+        ...operational,
+        ...notEmitted,
+      ]);
+      const unclassified = Object.values(A).filter(
+        (name) => !classified.has(name)
+      );
+
+      expect(unclassified).toEqual([]);
+    });
+
+    it('replaces every content attribute with the redaction text @scenario:metrics-only-exports-no-content', async () => {
+      const span = await exportSpanWithPrivacy(
+        { mode: 'metricsOnly', redactionText: '[private]' },
+        Object.fromEntries(
+          content.map((name) => [name, JSON.stringify({ secret: name })])
+        )
+      );
+
+      const leaked = content.filter((name) =>
+        String(span?.attributes[name]).includes('secret')
+      );
+      expect(leaked).toEqual([]);
+    });
+  });
+
+  it('does not preserve identity keys from content attributes @scenario:metrics-only-exports-no-content', async () => {
     const span = await exportSpanWithPrivacy(
       { mode: 'metricsOnly' },
       {
@@ -214,7 +335,7 @@ describe('Langfuse privacy masking', () => {
     ).toBe('[CONTENT REDACTED]');
   });
 
-  it('redacts status messages and exception content in metricsOnly', async () => {
+  it('redacts status messages and exception content in metricsOnly @scenario:metrics-only-exports-no-content', async () => {
     const span = await exportSpanWithPrivacy(
       { mode: 'metricsOnly' },
       {
@@ -243,7 +364,7 @@ describe('Langfuse privacy masking', () => {
     );
   });
 
-  it('exports content unchanged in full mode', async () => {
+  it('exports content unchanged in full mode @scenario:full-mode-unchanged', async () => {
     const span = await exportSpanWithPrivacy(
       { mode: 'full' },
       {

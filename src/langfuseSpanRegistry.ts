@@ -5,6 +5,7 @@ import type { Span, SpanContext } from '@opentelemetry/api';
 import type * as t from '@/types';
 import {
   hasLangfuseConfigCredentials,
+  suppressesLangfuseContent,
   hasLangfuseEnvCredentials,
   hasLangfuseEnvConfig,
 } from '@/langfuseConfig';
@@ -155,8 +156,9 @@ export function getLangfuseSpanProcessorParams(
   // processor must not run its media create/upload/patch operations. Content
   // attributes themselves are redacted by the wrapping span processor, which
   // unlike the SDK `mask` callback knows which attribute it is handling.
-  const metricsOnly = langfuse?.privacy?.mode === 'metricsOnly';
-  const mediaUploadEnabled = metricsOnly ? false : langfuse?.mediaUploadEnabled;
+  const mediaUploadEnabled = suppressesLangfuseContent(langfuse?.privacy)
+    ? false
+    : langfuse?.mediaUploadEnabled;
   const contentPolicy = {
     ...(mediaUploadEnabled != null ? { mediaUploadEnabled } : {}),
   };
