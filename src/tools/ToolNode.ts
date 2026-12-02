@@ -151,6 +151,7 @@ import { Constants, GraphEvents, CODE_EXECUTION_TOOLS } from '@/common';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import {
+  canRewriteToolCalls,
   resolveDispatchedCall,
   resolveToolDispatch,
   rewriteDispatchedToolCalls,
@@ -6455,11 +6456,19 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             ),
           })
           : undefined;
-      if (rewrittenDispatches.size > 0 && canPromoteInvalidCalls) {
-        promotedAiMessage = rewriteDispatchedToolCalls(
-          promotedAiMessage ?? aiMessage,
-          rewrittenDispatches
-        );
+      if (rewrittenDispatches.size > 0) {
+        if (canPromoteInvalidCalls && canRewriteToolCalls(aiMessage)) {
+          promotedAiMessage = rewriteDispatchedToolCalls(
+            promotedAiMessage ?? aiMessage,
+            rewrittenDispatches
+          );
+        } else {
+          // The history keeps the direct call, so its result keeps the
+          // target's name, as for a Send.
+          for (const id of rewrittenDispatches.keys()) {
+            this.dispatcherCalls.delete(id);
+          }
+        }
       }
 
       if (this.eventDrivenMode && filteredCalls.length > 0) {

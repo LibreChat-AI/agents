@@ -1,6 +1,10 @@
 import { AIMessage } from '@langchain/core/messages';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type * as t from '@/types';
+import {
+  GEMINI_PARTS,
+  GEMINI_SIGNATURES,
+} from '@/llm/google/utils/signatures';
 import { coerceRecordArgs } from './eagerEventExecution';
 import { allowsToolCaller } from './CallerCapabilities';
 
@@ -217,6 +221,22 @@ function rewriteProviderItems<V>(
   return Array.isArray(value)
     ? (value.map((item) => rewriteProviderItem(item, rewrites)) as V)
     : value;
+}
+
+/**
+ * Whether the assistant message can carry dispatcher calls in place of its
+ * direct calls. Gemini signs its function-call parts: a renamed call no
+ * longer matches the signed part and would be replayed without its
+ * `thoughtSignature`, which Gemini rejects on the next request.
+ */
+export function canRewriteToolCalls(message: AIMessage): boolean {
+  const signatures = message.additional_kwargs[GEMINI_SIGNATURES] as
+    | Record<string, string>
+    | undefined;
+  return (
+    message.additional_kwargs[GEMINI_PARTS] == null &&
+    Object.keys(signatures ?? {}).length === 0
+  );
 }
 
 /**

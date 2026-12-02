@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { tool } from '@langchain/core/tools';
 import { RunnableLambda } from '@langchain/core/runnables';
-import { AIMessage, ToolMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
 import type { StructuredToolInterface } from '@langchain/core/tools';
@@ -10,6 +10,8 @@ import type * as t from '@/types';
 import * as events from '@/utils/events';
 import { GraphEvents } from '@/common';
 import { HookRegistry } from '@/hooks';
+import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
+import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
 import { ToolNode } from '../ToolNode';
 
 const makeTool = (
@@ -500,6 +502,80 @@ describe('call_tool dispatcher', () => {
       },
     ]);
     expect(answer).toMatchObject({ name: 'call_tool', content: 'found' });
+  });
+
+  it('keeps a direct call and its result under the target name when the message cannot be replaced', async () => {
+    const completions: t.ProcessedToolCall[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          (data as t.ToolExecuteBatchRequest).resolve([
+            { toolCallId: 'call_ok', content: 'found', status: 'success' },
+          ]);
+        } else if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completions.push(
+            (data as { result: t.ToolCompleteEvent }).result.tool_call
+          );
+        }
+      });
+    const ai = new AIMessage({
+      id: 'ai_1',
+      content: '',
+      tool_calls: [{ id: 'call_ok', name: 'late_tool', args: { q: 'x' } }],
+    });
+
+    const result = (await createNode().invoke([ai])) as Array<AIMessage | ToolMessage>;
+
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({ name: 'late_tool', content: 'found' });
+    expect(completions).toEqual([
+      expect.objectContaining({ id: 'call_ok', name: 'late_tool' }),
+    ]);
+    expect(completions[0].dispatched).toBeUndefined();
+  });
+
+  it('keeps a Gemini-signed direct call as signed instead of rewriting it', async () => {
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          (data as t.ToolExecuteBatchRequest).resolve([
+            { toolCallId: 'call_ok', content: 'found', status: 'success' },
+          ]);
+        }
+      });
+    const model = 'gemini-3-pro-preview';
+    const ai = new AIMessage({
+      id: 'ai_1',
+      content: '',
+      tool_calls: [
+        { id: 'call_ok', name: 'late_tool', args: { q: 'x' }, type: 'tool_call' },
+      ],
+    });
+    const signedCall = {
+      functionCall: { id: 'call_ok', name: 'late_tool', args: { q: 'x' } },
+      thoughtSignature: 'SIG',
+    };
+    captureGeminiReplayParts(ai, [signedCall], model);
+
+    const result = (await createNode().invoke({ messages: [ai] })) as {
+      messages: Array<AIMessage | ToolMessage>;
+    };
+
+    expect(result.messages).toHaveLength(1);
+    const [answer] = result.messages as [ToolMessage];
+    expect(answer).toMatchObject({ name: 'late_tool', content: 'found' });
+    const request = convertBaseMessagesToContent(
+      [new HumanMessage('hi'), ai, answer],
+      false,
+      false,
+      model
+    );
+    expect(request?.[1].parts[0]).toMatchObject({
+      functionCall: { name: 'late_tool' },
+      thoughtSignature: 'SIG',
+    });
   });
 
   it('refuses a deferred target that canDispatch rejects without running it', async () => {
