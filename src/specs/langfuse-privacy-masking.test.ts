@@ -217,10 +217,20 @@ describe('Langfuse privacy masking', () => {
         [flattened('sourceRunId')]: 42,
         [`${LangfuseOtelSpanAttributes.TRACE_METADATA}.messageId`]:
           JSON.stringify({ secret: 'user content' }),
+        [`${LangfuseOtelSpanAttributes.TRACE_METADATA}.agentName`]:
+          JSON.stringify('[beta] research'),
+        [`${LangfuseOtelSpanAttributes.TRACE_METADATA}.responseId`]:
+          JSON.stringify('{reply}-1'),
       }
     );
 
     expect(span?.attributes[flattened('messageId')]).toBe('"run-1"');
+    expect(
+      span?.attributes[`${LangfuseOtelSpanAttributes.TRACE_METADATA}.agentName`]
+    ).toBe('"[beta] research"');
+    expect(
+      span?.attributes[`${LangfuseOtelSpanAttributes.TRACE_METADATA}.responseId`]
+    ).toBe('"{reply}-1"');
     expect(span?.attributes[flattened('parentMessageId')]).toBe('run-0');
     expect(span?.attributes[flattened('sourceRunId')]).toBe(42);
     expect(span?.attributes[flattened('agentId')]).toBeUndefined();

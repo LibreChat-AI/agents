@@ -42,10 +42,15 @@ const REDACTED_COMPACTION_SEMANTIC_INDEX =
   '<compaction-semantic-index redacted="true" />\n\n';
 
 /**
- * Decodes a metadata attribute value. `@langfuse/tracing` stores each
+ * Returns an observation metadata value. `@langfuse/tracing` stores each
  * metadata value on the span as JSON, strings included.
  */
-export function parseMetadataAttributeValue(value: unknown): unknown {
+export function getObservationMetadataAttribute(
+  attributes: Record<string, unknown>,
+  key: string
+): unknown {
+  const value =
+    attributes[`${LangfuseOtelSpanAttributes.OBSERVATION_METADATA}.${key}`];
   if (typeof value !== 'string') {
     return value;
   }
@@ -54,16 +59,6 @@ export function parseMetadataAttributeValue(value: unknown): unknown {
   } catch {
     return value;
   }
-}
-
-/** Returns an observation metadata value, decoded. */
-export function getObservationMetadataAttribute(
-  attributes: Record<string, unknown>,
-  key: string
-): unknown {
-  return parseMetadataAttributeValue(
-    attributes[`${LangfuseOtelSpanAttributes.OBSERVATION_METADATA}.${key}`]
-  );
 }
 
 type MutableSpan = ReadableSpan & {

@@ -21,7 +21,6 @@ import {
 } from '@/langfuseConfig';
 import {
   getObservationMetadataAttribute,
-  parseMetadataAttributeValue,
   shapeLangfuseSpan,
   shouldDropLangfuseSpan,
 } from '@/langfuseTraceShaping';
@@ -952,13 +951,21 @@ const PRESERVED_TRACE_IDENTITY_KEY_SET = new Set<string>(
   PRESERVED_TRACE_IDENTITY_KEYS
 );
 
-/** A flattened entry holds an identifier only when it decodes to a scalar. */
+/**
+ * A flattened entry holds an identifier only when it decodes to a scalar. A
+ * value that is not JSON at all, such as a raw string from an older writer,
+ * is an identifier unless it opens like an object or array.
+ */
 function isFlattenedTraceIdentity(value: unknown): boolean {
-  const decoded = parseMetadataAttributeValue(value);
-  return (
-    isTraceIdentityValue(decoded) &&
-    !(typeof decoded === 'string' && /^\s*[{[]/.test(decoded))
-  );
+  if (typeof value !== 'string') {
+    return isTraceIdentityValue(value);
+  }
+  const trimmed = value.trim();
+  try {
+    return isTraceIdentityValue(JSON.parse(trimmed));
+  } catch {
+    return !/^[{[]/.test(trimmed);
+  }
 }
 
 function redactFlattenedMetadata(attributes: Record<string, unknown>): void {
