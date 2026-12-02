@@ -75,7 +75,8 @@ const count = (input: Input): { tools: number; total: number } => {
 async function send(
   messages: BaseMessage[],
   mode: 'invoke' | 'stream',
-  tools: GraphTools = [lookup]
+  tools: GraphTools = [lookup],
+  callOptions: Record<string, unknown> = {}
 ): Promise<Input> {
   const client = jest
     .fn()
@@ -89,9 +90,9 @@ async function send(
     _lc_stream_delay: 0,
   }).bindTools(tools as never);
   if (mode === 'invoke') {
-    await chat.invoke(messages);
+    await chat.invoke(messages, callOptions);
   } else {
-    for await (const _chunk of await chat.stream(messages)) {
+    for await (const _chunk of await chat.stream(messages, callOptions)) {
       // drain
     }
   }
@@ -125,6 +126,19 @@ describe.each(['invoke', 'stream'] as const)(
       expect(JSON.stringify([yielded.toolConfig, kept.toolConfig])).not.toContain(
         '__lc_bedrock'
       );
+    });
+
+    it('keeps the limit when the call also asks for cache control', async () => {
+      const cache_control = { type: 'ephemeral', ttl: '1h' };
+      const full = await send([system(true), ...history(3)], mode, [lookup], {
+        cache_control,
+      });
+      const room = await send([system(true), ...history(2)], mode, [lookup], {
+        cache_control,
+      });
+
+      expect(count(full)).toEqual({ tools: 0, total: 4 });
+      expect(count(room)).toEqual({ tools: 1, total: 4 });
     });
 
     it('stays when the system has no point of its own to read the tools back', async () => {

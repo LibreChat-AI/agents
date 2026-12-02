@@ -414,7 +414,9 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
 
   /**
    * The call's options, marked when its tools' cache point gives way to the system one so the
-   * request keeps Bedrock's four. Counts only when a tools point would be sent.
+   * request keeps Bedrock's four. Counts only when a tools point would be sent. A yielding request
+   * already holds four, so `cache_control` is dropped too: it would add the tools point back, or
+   * one on an unmarked last message.
    */
   private fitToolCachePoint<T extends CustomChatBedrockConverseCallOptions>(
     messages: BaseMessage[],
@@ -430,7 +432,10 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
     ) {
       return options;
     }
-    return { ...options, [WITHHOLD_TOOL_CACHE_POINT]: true };
+    const { cache_control: _cacheControl, ...rest } = options as T & {
+      cache_control?: unknown;
+    };
+    return { ...rest, [WITHHOLD_TOOL_CACHE_POINT]: true } as T;
   }
 
   private async *streamWithReasoningRetry(
