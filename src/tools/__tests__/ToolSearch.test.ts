@@ -1707,6 +1707,41 @@ describe('createToolSearch with a dispatcher', () => {
     expect(result.next).toBeUndefined();
     expect(result.call_with).toContain('status "loaded"');
   });
+
+  it('keeps a found code-only tool with code execution, not the dispatcher', async () => {
+    const mixed = new Map([
+      ...registry,
+      [
+        'bulk_export',
+        {
+          name: 'bulk_export',
+          description: 'Export many order rows at once.',
+          parameters: { type: 'object', properties: {} },
+          defer_loading: true,
+          allowed_callers: ['code_execution'],
+        },
+      ],
+    ]);
+    const result = JSON.parse(
+      String(
+        await createToolSearch({
+          mode: 'local',
+          toolRegistry: mixed as never,
+          toolDispatch: 'call_tool',
+        }).invoke({ query: 'order' })
+      )
+    ) as {
+      call_with?: string;
+      tools: Array<{ name: string; parameters?: unknown }>;
+    };
+    const byName = new Map(result.tools.map((entry) => [entry.name, entry]));
+
+    expect(byName.get('lookup_order_mcp_shop')?.parameters).toBeDefined();
+    expect(byName.get('bulk_export')?.parameters).toBeUndefined();
+    expect(result.call_with).toContain(
+      'callable_from: code_execution only run from code execution'
+    );
+  });
 });
 
 describe('tool_search loaded status and already-loaded name hits', () => {

@@ -872,6 +872,9 @@ function findLoadedNameHits(
   return hits;
 }
 
+/** Found tools stay out of the tool list; the model calls them through the dispatcher. */
+type SearchDispatch = { name: string; toolRegistry: t.LCToolRegistry };
+
 /**
  * Formats search results as structured JSON for efficient parsing.
  * @param searchResponse - The parsed search response
@@ -880,9 +883,6 @@ function findLoadedNameHits(
  * carried inside the JSON so the output stays parseable
  * @returns JSON string with search results
  */
-/** Found tools stay out of the tool list; the model calls them through the dispatcher. */
-type SearchDispatch = { name: string; toolRegistry: t.LCToolRegistry };
-
 function formatSearchResults(
   searchResponse: t.ToolSearchResponse,
   nameFormat: t.McpNameFormat = 'full',
@@ -898,11 +898,13 @@ function formatSearchResults(
   const isCodeOnly = (name: string): boolean => codeOnlyTools?.has(name) === true;
   const statusOf = (name: string): 'loaded' | 'already_loaded' =>
     loadedStatusByTool?.get(name) ?? 'loaded';
+  /** Code-only tools are not dispatcher targets: they keep running from code execution. */
+  const isDispatched = (name: string): boolean =>
+    dispatch != null && statusOf(name) === 'loaded' && !isCodeOnly(name);
   /** Found deferred tools stay out of the tool list: `call_with` replaces "call these directly". */
-  const dispatched =
-    dispatch != null &&
-    tool_references.some((ref) => statusOf(ref.tool_name) === 'loaded');
-  const next = tool_references.some((ref) => isCodeOnly(ref.tool_name))
+  const dispatched = tool_references.some((ref) => isDispatched(ref.tool_name));
+  const hasCodeOnly = tool_references.some((ref) => isCodeOnly(ref.tool_name));
+  const next = hasCodeOnly
     ? TOOL_SEARCH_MIXED_GUIDANCE
     : TOOL_SEARCH_NEXT_GUIDANCE;
 
@@ -919,7 +921,7 @@ function formatSearchResults(
         ? { callable_from: 'code_execution' as const }
         : {}),
       ...(dispatch != null &&
-        statusOf(ref.tool_name) === 'loaded' && {
+        isDispatched(ref.tool_name) && {
         parameters: dispatch.toolRegistry.get(ref.tool_name)?.parameters ?? {
           type: 'object',
         },
@@ -929,7 +931,11 @@ function formatSearchResults(
     query: pattern_used,
     ...(notes.length > 0 ? { notes } : {}),
     ...(dispatched && {
-      call_with: `Tools with status "loaded" are not in your tool list. Call one with ${dispatch.name}: "name" is the tool name, "arguments" its arguments as a JSON object string following "parameters".`,
+      call_with: `Tools with status "loaded" are not in your tool list. Call one with ${dispatch.name}: "name" is the tool name, "arguments" its arguments as a JSON object string following "parameters".${
+        hasCodeOnly
+          ? ' Tools marked callable_from: code_execution only run from code execution.'
+          : ''
+      }`,
     }),
   };
 
