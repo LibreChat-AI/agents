@@ -206,8 +206,8 @@ function isEagerExecutionExcludedTool(
   // ToolNode unwraps dispatched calls and refuses disabled tools; a prestart
   // would run them before that happens.
   const toolDef =
-    agentContext?.toolRegistry?.get(name) ??
-    agentContext?.toolDefinitions?.find((def) => def.name === name);
+    agentContext?.toolDefinitions?.find((def) => def.name === name) ??
+    agentContext?.toolRegistry?.get(name);
   const dispatch = (agentContext?.toolDispatch ?? false) !== false;
   if (
     (dispatch && name === TOOL_DISPATCHER_NAME) ||
