@@ -208,8 +208,7 @@ function isEagerExecutionExcludedTool(
   const toolDef =
     agentContext?.toolRegistry?.get(name) ??
     agentContext?.toolDefinitions?.find((def) => def.name === name);
-  const dispatch =
-    agentContext?.toolDispatch != null && agentContext.toolDispatch !== false;
+  const dispatch = (agentContext?.toolDispatch ?? false) !== false;
   if (
     (dispatch && name === TOOL_DISPATCHER_NAME) ||
     toolDef?.disabled != null ||
