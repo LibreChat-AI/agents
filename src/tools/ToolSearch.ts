@@ -902,7 +902,9 @@ function formatSearchResults(
   const isDispatched = (name: string): boolean =>
     dispatch != null && statusOf(name) === 'loaded' && !isCodeOnly(name);
   /** Found deferred tools stay out of the tool list: `call_with` replaces "call these directly". */
-  const dispatched = tool_references.some((ref) => isDispatched(ref.tool_name));
+  const dispatched =
+    dispatch != null &&
+    tool_references.some((ref) => isDispatched(ref.tool_name));
   const hasCodeOnly = tool_references.some((ref) => isCodeOnly(ref.tool_name));
   const next = hasCodeOnly
     ? TOOL_SEARCH_MIXED_GUIDANCE

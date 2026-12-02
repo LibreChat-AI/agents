@@ -5,7 +5,7 @@
  */
 import { describe, it, expect } from '@jest/globals';
 import { webcrypto as nodeWebcrypto } from 'node:crypto';
-import type { ToolMetadata, LCToolRegistry } from '@/types';
+import type { LCTool, ToolMetadata, LCToolRegistry } from '@/types';
 import {
   sanitizeRegex,
   escapeRegexSpecialChars,
@@ -1624,7 +1624,7 @@ describe('tool_search mcp_server filtering', () => {
 });
 
 describe('createToolSearch with a dispatcher', () => {
-  const registry = new Map([
+  const registry = new Map<string, LCTool>([
     [
       'lookup_order_mcp_shop',
       {
@@ -1669,7 +1669,7 @@ describe('createToolSearch with a dispatcher', () => {
   });
 
   it('sends found deferred tools to the dispatcher and keeps an already-loaded hit direct', async () => {
-    const mixed = new Map([
+    const mixed = new Map<string, LCTool>([
       ...registry,
       [
         'order_status',
@@ -1709,7 +1709,7 @@ describe('createToolSearch with a dispatcher', () => {
   });
 
   it('keeps a found code-only tool with code execution, not the dispatcher', async () => {
-    const mixed = new Map([
+    const mixed = new Map<string, LCTool>([
       ...registry,
       [
         'bulk_export',
