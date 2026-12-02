@@ -578,6 +578,68 @@ describe('call_tool dispatcher', () => {
     });
   });
 
+  it('keeps the target resolved_args under dispatched, beside the dispatcher args', async () => {
+    const completions: t.ProcessedToolCall[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completions.push(
+            (data as { result: t.ToolCompleteEvent }).result.tool_call
+          );
+        }
+      });
+    const echo = tool(
+      async (input) => `ran ${(input as { command: string }).command}`,
+      {
+        name: 'echo',
+        description: 'echo',
+        schema: z.object({ command: z.string() }),
+      }
+    ) as StructuredToolInterface;
+    const node = new ToolNode({
+      tools: [echo],
+      toolDefinitions: new Map([['echo', { name: 'echo', defer_loading: true }]]),
+      toolDispatch: true,
+      toolOutputReferences: { enabled: true },
+      toolCallStepIds: new Map([
+        ['c1', 'step_c1'],
+        ['c2', 'step_c2'],
+      ]),
+    });
+    const dispatch = (id: string, command: string): Promise<unknown> =>
+      node.invoke(
+        {
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [
+                {
+                  id,
+                  name: 'call_tool',
+                  args: { name: 'echo', arguments: JSON.stringify({ command }) },
+                },
+              ],
+            }),
+          ],
+        },
+        { configurable: { run_id: 'dispatch-refs' } }
+      );
+
+    await dispatch('c1', 'first');
+    await dispatch('c2', 'echo {{tool0turn0}}');
+
+    const second = completions.find((call) => call.id === 'c2');
+    expect(second).toMatchObject({ name: 'call_tool' });
+    expect(second).not.toHaveProperty('resolved_args');
+    expect(JSON.parse(second?.dispatched?.args as string)).toEqual({
+      command: 'echo {{tool0turn0}}',
+    });
+    expect(JSON.parse(second?.dispatched?.resolved_args as string)).toEqual({
+      command: 'echo ran first',
+    });
+  });
+
   it('refuses a deferred target that canDispatch rejects without running it', async () => {
     const execute = jest
       .spyOn(events, 'safeDispatchCustomEvent')

@@ -1706,14 +1706,20 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
 
   private toModelToolCall(toolCall: t.ProcessedToolCall): t.ProcessedToolCall {
     const call = this.dispatcherCalls.get(toolCall.id);
-    return call == null
-      ? toolCall
-      : {
-        ...toolCall,
-        name: call.name,
-        args: serializeToolContentBounded(call.args, this.maxToolResultChars),
-        dispatched: { name: toolCall.name, args: toolCall.args },
-      };
+    if (call == null) {
+      return toolCall;
+    }
+    const { resolved_args, ...modelCall } = toolCall;
+    return {
+      ...modelCall,
+      name: call.name,
+      args: serializeToolContentBounded(call.args, this.maxToolResultChars),
+      dispatched: {
+        name: toolCall.name,
+        args: toolCall.args,
+        ...(resolved_args != null && { resolved_args }),
+      },
+    };
   }
 
   private toModelMessages(

@@ -241,6 +241,8 @@ export type ToolEndCallback = (
 export type DispatchedToolCall = {
   name: string;
   args: string | Record<string, unknown>;
+  /** The target's `resolved_args` (see `ProcessedToolCall.resolved_args`). */
+  resolved_args?: string;
 };
 
 export type ProcessedToolCall = {
