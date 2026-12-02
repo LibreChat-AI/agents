@@ -27,6 +27,11 @@ import type * as t from '@/types';
 import { INTENT_PROPERTY } from '@/tools/intentArg';
 import { buildCodeApiEndpoint, getCodeBaseURL } from './CodeExecutor';
 import { allowsToolCaller } from './CallerCapabilities';
+import {
+  TOOL_DISPATCHER_NAME,
+  isRefusedDispatchTarget,
+  resolveToolDispatch,
+} from './toolDispatch';
 import { Constants } from '@/common';
 
 config();
@@ -981,7 +986,8 @@ function hasParams(parameters?: t.JsonSchemaType): boolean {
  */
 function getDeferredToolsListing(
   toolRegistry: t.LCToolRegistry | undefined,
-  onlyDeferred: boolean
+  onlyDeferred: boolean,
+  isHidden?: (lcTool: t.LCTool) => boolean
 ): string {
   if (!toolRegistry) {
     return '';
@@ -991,6 +997,9 @@ function getDeferredToolsListing(
 
   for (const lcTool of toolRegistry.values()) {
     if (onlyDeferred && lcTool.defer_loading !== true) {
+      continue;
+    }
+    if (isHidden?.(lcTool) === true) {
       continue;
     }
 
@@ -1135,9 +1144,16 @@ function createToolSearch(
   const baseEndpoint = initParams.baseUrl ?? getCodeBaseURL();
   const EXEC_ENDPOINT = buildCodeApiEndpoint(baseEndpoint, 'exec');
 
+  const toolDispatch = resolveToolDispatch(initParams.toolDispatch);
+  /** Refused by `canDispatch`: still reachable from code execution when the tool allows it. */
+  const isRefused = (lcTool: t.LCTool): boolean =>
+    isRefusedDispatchTarget(lcTool, toolDispatch);
+  const isUnreachable = (lcTool: t.LCTool): boolean =>
+    isRefused(lcTool) && !allowsToolCaller(lcTool, 'code_execution');
   const deferredToolsListing = getDeferredToolsListing(
     initParams.toolRegistry,
-    defaultOnlyDeferred
+    defaultOnlyDeferred,
+    isUnreachable
   );
 
   const toolsListSection =
@@ -1145,9 +1161,9 @@ function createToolSearch(
       ? `
 
 Deferred tools (${
-  initParams.toolDispatch == null
+  toolDispatch === false
     ? 'search to load'
-    : `search, then call with ${initParams.toolDispatch}`
+    : `search, then call with ${TOOL_DISPATCHER_NAME}`
 }; \u2026 = has params, search first):
 ${deferredToolsListing}`
       : '';
@@ -1225,7 +1241,7 @@ ${mcpNote}${toolsListSection}
       /** Deferred tools the model can reach only through code execution. */
       const codeOnlyTools = new Set<string>();
       const describeTool = (lcTool: t.LCTool): t.ToolMetadata => {
-        if (!allowsToolCaller(lcTool, 'direct')) {
+        if (!allowsToolCaller(lcTool, 'direct') || isRefused(lcTool)) {
           codeOnlyTools.add(lcTool.name);
         }
         return {
@@ -1251,6 +1267,9 @@ ${mcpNote}${toolsListSection}
           if (allowsToolCaller(lcTool, 'direct')) {
             loadedCandidates.push(lcTool);
           }
+          continue;
+        }
+        if (isUnreachable(lcTool)) {
           continue;
         }
         searchableCount += 1;
@@ -1425,7 +1444,7 @@ ${mcpNote}${toolsListSection}
           activeServers,
           mcpNameFormat,
           filterNotes,
-          initParams.toolDispatch
+          toolDispatch === false ? undefined : TOOL_DISPATCHER_NAME
         );
 
         return [
@@ -1443,9 +1462,9 @@ ${mcpNote}${toolsListSection}
       }
 
       const dispatch =
-        initParams.toolDispatch == null
+        toolDispatch === false
           ? undefined
-          : { name: initParams.toolDispatch, toolRegistry };
+          : { name: TOOL_DISPATCHER_NAME, toolRegistry };
 
       if (mode === 'local') {
         const searchResponse = performLocalSearch(

@@ -1320,11 +1320,12 @@ export type ToolSearchParams = {
   /** Format for MCP tool names: 'full' (tool_mcp_server) or 'base' (tool only). Default: 'full' */
   mcpNameFormat?: McpNameFormat;
   /**
-   * Dispatcher tool name when the agent uses `toolDispatch`: results carry
-   * full names and parameter schemas and tell the model to call found tools
-   * through the dispatcher.
+   * The agent's `AgentInputs.toolDispatch`. Results then carry full names and
+   * parameter schemas and tell the model to call found tools through the
+   * dispatcher; a deferred tool `canDispatch` rejects is offered only to code
+   * execution when it allows that caller, else not at all.
    */
-  toolDispatch?: string;
+  toolDispatch?: boolean | ToolDispatchOptions;
 };
 
 /** Simplified tool metadata for search purposes */

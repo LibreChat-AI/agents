@@ -90,6 +90,19 @@ function isDispatchable(
   );
 }
 
+/**
+ * A deferred tool the model could call directly that `canDispatch` rejects:
+ * with the dispatcher it is never bound, so the model cannot call it.
+ */
+export function isRefusedDispatchTarget(
+  tool: t.LCTool,
+  dispatch: false | t.ToolDispatchOptions
+): boolean {
+  return (
+    dispatch !== false && isDeferredDirect(tool) && !isDispatchable(tool, dispatch)
+  );
+}
+
 function parseArguments(
   target: string,
   rawArgs: unknown
