@@ -1390,18 +1390,24 @@ export class AgentContext {
             )
           )
           : 1;
+        const stablePoints = stableInstructions !== '' ? 1 : 0;
+        const markers = countMarkedBlocks(
+          body,
+          bedrockCache ? 'cachePoint' : 'cache_control'
+        );
         const room =
-          MAX_PROMPT_CACHE_BREAKPOINTS -
-          toolPoints -
-          (stableInstructions !== '' ? 1 : 0) -
-          countMarkedBlocks(
-            body,
-            bedrockCache ? 'cachePoint' : 'cache_control'
-          );
+          MAX_PROMPT_CACHE_BREAKPOINTS - toolPoints - stablePoints - markers;
         const system = room >= 1 ? systemMessage : buildSystem(false);
-        /** A system message in the history can carry its own checkpoint beside the Graph's two. */
-        if (bedrockCache && room < 0) {
-          body = dropEarliestCachePoints(body, -room);
+        /**
+         * A system message in the history can carry its own checkpoint beside the Graph's two. The
+         * tools' point gives way to the stable one before a message point does (`yieldToolCachePoint`):
+         * the stable point's prefix reads the tools back too.
+         */
+        const excess =
+          stablePoints + markers - MAX_PROMPT_CACHE_BREAKPOINTS +
+          (stablePoints > 0 ? 0 : toolPoints);
+        if (bedrockCache && excess > 0) {
+          body = dropEarliestCachePoints(body, excess);
         }
         return system ? [system, ...body] : body;
       })
