@@ -615,12 +615,95 @@ describe('AgentContext', () => {
           .systemRunnable!.invoke(history);
         const claude = await build().systemRunnable!.invoke(history);
 
-        /** The system message, the end of the history and the latest question. */
-        expect(marked(nova)).toEqual(['system', 'ai', 'human']);
+        /** The system message, the previous turn's point, the end of the history and the latest question. */
+        expect(marked(nova)).toEqual(['system', 'ai', 'ai', 'human']);
         expect(
           JSON.stringify(nova[nova.length - 3].content)
         ).toContain('cachePoint');
         expect(marked(claude)).toEqual(['system', 'ai', 'tool']);
+      });
+    });
+
+    describe('Bedrock moved tail across turns', () => {
+      const build = (model: string, instructions?: string): AgentContext =>
+        createBasicContext({
+          agentConfig: {
+            provider: Providers.BEDROCK,
+            clientOptions: { model, promptCache: true },
+            instructions,
+            additional_instructions: 'Per-turn context',
+          },
+        });
+      /** What the request sends up to a message; a cache point does not change the cached prefix. */
+      const prefix = (messages: BaseMessage[], at: number): string[] =>
+        messages.slice(0, at + 1).map((message) => {
+          const text =
+            typeof message.content === 'string'
+              ? message.content
+              : (message.content as { text?: string }[])
+                .map((block) => block.text ?? '')
+                .join('');
+          const calls = (message as AIMessage).tool_calls ?? [];
+          return `${message.getType()}:${text}:${calls.map((call) => call.id).join()}`;
+        });
+      const marks = (messages: BaseMessage[]): number[] =>
+        messages.flatMap((message, index) =>
+          JSON.stringify(message.content).includes('cachePoint') ? [index] : []
+        );
+      const loop = (turn: number, rounds: number): BaseMessage[] =>
+        Array.from({ length: rounds }, (_, round) => [
+          new AIMessage({
+            content: '',
+            tool_calls: [{ id: `c${turn}_${round}`, name: 'step', args: {} }],
+          }),
+          new ToolMessage({ content: 'Done', tool_call_id: `c${turn}_${round}` }),
+        ]).flat();
+      const previous = (): BaseMessage[] => [
+        new HumanMessage('Q0'),
+        new AIMessage('A0'),
+        new HumanMessage('Q1'),
+        ...loop(1, 12),
+        new AIMessage('A1'),
+        new HumanMessage('Q2'),
+      ];
+      const current = (): BaseMessage[] => [
+        ...previous(),
+        ...loop(2, 12),
+        new AIMessage('A2'),
+        new HumanMessage('Q3'),
+      ];
+
+      it.each([
+        ['Nova', 'us.amazon.nova-lite-v1:0', 'Stable instructions'],
+        ['Claude without instructions', 'anthropic.claude-sonnet-4-5-20250929-v1:0', undefined],
+      ])(
+        'marks the point the previous %s request cached, so it reads that prefix back exactly',
+        async (_label, model, instructions) => {
+          const before = await build(model, instructions).systemRunnable!.invoke(previous());
+          const after = await build(model, instructions).systemRunnable!.invoke(current());
+          /** The newest history point of the previous request, before its moved tail. */
+          const history = marks(before).filter(
+            (index) => index < before.length - 2
+          ).pop()!;
+
+          expect(before[history].getType()).toBe('ai');
+          expect(marks(after)).toContain(history);
+          expect(prefix(after, history)).toEqual(prefix(before, history));
+          /** The newer point writes the history for the next turn; the last one the question. */
+          expect(marks(after)).toContain(after.length - 1);
+          expect(after[after.length - 2].content).toBe('Per-turn context');
+        }
+      );
+
+      it('keeps one history point on the second turn, with nothing cached before it', async () => {
+        const result = await build('us.amazon.nova-lite-v1:0', 'Stable instructions')
+          .systemRunnable!.invoke([
+            new HumanMessage('Q0'),
+            new AIMessage('A0'),
+            new HumanMessage('Q1'),
+          ]);
+
+        expect(marks(result)).toEqual([0, 2, 4]);
       });
     });
 
