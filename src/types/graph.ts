@@ -970,6 +970,12 @@ export type LangfusePrivacyConfig = {
    * upload, while trace structure, timing, model, usage, and status stay
    * intact. The default `full` mode exports content unchanged; any other
    * value is treated as `metricsOnly`.
+   *
+   * The policy masks what runs produce. Run-correlation identity (message,
+   * parent message, agent id and name) is configuration identity and stays,
+   * and host-owned configuration (`tags`, `userId`, `librechatTraceAttributes`)
+   * is exported as configured under every mode, so a host keeps content out
+   * of it.
    */
   mode?: 'full' | 'metricsOnly';
   /** Replacement text used for suppressed content. */

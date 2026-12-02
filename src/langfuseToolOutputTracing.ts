@@ -795,6 +795,8 @@ export function getToolObservationMetadata(
 ): Record<string, string | number | boolean> {
   // This reserved artifact field is for trusted host adapters. Never copy
   // arbitrary tool or model output into it without an explicit allowlist.
+  // Run-correlation identity is written by the SDK alone and survives
+  // `metricsOnly` by key name, so an adapter cannot write those keys.
   const metadata = isRecord(artifact)
     ? artifact[LANGFUSE_OBSERVATION_METADATA_ARTIFACT_KEY]
     : undefined;
@@ -807,6 +809,7 @@ export function getToolObservationMetadata(
   for (const [key, value] of Object.entries(metadata)) {
     if (
       promoted >= MAX_OBSERVATION_METADATA_FIELDS ||
+      PRESERVED_TRACE_IDENTITY_KEY_SET.has(key) ||
       !OBSERVATION_METADATA_KEY_PATTERN.test(key) ||
       !(
         typeof value === 'number' ||

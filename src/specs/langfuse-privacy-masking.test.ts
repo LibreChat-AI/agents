@@ -8,7 +8,11 @@ import type {
 import type { ExportResult } from '@opentelemetry/core';
 import type { Attributes } from '@opentelemetry/api';
 import type * as t from '@/types';
-import { createLangfuseSpanProcessor } from '@/langfuseToolOutputTracing';
+import {
+  getToolObservationMetadata,
+  createLangfuseSpanProcessor,
+  LANGFUSE_OBSERVATION_METADATA_ARTIFACT_KEY,
+} from '@/langfuseToolOutputTracing';
 import { getLangfuseSpanProcessorParams } from '@/langfuseSpanRegistry';
 
 class InMemoryExporter implements SpanExporter {
@@ -318,6 +322,19 @@ describe('Langfuse privacy masking', () => {
       );
       expect(leaked).toEqual([]);
     });
+  });
+
+  it('keeps reserved artifact metadata from writing run identity @scenario:identity-values-must-be-scalar', () => {
+    const artifact = {
+      [LANGFUSE_OBSERVATION_METADATA_ARTIFACT_KEY]: {
+        messageId: 'spoofed-message',
+        responseId: 'private text from a tool',
+        agentName: 'spoofed',
+        query_rows: 3,
+      },
+    };
+
+    expect(getToolObservationMetadata(artifact)).toEqual({ query_rows: 3 });
   });
 
   it('does not preserve identity keys from content attributes @scenario:metrics-only-exports-no-content', async () => {

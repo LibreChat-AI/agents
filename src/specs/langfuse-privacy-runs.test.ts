@@ -69,8 +69,23 @@ const CANARY = {
   reasoning: 'canary-reasoning-9f3a',
   hostOutput: 'canary-host-output-9f3a',
   hostMetadata: 'canary-host-metadata-9f3a',
+  hostIdentity: 'canary-host-identity-9f3a',
   hostAttachment: 'canary-host-attachment-9f3a',
 } as const;
+
+/**
+ * Derived from the real factory so a change to the provider constructor
+ * signature breaks this stub instead of being absorbed by an `any`.
+ */
+type OpenAIModelClass = ReturnType<
+  typeof providers.getChatModelClass<Providers.OPENAI>
+>;
+
+class PrivacyFakeChatModel extends FakeListChatModel {
+  constructor(_config: ConstructorParameters<OpenAIModelClass>[0]) {
+    super({ responses: [`${CANARY.assistant} provider response`] });
+  }
+}
 
 const echoTool = tool(async ({ text }) => `${CANARY.toolOutput}:${text}`, {
   name: 'echo',
@@ -89,8 +104,11 @@ const failingTool = tool(
   }
 );
 
-/** Content the SDK never records, even without privacy: attachments ride the result artifact. */
-const UNTRACED = new Set(['hostAttachment']);
+/**
+ * Content the SDK never records, even without privacy: attachments ride the
+ * result artifact, and reserved artifact metadata cannot use run-identity keys.
+ */
+const UNTRACED = new Set(['hostAttachment', 'hostIdentity']);
 
 type Privacy = t.LangfusePrivacyConfig | undefined;
 
@@ -255,6 +273,7 @@ async function hostToolFlow(privacy: Privacy): Promise<void> {
                     privateAttachment: CANARY.hostAttachment,
                     [LANGFUSE_OBSERVATION_METADATA_ARTIFACT_KEY]: {
                       query_note: CANARY.hostMetadata,
+                      responseId: CANARY.hostIdentity,
                     },
                   },
                 }
@@ -432,13 +451,12 @@ describe('Langfuse privacy across whole runs', () => {
       .spyOn(providers, 'getChatModelClass')
       .mockImplementation(((provider: Providers) => {
         if (provider === Providers.OPENAI) {
-          return class PrivacyFakeChatModel extends FakeListChatModel {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            constructor(_options: any) {
-              super({ responses: [`${CANARY.assistant} provider response`] });
-            }
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          } as any;
+          /**
+           * A fake is not a `ChatOpenAI`, so the class identity cannot be
+           * satisfied structurally; the constructor contract above is what
+           * this harness depends on.
+           */
+          return PrivacyFakeChatModel as unknown as OpenAIModelClass;
         }
         return originalGetChatModelClass(provider);
       }) as typeof providers.getChatModelClass);
