@@ -5,6 +5,7 @@ import type {
   ConverseCommandParams,
 } from '@langchain/aws';
 import type * as Bedrock from '@aws-sdk/client-bedrock-runtime';
+import type { BaseMessage } from '@langchain/core/messages';
 import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/message_inputs';
 import { isNovaModelId } from '@/messages/cache';
 
@@ -85,6 +86,38 @@ export function applyCachePointsToConversePayload(fields: {
   ) {
     tools.push(cacheBlock as unknown as Bedrock.Tool);
   }
+}
+
+/** Bedrock accepts four cache points per request. */
+const MAX_CONVERSE_CACHE_POINTS = 4;
+
+/**
+ * Whether the tools' cache point gives way: with it the request would hold more than Bedrock's
+ * four, and a system message carries one. Bedrock reads tools before the system, so the system
+ * point's prefix reads the tools back as well, while the message points read and write the
+ * conversation. Stops counting once the request is known to be over.
+ */
+export function toolCachePointYields(messages: readonly BaseMessage[]): boolean {
+  let systemPoints = 0;
+  let points = 0;
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (!isConverseCachePoint(block)) {
+        continue;
+      }
+      points++;
+      if (message.getType() === 'system') {
+        systemPoints++;
+      }
+    }
+    if (systemPoints > 0 && points >= MAX_CONVERSE_CACHE_POINTS) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

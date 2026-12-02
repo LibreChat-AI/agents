@@ -51,6 +51,7 @@ import {
 } from '@/messages/cache';
 import {
   applyCachePointsToConversePayload,
+  toolCachePointYields,
   stripUnsupportedConversePrefill,
 } from './cachePoints';
 import {
@@ -178,9 +179,13 @@ export interface CustomChatBedrockConverseInput
 /**
  * Extended call options with serviceTier override support.
  */
+/** Marks a call whose tools' cache point gives way (`toolCachePointYields`). */
+const WITHHOLD_TOOL_CACHE_POINT = Symbol('withholdToolCachePoint');
+
 export interface CustomChatBedrockConverseCallOptions {
   serviceTier?: ServiceTierType;
   guardrailConfig?: CustomGuardrailConfiguration;
+  [WITHHOLD_TOOL_CACHE_POINT]?: true;
 }
 
 export class CustomChatBedrockConverse extends ChatBedrockConverse {
@@ -259,7 +264,7 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
     const baseToolConfig = isBedrockOpenAIModel(this.model)
       ? neutralizeHarmonyToolConfig(baseParams.toolConfig)
       : baseParams.toolConfig;
-    const toolConfig =
+    const cachedToolConfig =
       this.promptCache === true && supportsBedrockToolCache(this.cacheModelId)
         ? insertBedrockToolCachePoint(
           baseToolConfig,
@@ -267,6 +272,16 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
           resolveBedrockPromptCacheTtl(this.promptCacheTtl, this.cacheModelId)
         )
         : baseToolConfig;
+    /** Inserted first all the same: the insert also strips the tools' cache markers. */
+    const toolConfig =
+      options?.[WITHHOLD_TOOL_CACHE_POINT] === true && cachedToolConfig?.tools
+        ? {
+          ...cachedToolConfig,
+          tools: cachedToolConfig.tools.filter(
+            (tool) => !('cachePoint' in tool && tool.cachePoint != null)
+          ),
+        }
+        : cachedToolConfig;
 
     /** Service tier from options or fall back to class-level setting */
     const serviceTierType = options?.serviceTier ?? this.serviceTier;
@@ -284,9 +299,11 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
    */
   override async _generateNonStreaming(
     messages: BaseMessage[],
-    options: this['ParsedCallOptions'] & CustomChatBedrockConverseCallOptions,
+    callOptions: this['ParsedCallOptions'] &
+      CustomChatBedrockConverseCallOptions,
     runManager?: CallbackManagerForLLMRun
   ): Promise<ChatResult> {
+    const options = this.fitToolCachePoint(messages, callOptions);
     if (
       !replaysBedrockReasoning(this.model) ||
       modelDisallowsAssistantPrefill(this.model)
@@ -384,13 +401,36 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
    */
   override _streamResponseChunks(
     messages: BaseMessage[],
-    options: this['ParsedCallOptions'] & CustomChatBedrockConverseCallOptions,
+    callOptions: this['ParsedCallOptions'] &
+      CustomChatBedrockConverseCallOptions,
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
+    const options = this.fitToolCachePoint(messages, callOptions);
     // Without the retry the stream is returned as is: an extra generator layer shifts the smoother's pacing
     return this.retryWithoutReasoningOnRejection === true
       ? this.streamWithReasoningRetry(messages, options, runManager)
       : this.streamConverse(messages, options, runManager);
+  }
+
+  /**
+   * The call's options, marked when its tools' cache point gives way to the system one so the
+   * request keeps Bedrock's four. Counts only when a tools point would be sent.
+   */
+  private fitToolCachePoint<T extends CustomChatBedrockConverseCallOptions>(
+    messages: BaseMessage[],
+    options: T
+  ): T {
+    const tools = (options as { tools?: unknown[] }).tools;
+    if (
+      this.promptCache !== true ||
+      tools == null ||
+      tools.length === 0 ||
+      !supportsBedrockToolCache(this.cacheModelId) ||
+      !toolCachePointYields(messages)
+    ) {
+      return options;
+    }
+    return { ...options, [WITHHOLD_TOOL_CACHE_POINT]: true };
   }
 
   private async *streamWithReasoningRetry(

@@ -509,8 +509,9 @@ describe('AgentContext', () => {
 
         const result = await build().systemRunnable!.invoke(history);
 
-        /** The system cache point, the end of the history and the latest message. */
-        expect(cachePoints(result)).toBe(3);
+        /** The system cache point, the previous turn's point, the end of the history and the
+         *  latest message; the tools' point gives way when the request is built. */
+        expect(cachePoints(result)).toBe(4);
         expect(JSON.stringify(result[3].content)).not.toContain('cachePoint');
       });
 
@@ -539,7 +540,7 @@ describe('AgentContext', () => {
 
         const result = await build().systemRunnable!.invoke(history);
 
-        expect(cachePoints(result)).toBe(3);
+        expect(cachePoints(result)).toBe(4);
         /** Unmarked older messages pass through as they are. */
         expect(result[2]).toBe(history[1]);
         expect(result[10]).toBe(history[9]);
@@ -570,8 +571,8 @@ describe('AgentContext', () => {
 
         const result = await ctx.systemRunnable!.invoke(marked);
 
-        /** The tools take the fourth one when the request is built. */
-        expect(cachePoints(result)).toBe(3);
+        /** The tools' point gives way to these four when the request is built. */
+        expect(cachePoints(result)).toBe(4);
         expect(JSON.stringify(result[result.length - 1].content)).toContain(
           'cachePoint'
         );
@@ -587,7 +588,7 @@ describe('AgentContext', () => {
 
         const result = await build().systemRunnable!.invoke(history);
 
-        expect(cachePoints(result)).toBe(3);
+        expect(cachePoints(result)).toBe(4);
         const anchored = result.findIndex((message) =>
           JSON.stringify(message.content).includes('A19"},{"cachePoint')
         );
@@ -620,7 +621,7 @@ describe('AgentContext', () => {
         expect(
           JSON.stringify(nova[nova.length - 3].content)
         ).toContain('cachePoint');
-        expect(marked(claude)).toEqual(['system', 'ai', 'tool']);
+        expect(marked(claude)).toEqual(['system', 'ai', 'ai', 'tool']);
       });
     });
 
