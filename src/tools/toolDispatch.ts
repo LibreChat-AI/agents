@@ -1,10 +1,7 @@
 import { AIMessage } from '@langchain/core/messages';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type * as t from '@/types';
-import {
-  GEMINI_PARTS,
-  GEMINI_SIGNATURES,
-} from '@/llm/google/utils/signatures';
+import { GEMINI_PARTS, GEMINI_SIGNATURES } from '@/llm/google/utils/signatures';
 import { coerceRecordArgs } from './eagerEventExecution';
 import { allowsToolCaller } from './CallerCapabilities';
 
@@ -99,7 +96,9 @@ export function isRefusedDispatchTarget(
   dispatch: false | t.ToolDispatchOptions
 ): boolean {
   return (
-    dispatch !== false && isDeferredDirect(tool) && !isDispatchable(tool, dispatch)
+    dispatch !== false &&
+    isDeferredDirect(tool) &&
+    !isDispatchable(tool, dispatch)
   );
 }
 
@@ -163,7 +162,11 @@ export function resolveDispatchedCall(
     typeof target === 'string' && target !== TOOL_DISPATCHER_NAME
       ? getDefinition(target)
       : undefined;
-  if (typeof target !== 'string' || tool == null || !isDispatchable(tool, dispatch)) {
+  if (
+    typeof target !== 'string' ||
+    tool == null ||
+    !isDispatchable(tool, dispatch)
+  ) {
     return {
       error: `Tool ${JSON.stringify(target)} is not available through ${TOOL_DISPATCHER_NAME}.`,
     };
@@ -238,9 +241,10 @@ function rewriteProviderItems<V>(
 
 /**
  * Whether the assistant message can carry dispatcher calls in place of its
- * direct calls. Gemini signs its function-call parts: a renamed call no
- * longer matches the signed part and would be replayed without its
- * `thoughtSignature`, which Gemini rejects on the next request.
+ * direct calls. Messages with Gemini replay parts or signatures keep their
+ * calls: a renamed call no longer matches its stored part and would be
+ * replayed without its `thoughtSignature`, which Gemini rejects on the next
+ * request.
  */
 export function canRewriteToolCalls(message: AIMessage): boolean {
   const signatures = message.additional_kwargs[GEMINI_SIGNATURES] as
