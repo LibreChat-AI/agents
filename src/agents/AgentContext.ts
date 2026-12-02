@@ -1476,16 +1476,38 @@ export class AgentContext {
       const bedrockTtl = this.getBedrockPromptCacheTtl();
       /** Nova rejects a cache point on a tool result or a tool call. */
       const options = { excludeToolTurns: isNovaModelId(this.getBedrockModel()) };
-      return [
-        ...stripBedrockCacheControl(stablePrefix.slice(0, 1)),
-        ...addBedrockTailWithinWindow(
-          stablePrefix.slice(1),
+      /**
+       * The previous turn's moved tail sat before its question, so the prefix it cached ends
+       * where its history ended. Marking that point again reads it back exactly: Nova has no
+       * lookback, and Claude's reaches only 20 blocks behind the newer point.
+       */
+      const split = this.getPromptCacheDynamicTailIndex(stablePrefix, undefined);
+      const anchored = split > 1 && split < stablePrefix.length;
+      const body = [...stripBedrockCacheControl(stablePrefix.slice(0, 1))];
+      const append = (messages: BaseMessage[]): void => {
+        for (const message of messages) {
+          body.push(message);
+        }
+      };
+      append(
+        addBedrockTailWithinWindow(
+          stablePrefix.slice(1, anchored ? split : undefined),
           bedrockTtl,
           options
-        ),
-        ...tail,
-        ...addBedrockTailCacheControl(trailingMessages, bedrockTtl, options),
-      ];
+        )
+      );
+      if (anchored) {
+        append(
+          addBedrockTailCacheControl(
+            stablePrefix.slice(split),
+            bedrockTtl,
+            options
+          )
+        );
+      }
+      append(tail);
+      append(addBedrockTailCacheControl(trailingMessages, bedrockTtl, options));
+      return body;
     }
     const ttl = this.getPromptCacheTtl(promptCacheProvider);
     const cacheablePrefix = this.addStablePromptCacheMarkers(stablePrefix, ttl);
