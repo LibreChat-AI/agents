@@ -1286,3 +1286,62 @@ describe('cross-run hydration through ToolNode + attemptInvoke', () => {
     expect(hydrated[3].content).toBe('run-2-output');
   });
 });
+
+describe('tryFallbackProviders tool binding', () => {
+  it('binds the tools getToolsForFallback prepares for each fallback', async () => {
+    const initCalls: Array<{
+      provider: string;
+      clientOptions?: unknown;
+      tools?: unknown;
+    }> = [];
+    const model: StubModel = {
+      invoke: jest.fn(
+        async (): Promise<AIMessage> => new AIMessage({ content: 'ok' })
+      ),
+    };
+    jest.doMock('@/llm/init', () => ({
+      initializeModel: (params: {
+        provider: string;
+        clientOptions?: unknown;
+        tools?: unknown;
+      }): unknown => {
+        initCalls.push(params);
+        return model;
+      },
+    }));
+    jest.resetModules();
+    const { tryFallbackProviders: freshTry } = (await import(
+      '@/llm/invoke'
+    )) as { tryFallbackProviders: typeof tryFallbackProviders };
+
+    const staleTools = [] as unknown as t.GraphTools;
+    const boundTools = [
+      { type: 'function', function: { name: 'render' } },
+    ] as unknown as t.GraphTools;
+    const getToolsForFallback = jest.fn(
+      (
+        _provider: t.ProviderName,
+        _clientOptions?: t.ClientOptions
+      ): t.GraphTools | undefined => boundTools
+    );
+    const clientOptions = { model: 'claude-fallback-1' };
+
+    await freshTry({
+      fallbacks: [{ provider: Providers.ANTHROPIC, clientOptions }],
+      tools: staleTools,
+      getToolsForFallback,
+      messages: [new HumanMessage('hi')],
+      primaryError: new Error('primary failed'),
+    });
+
+    expect(getToolsForFallback).toHaveBeenCalledWith(
+      Providers.ANTHROPIC,
+      clientOptions
+    );
+    expect(initCalls).toHaveLength(1);
+    expect(initCalls[0].tools).toBe(boundTools);
+
+    jest.dontMock('@/llm/init');
+    jest.resetModules();
+  });
+});
