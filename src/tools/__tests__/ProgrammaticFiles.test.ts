@@ -61,9 +61,10 @@ test('host metadata stays local and is retained on the outer artifact', () => {
   ];
   expect(programmaticWireResults(results)[0]).not.toHaveProperty('mcp_files');
   expect(programmaticWireResults(results)[0].files).toEqual([file]);
-  expect(
-    retainProgrammaticAttachments(['done', {}], results)[1].mcp_files
-  ).toEqual([{ file_id: 'synthetic-file' }]);
+  expect(retainProgrammaticAttachments(['done', {}], results)[1]).toEqual({
+    input_files: [file],
+    mcp_files: [{ file_id: 'synthetic-file' }],
+  });
 });
 
 test('passes cancellation to the nested tool without changing ordinary tool inputs', async () => {

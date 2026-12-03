@@ -690,6 +690,26 @@ function storageSessionIdFromIdentity(
     : undefined;
 }
 
+/** Keeps continuation inputs available even when Code API omits them from outputs. */
+function codeSessionArtifactFiles(
+  artifact: t.CodeExecutionArtifact | undefined
+): t.FileRefs | undefined {
+  if (!artifact?.input_files?.length) return artifact?.files;
+  const inputsByName = new Map(
+    artifact.input_files.map((file) => [file.name, file])
+  );
+  const deleted = new Set(artifact.deleted_files);
+  const filesByName = new Map<string, t.FileRef>(
+    [...inputsByName].filter(([name]) => !deleted.has(name))
+  );
+  for (const file of artifact.files ?? []) {
+    const input = inputsByName.get(file.name);
+    if (file.inherited === true && input != null) continue;
+    filesByName.set(file.name, file);
+  }
+  return [...filesByName.values()];
+}
+
 function updateCodeSession(
   sessions: t.ToolSessionMap,
   sessionKey: string,
@@ -3273,7 +3293,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         this.sessions,
         this.codeSessionKey,
         execSessionId,
-        artifact?.files,
+        codeSessionArtifactFiles(artifact),
         artifact?.deleted_files,
         executionBaselineByRequestId.get(request.id)
       );
@@ -3394,7 +3414,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             this.sessions,
             this.codeSessionKey,
             execSessionId,
-            artifact?.files,
+            codeSessionArtifactFiles(artifact),
             artifact?.deleted_files,
             codeSessionBaselineByCallId?.get(toolCallId)
           );

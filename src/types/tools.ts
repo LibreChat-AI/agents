@@ -1416,6 +1416,8 @@ export type ProgrammaticExecutionResponse = {
  * Artifact returned by the PTC tool
  */
 export type ProgrammaticExecutionArtifact = {
+  /** Owned inputs mounted during programmatic continuation. */
+  input_files?: CodeEnvFile[];
   mcp_files?: object[];
   /** Execution session — see `CodeSessionContext.session_id`. */
   session_id?: string;
@@ -1500,6 +1502,8 @@ export type CodeSessionContext = {
  * Used to extract session context after tool completion.
  */
 export type CodeExecutionArtifact = {
+  /** Owned inputs mounted during programmatic continuation. */
+  input_files?: CodeEnvFile[];
   /** Execution session — see `CodeSessionContext.session_id`. */
   session_id?: string;
   files?: FileRefs;

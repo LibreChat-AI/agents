@@ -917,9 +917,16 @@ export function retainProgrammaticAttachments(
   results: t.PTCToolResult[]
 ): [string, t.ProgrammaticExecutionArtifact] {
   const metadata = results.flatMap((result) => result.mcp_files ?? []);
-  return metadata.length
-    ? [output[0], { ...output[1], mcp_files: metadata }]
-    : output;
+  const inputs = results.flatMap((result) => result.files ?? []);
+  if (metadata.length === 0 && inputs.length === 0) return output;
+  return [
+    output[0],
+    {
+      ...output[1],
+      ...(metadata.length > 0 ? { mcp_files: metadata } : {}),
+      ...(inputs.length > 0 ? { input_files: inputs } : {}),
+    },
+  ];
 }
 
 export function requireContinuationFiles(

@@ -105,6 +105,54 @@ describe('ToolNode code execution session management', () => {
       ]);
     });
 
+    it.each([false, true])(
+      'carries continuation inputs without runner echoes (explicit deletion: %s)',
+      async (deleted) => {
+        const input: t.CodeEnvFile = {
+          id: 'mcp-download',
+          name: 'fixture-15mb.csv',
+          storage_session_id: 'original-storage',
+          resource_id: 'owner',
+          kind: 'user',
+        };
+        const capturedConfigs: Record<string, unknown>[] = [];
+        const sessions: t.ToolSessionMap = new Map();
+        const bash = tool(
+          async () => [
+            'ready',
+            {
+              session_id: 'sandbox-1',
+              files: [],
+              input_files: [input],
+              ...(deleted ? { deleted_files: [input.name] } : {}),
+            },
+          ],
+          {
+            name: Constants.BASH_PROGRAMMATIC_TOOL_CALLING,
+            description: 'Run bash with tools',
+            schema: z.object({}),
+            responseFormat: Constants.CONTENT_AND_ARTIFACT,
+          }
+        );
+        const execute = createMockCodeTool({ capturedConfigs });
+        const toolNode = new ToolNode({ tools: [bash, execute], sessions });
+        await toolNode.invoke({
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [{ id: 'bash', name: bash.name, args: {} }],
+            }),
+          ],
+        });
+        await toolNode.invoke({
+          messages: [createAIMessageWithCodeCall('read')],
+        });
+        expect(capturedConfigs[0]._injected_files).toEqual(
+          deleted ? undefined : [input]
+        );
+      }
+    );
+
     it('injects session ids even when session has no tracked files', async () => {
       const capturedConfigs: Record<string, unknown>[] = [];
       const sessions: t.ToolSessionMap = new Map();
