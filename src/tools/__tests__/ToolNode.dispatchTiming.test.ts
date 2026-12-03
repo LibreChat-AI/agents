@@ -4,6 +4,14 @@ import { RunnableLambda } from '@langchain/core/runnables';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
+import {
+  END,
+  START,
+  Command,
+  StateGraph,
+  MemorySaver,
+  MessagesAnnotation,
+} from '@langchain/langgraph';
 import type { StructuredToolInterface } from '@langchain/core/tools';
 import type { PreToolUseHookOutput } from '@/hooks';
 import type * as t from '@/types';
@@ -798,5 +806,257 @@ describe('call_tool dispatcher', () => {
       status: 'error',
     });
     expect(disabled.messages[0].content).toContain('switched off');
+  });
+
+  describe('hook edits of a dispatched call', () => {
+    /** Collects completions; event-path calls succeed with the args they ran with. */
+    const capture = (): {
+      completions: t.ProcessedToolCall[];
+      requests: t.ToolCallRequest[];
+    } => {
+      const completions: t.ProcessedToolCall[] = [];
+      const requests: t.ToolCallRequest[] = [];
+      jest
+        .spyOn(events, 'safeDispatchCustomEvent')
+        .mockImplementation(async (event, data): Promise<void> => {
+          if (event === GraphEvents.ON_TOOL_EXECUTE) {
+            const batch = data as t.ToolExecuteBatchRequest;
+            requests.push(...batch.toolCalls);
+            batch.resolve(
+              batch.toolCalls.map((call) => ({
+                toolCallId: call.id,
+                content: 'found',
+                status: 'success' as const,
+              }))
+            );
+          } else if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+            completions.push(
+              (data as { result: t.ToolCompleteEvent }).result.tool_call
+            );
+          }
+        });
+      return { completions, requests };
+    };
+
+    const hookNode = (
+      hook: (input: { toolInput: Record<string, unknown> }) => PreToolUseHookOutput,
+      eventDrivenMode = true
+    ): ToolNode => {
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        hooks: [async (input): Promise<PreToolUseHookOutput> => hook(input)],
+      });
+      return new ToolNode({
+        tools: [
+          tool(async (input) => `ran ${(input as { q: string }).q}`, {
+            name: 'late_tool',
+            description: 'late_tool',
+            schema: z.object({ q: z.string() }),
+          }) as StructuredToolInterface,
+        ],
+        eventDrivenMode,
+        toolDefinitions: definitions,
+        toolDispatch: true,
+        hookRegistry: registry,
+        toolCallStepIds: new Map([['call_ok', 'step_ok']]),
+      });
+    };
+
+    it('persists a PreToolUse updatedInput in the dispatcher args', async () => {
+      const { completions, requests } = capture();
+
+      await invoke(
+        hookNode(() => ({ updatedInput: { q: 'safe' } })),
+        'call_ok',
+        { name: 'late_tool', arguments: '{"q":"unsafe"}' }
+      );
+
+      expect(requests[0].args).toEqual({ q: 'safe' });
+      expect(completions[0]).toMatchObject({
+        name: 'call_tool',
+        args: JSON.stringify({ name: 'late_tool', arguments: '{"q":"safe"}' }),
+        dispatched: { name: 'late_tool', args: '{"q":"safe"}' },
+      });
+    });
+
+    it('persists an in-place PreToolUse edit in the dispatcher args', async () => {
+      const { completions, requests } = capture();
+
+      await invoke(
+        hookNode((input) => {
+          input.toolInput.q = 'safe';
+          return {};
+        }),
+        'call_ok',
+        { name: 'late_tool', arguments: '{"q":"unsafe"}' }
+      );
+
+      expect(requests[0].args).toEqual({ q: 'safe' });
+      expect(completions[0]).toMatchObject({
+        args: JSON.stringify({ name: 'late_tool', arguments: '{"q":"safe"}' }),
+      });
+    });
+
+    it('persists a PreToolUse rewrite of a directly run dispatched call', async () => {
+      const { completions } = capture();
+
+      const result = await invoke(
+        hookNode(() => ({ updatedInput: { q: 'safe' } }), false),
+        'call_ok',
+        { name: 'late_tool', arguments: '{"q":"unsafe"}' }
+      );
+
+      expect(result.messages[0].content).toBe('ran safe');
+      expect(completions[0]).toMatchObject({
+        name: 'call_tool',
+        args: JSON.stringify({ name: 'late_tool', arguments: '{"q":"safe"}' }),
+      });
+    });
+
+    it('keeps the dispatcher args as the model wrote them when a hook only looks', async () => {
+      const { completions } = capture();
+      const dispatcherArgs = { name: 'late_tool', arguments: '{ "q": "x" }' };
+
+      await invoke(hookNode(() => ({})), 'call_ok', dispatcherArgs);
+
+      expect(completions[0]).toMatchObject({
+        args: JSON.stringify(dispatcherArgs),
+        dispatched: { name: 'late_tool', args: '{"q":"x"}' },
+      });
+    });
+
+    it('keeps the dispatcher args as the model wrote them when only schema coercion changed the target args', async () => {
+      const { completions, requests } = capture();
+      const node = new ToolNode({
+        tools: [makeTool('count_tool')],
+        eventDrivenMode: true,
+        toolDefinitions: new Map([
+          [
+            'count_tool',
+            {
+              name: 'count_tool',
+              defer_loading: true,
+              parameters: {
+                type: 'object',
+                properties: { n: { type: 'integer' } },
+              },
+            },
+          ],
+        ]),
+        toolDispatch: true,
+        toolCallStepIds: new Map([['call_ok', 'step_ok']]),
+      });
+      const dispatcherArgs = { name: 'count_tool', arguments: '{"n":"5"}' };
+
+      await invoke(node, 'call_ok', dispatcherArgs);
+
+      expect(requests[0].args).toEqual({ n: 5 });
+      expect(completions[0]).toMatchObject({
+        args: JSON.stringify(dispatcherArgs),
+        dispatched: { name: 'count_tool', args: '{"n":5}' },
+      });
+    });
+
+    it.each([true, false])(
+      'persists an approval edit of a checkpoint-resumed dispatched call (event=%s)',
+      async (eventDrivenMode) => {
+        const { completions } = capture();
+        const registry = new HookRegistry();
+        registry.register('PreToolUse', {
+          hooks: [
+            async (): Promise<PreToolUseHookOutput> => ({ decision: 'ask' }),
+          ],
+        });
+        const node = new ToolNode({
+          tools: [makeTool('late_tool')],
+          eventDrivenMode,
+          toolDefinitions: definitions,
+          toolDispatch: true,
+          hookRegistry: registry,
+          humanInTheLoop: { enabled: true },
+          toolCallStepIds: new Map([['call_ok', 'step_ok']]),
+        });
+        const graph = new StateGraph(MessagesAnnotation)
+          .addNode('tools', (state, options) => node.invoke(state, options))
+          .addEdge(START, 'tools')
+          .addEdge('tools', END)
+          .compile({ checkpointer: new MemorySaver() });
+        const options = {
+          configurable: {
+            run_id: 'run',
+            thread_id: `dispatch-edit-${eventDrivenMode}`,
+          },
+        };
+        await graph.invoke(
+          {
+            messages: [
+              new AIMessage({
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'call_ok',
+                    name: 'call_tool',
+                    args: { name: 'late_tool', arguments: '{"q":"unsafe"}' },
+                  },
+                ],
+              }),
+            ],
+          },
+          options
+        );
+        await graph.invoke(
+          new Command({
+            resume: [{ type: 'edit', updatedInput: { q: 'safe' } }],
+          }),
+          options
+        );
+
+        expect(completions.at(-1)).toMatchObject({
+          name: 'call_tool',
+          args: JSON.stringify({ name: 'late_tool', arguments: '{"q":"safe"}' }),
+        });
+      }
+    );
+
+    it('gives PermissionDenied the target and keeps the denied dispatcher call', async () => {
+      const { completions, requests } = capture();
+      const denied: Array<{ toolName: string; toolInput: unknown }> = [];
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        hooks: [
+          async (): Promise<PreToolUseHookOutput> => ({ decision: 'deny' }),
+        ],
+      });
+      registry.register('PermissionDenied', {
+        hooks: [
+          async (input): Promise<Record<string, never>> => {
+            denied.push({ toolName: input.toolName, toolInput: input.toolInput });
+            return {};
+          },
+        ],
+      });
+      const node = new ToolNode({
+        tools: [makeTool('late_tool')],
+        eventDrivenMode: true,
+        toolDefinitions: definitions,
+        toolDispatch: true,
+        hookRegistry: registry,
+        toolCallStepIds: new Map([['call_ok', 'step_ok']]),
+      });
+      const dispatcherArgs = { name: 'late_tool', arguments: '{"q":"x"}' };
+
+      const result = await invoke(node, 'call_ok', dispatcherArgs);
+
+      expect(requests).toEqual([]);
+      expect(denied).toEqual([{ toolName: 'late_tool', toolInput: { q: 'x' } }]);
+      expect(result.messages[0]).toMatchObject({
+        name: 'call_tool',
+        status: 'error',
+      });
+      expect(completions[0]).toMatchObject({
+        name: 'call_tool',
+        args: JSON.stringify(dispatcherArgs),
+      });
+    });
   });
 });
