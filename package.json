@@ -332,7 +332,7 @@
     "test-exclude": "^8.0.0",
     "follow-redirects": "^1.16.2",
     "ip-address": "^10.7.5",
-    "node-forge": "^1.4.3",
+    "node-forge": "^1.4.4",
     "undici": "^7.30.1"
   },
   "dependencies": {
@@ -379,7 +379,7 @@
     "reova": "^0.4.1",
     "socks-proxy-agent": "^8.0.5",
     "uuid": "^11.1.1",
-    "ws": "^8.21.0",
+    "ws": "^8.23.1",
     "zod": "4.6.7",
     "zod-to-json-schema": "3.25.2"
   },
