@@ -189,6 +189,7 @@ function hasAnthropicServerToolId(toolCall: ToolCall): boolean {
 function isEagerExecutionExcludedTool(
   name: string,
   graph: StandardGraph,
+  toolDefinitions: ReadonlyMap<string, t.LCTool>,
   agentContext?: AgentContext
 ): boolean {
   if (name === '') {
@@ -206,8 +207,7 @@ function isEagerExecutionExcludedTool(
   // ToolNode unwraps dispatched calls and refuses disabled tools; a prestart
   // would run them before that happens.
   const toolDef =
-    agentContext?.toolDefinitions?.find((def) => def.name === name) ??
-    agentContext?.toolRegistry?.get(name);
+    toolDefinitions.get(name) ?? agentContext?.toolRegistry?.get(name);
   const dispatch = (agentContext?.toolDispatch ?? false) !== false;
   if (
     (dispatch && name === TOOL_DISPATCHER_NAME) ||
@@ -853,20 +853,22 @@ function createEagerToolExecutionPlan(args: {
   // ToolNode execution; siblings may still eager-execute. Provider-executed
   // server tool calls (`srvtoolu_`, e.g. Anthropic web_search) already ran on
   // the provider side, so they are never dispatched to the host.
+  const toolDefinitions = new Map(
+    agentContext?.toolDefinitions?.map((def) => [def.name, def])
+  );
   const candidateToolCalls = unstartedToolCalls.filter(
     (toolCall) =>
       !hasAnthropicServerToolId(toolCall) &&
-      !isEagerExecutionExcludedTool(toolCall.name, graph, agentContext)
+      !isEagerExecutionExcludedTool(
+        toolCall.name,
+        graph,
+        toolDefinitions,
+        agentContext
+      )
   );
   if (candidateToolCalls.length === 0) {
     return [];
   }
-  const toolSchemas = new Map(
-    agentContext?.toolDefinitions?.map(({ name, parameters }) => [
-      name,
-      parameters,
-    ])
-  );
 
   // Eager execution must preserve ToolNode batch semantics exactly for every
   // unstarted call. If any candidate cannot be planned, fall back for that
@@ -905,7 +907,7 @@ function createEagerToolExecutionPlan(args: {
       ),
     })),
     usageCount: graph.getEagerEventToolUsageCount(agentContext?.agentId),
-    getToolSchema: (toolName) => toolSchemas.get(toolName),
+    getToolSchema: (toolName) => toolDefinitions.get(toolName)?.parameters,
   });
   if (plan == null) {
     return undefined;

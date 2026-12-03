@@ -6363,27 +6363,24 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       const replayCallPositions = new Map(
         toolCalls.map((call, i) => [call, i])
       );
-      const pendingCalls =
-        toolCalls.filter((call) => {
-          /**
-           * Filter out:
-           * 1. Already processed tool calls (present in toolMessageIds)
-           * 2. Server tool calls (e.g., web_search with IDs starting with 'srvtoolu_')
-           *    which are executed by the provider's API and don't require invocation
-           */
-          return (
-            (call.id == null ||
-              call.id === '' ||
-              !toolMessageIds.has(call.id)) &&
-            !(
-              call.id?.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ??
-              false
-            )
-          );
-        });
-      const filteredCalls = pendingCalls.filter(
-        (call) => !refusedDispatches.has(call.id ?? '')
-      );
+      const refusedCalls = new Map<string, ToolCall>();
+      const filteredCalls = toolCalls.filter((call) => {
+        /**
+         * Filter out:
+         * 1. Already processed tool calls (present in toolMessageIds)
+         * 2. Server tool calls (e.g., web_search with IDs starting with 'srvtoolu_')
+         *    which are executed by the provider's API and don't require invocation
+         * 3. Refused dispatcher calls, answered with an error below
+         */
+        const pending =
+          (call.id == null || call.id === '' || !toolMessageIds.has(call.id)) &&
+          !(call.id?.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ?? false);
+        if (pending && refusedDispatches.has(call.id ?? '')) {
+          refusedCalls.set(call.id!, call);
+          return false;
+        }
+        return pending;
+      });
 
       /**
        * Synthesize error results for `invalid_tool_calls` — calls whose
@@ -6436,13 +6433,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             tool_call_id: call.id!,
           })
       );
-      const refusedCalls = new Map<string, ToolCall>();
-      for (const call of pendingCalls) {
-        const error = refusedDispatches.get(call.id ?? '');
-        if (error != null) {
-          refusedCalls.set(call.id!, call);
-          invalidCallResults.push(this.createRefusedToolMessage(call, error));
-        }
+      for (const [id, call] of refusedCalls) {
+        invalidCallResults.push(
+          this.createRefusedToolMessage(call, refusedDispatches.get(id) ?? '')
+        );
       }
 
       /**

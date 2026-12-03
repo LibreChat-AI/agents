@@ -901,16 +901,31 @@ function formatSearchResults(
   /** The dispatcher resolves exact registry names only. */
   const useFullName = nameFormat === 'full' || dispatch != null;
   const isCodeOnly = (name: string): boolean => codeOnlyTools?.has(name) === true;
-  const statusOf = (name: string): 'loaded' | 'already_loaded' =>
-    loadedStatusByTool?.get(name) ?? 'loaded';
-  /** Code-only tools are not dispatcher targets: they keep running from code execution. */
-  const isDispatched = (name: string): boolean =>
-    dispatch != null && statusOf(name) === 'loaded' && !isCodeOnly(name);
   /** Found deferred tools stay out of the tool list: `call_with` replaces "call these directly". */
-  const dispatched =
-    dispatch != null &&
-    tool_references.some((ref) => isDispatched(ref.tool_name));
-  const hasCodeOnly = tool_references.some((ref) => isCodeOnly(ref.tool_name));
+  let dispatched = false;
+  let hasCodeOnly = false;
+  const tools = [];
+  for (const ref of tool_references) {
+    const status = loadedStatusByTool?.get(ref.tool_name) ?? 'loaded';
+    const codeOnly = isCodeOnly(ref.tool_name);
+    /** Code-only tools are not dispatcher targets: they keep running from code execution. */
+    const isDispatched = dispatch != null && status === 'loaded' && !codeOnly;
+    dispatched ||= isDispatched;
+    hasCodeOnly ||= codeOnly;
+    tools.push({
+      name: useFullName ? ref.tool_name : getBaseToolName(ref.tool_name),
+      score: Number(ref.match_score.toFixed(2)),
+      matched_in: ref.matched_field,
+      snippet: ref.snippet,
+      status,
+      ...(codeOnly ? { callable_from: 'code_execution' as const } : {}),
+      ...(isDispatched && {
+        parameters: dispatch.toolRegistry.get(ref.tool_name)?.parameters ?? {
+          type: 'object',
+        },
+      }),
+    });
+  }
   const next = hasCodeOnly
     ? TOOL_SEARCH_MIXED_GUIDANCE
     : TOOL_SEARCH_NEXT_GUIDANCE;
@@ -918,26 +933,11 @@ function formatSearchResults(
   const output = {
     found: tool_references.length,
     ...(tool_references.length > 0 && !dispatched ? { next } : {}),
-    tools: tool_references.map((ref) => ({
-      name: useFullName ? ref.tool_name : getBaseToolName(ref.tool_name),
-      score: Number(ref.match_score.toFixed(2)),
-      matched_in: ref.matched_field,
-      snippet: ref.snippet,
-      status: statusOf(ref.tool_name),
-      ...(isCodeOnly(ref.tool_name)
-        ? { callable_from: 'code_execution' as const }
-        : {}),
-      ...(dispatch != null &&
-        isDispatched(ref.tool_name) && {
-        parameters: dispatch.toolRegistry.get(ref.tool_name)?.parameters ?? {
-          type: 'object',
-        },
-      }),
-    })),
+    tools,
     total_searched: total_tools_searched,
     query: pattern_used,
     ...(notes.length > 0 ? { notes } : {}),
-    ...(dispatched && {
+    ...(dispatch != null && dispatched && {
       call_with: `Tools with status "loaded" are not in your tool list. Call one with ${dispatch.name}: "name" is the tool name, "arguments" its arguments as a JSON object string following "parameters".${
         hasCodeOnly
           ? ' Tools marked callable_from: code_execution only run from code execution.'
