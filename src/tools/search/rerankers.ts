@@ -196,9 +196,9 @@ export class JinaReranker extends BaseReranker {
         requestData,
         {
           headers: {
+            ...this.headers,
             'Content-Type': 'application/json',
             Authorization: `Bearer ${this.apiKey}`,
-            ...this.headers,
           },
           timeout: this.timeout,
           httpAgent: this.httpAgent,
@@ -301,9 +301,9 @@ export class CohereReranker extends BaseReranker {
         requestData,
         {
           headers: {
+            ...this.headers,
             'Content-Type': 'application/json',
             Authorization: `Bearer ${this.apiKey}`,
-            ...this.headers,
           },
           timeout: this.timeout,
           httpAgent: this.httpAgent,
