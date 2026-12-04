@@ -65,8 +65,59 @@ describe('encodingForModel', () => {
 });
 
 describe('createTokenCounter with different encodings', () => {
+  it.each(['o200k_base', 'claude'] as const)(
+    'counts configured special markers as ordinary text with %s',
+    async (encoding) => {
+      const data =
+        encoding === 'claude'
+          ? claudeEncoding
+          : await import('ai-tokenizer/encoding/o200k_base');
+      const tokenizer = new Tokenizer(data);
+      const counter = await createTokenCounter(encoding);
+      const markers = Object.keys(data.special_tokens);
+      expect(markers.length).toBeGreaterThan(0);
+      for (const marker of markers) {
+        const message = new HumanMessage(`before ${marker} after`);
+        const measured = getTokenCountForMessage(
+          message,
+          (text) => tokenizer.encode(text, [], []).length,
+          encoding
+        );
+        expect(counter(message)).toBe(
+          encoding === 'claude' ? Math.ceil(measured * 1.1) : measured
+        );
+      }
+    }
+  );
+
   beforeEach(() => {
     TokenEncoderManager.reset();
+  });
+
+  it('estimates encoder failures and reports them once without the input', async () => {
+    const counter = await createTokenCounter('o200k_base');
+    const warn = jest
+      .spyOn(process, 'emitWarning')
+      .mockImplementation(() => undefined);
+    const encode = jest
+      .spyOn(Tokenizer.prototype, 'encode')
+      .mockImplementation(() => {
+        throw new Error('private encoder input');
+      });
+    try {
+      const message = new HumanMessage('example conversation text');
+      const expected = getTokenCountForMessage(message, (text) =>
+        Buffer.byteLength(text, 'utf8')
+      );
+      expect(counter(message)).toBe(expected);
+      expect(counter(message)).toBe(expected);
+      expect(warn.mock.calls).toEqual([
+        ['[Tokenizer] Using a byte-count estimate for o200k_base'],
+      ]);
+    } finally {
+      warn.mockRestore();
+      encode.mockRestore();
+    }
   });
 
   test('claude encoding produces valid token counts', async () => {
@@ -1038,7 +1089,11 @@ describe('getTokenCountForMessage', () => {
     test('prices a Responses input_file text file by its decoded text', () => {
       const fileData = `data:text/plain;base64,${Buffer.from(text).toString('base64')}`;
       expect(
-        count({ type: 'input_file', filename: 'notes.txt', file_data: fileData })
+        count({
+          type: 'input_file',
+          filename: 'notes.txt',
+          file_data: fileData,
+        })
       ).toBe(3 + Math.ceil(text.length * 1.05));
     });
 
@@ -1055,7 +1110,11 @@ describe('getTokenCountForMessage', () => {
         count({ type: 'input_file', filename: 'notes.txt', file_data: data })
       ).toBe(3 + Math.ceil(text.length * 1.05));
       expect(
-        count({ type: 'input_file', filename: 'report.pdf', file_data: 'A'.repeat(150_000) })
+        count({
+          type: 'input_file',
+          filename: 'report.pdf',
+          file_data: 'A'.repeat(150_000),
+        })
       ).toBe(3153);
       // An unknown extension is priced by decoded size, not as a short PDF.
       const binary = Buffer.alloc(120_000, 1).toString('base64');
