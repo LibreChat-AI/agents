@@ -3974,7 +3974,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         provider: agentContext.provider,
         tokenCounter: agentContext.tokenCounter,
         tokenCountCache: agentContext.contextPressureTokenCounts,
-        sourceMessages: messages,
+        // The pruner indexes its mutable provider projection, not graph state.
+        // Replacements in that projection already carry the pruner's counts.
+        sourceMessages: providerMessages,
         retainedMessages: messagesToUse,
         indexTokenCountMap: agentContext.indexTokenCountMap,
         contextUsage,
