@@ -1,12 +1,22 @@
 import { z } from 'zod';
 import { tool } from '@langchain/core/tools';
 import { RunnableLambda } from '@langchain/core/runnables';
-import { AIMessage, ToolMessage } from '@langchain/core/messages';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
+import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
+import {
+  END,
+  START,
+  Command,
+  StateGraph,
+  MemorySaver,
+  MessagesAnnotation,
+} from '@langchain/langgraph';
 import type { StructuredToolInterface } from '@langchain/core/tools';
 import type { PreToolUseHookOutput } from '@/hooks';
 import type * as t from '@/types';
+import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
+import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
 import * as events from '@/utils/events';
 import { GraphEvents } from '@/common';
 import { HookRegistry } from '@/hooks';
@@ -300,5 +310,753 @@ describe('tool dispatch timing', () => {
         ],
       }),
     ]);
+  });
+});
+
+describe('call_tool dispatcher', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const definitions = new Map<string, t.LCTool>([
+    ['bound_tool', { name: 'bound_tool' }],
+    [
+      'late_tool',
+      {
+        name: 'late_tool',
+        defer_loading: true,
+        parameters: { type: 'object', properties: { q: { type: 'string' } } },
+      },
+    ],
+  ]);
+
+  const createNode = (): ToolNode =>
+    new ToolNode({
+      tools: [makeTool('bound_tool'), makeTool('late_tool')],
+      eventDrivenMode: true,
+      toolDefinitions: definitions,
+      toolDispatch: true,
+      toolCallStepIds: new Map([
+        ['call_ok', 'step_ok'],
+        ['call_bad', 'step_bad'],
+      ]),
+    });
+
+  /** Args the step-completed event carried for a call, as the host would persist them. */
+  const completedArgs = (
+    dispatch: { mock: { calls: unknown[][] } },
+    id: string
+  ): unknown => {
+    type Completed = { result: { tool_call?: { id: string; args: unknown } } };
+    const call = dispatch.mock.calls.find(
+      ([event, data]) =>
+        event === GraphEvents.ON_RUN_STEP_COMPLETED &&
+        (data as Completed).result.tool_call?.id === id
+    );
+    const args = (call?.[1] as Completed | undefined)?.result.tool_call?.args;
+    return typeof args === 'string' ? JSON.parse(args) : args;
+  };
+
+  const invoke = (
+    node: ToolNode,
+    id: string,
+    args: Record<string, unknown>,
+    name = 'call_tool'
+  ): Promise<{ messages: ToolMessage[] }> =>
+    node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [{ id, name, args }],
+        }),
+      ],
+    }) as Promise<{ messages: ToolMessage[] }>;
+
+  it('runs the target on the host and answers under the dispatcher call', async () => {
+    const requests: t.ToolCallRequest[] = [];
+    const completions: t.ProcessedToolCall[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          const batch = data as t.ToolExecuteBatchRequest;
+          requests.push(...batch.toolCalls);
+          batch.resolve([
+            { toolCallId: 'call_ok', content: 'found', status: 'success' },
+          ]);
+        } else if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completions.push(
+            (data as { result: t.ToolCompleteEvent }).result.tool_call
+          );
+        }
+      });
+    const dispatcherArgs = { name: 'late_tool', arguments: '{"q":"bolts"}' };
+
+    const result = await invoke(createNode(), 'call_ok', dispatcherArgs);
+
+    expect(requests).toEqual([
+      expect.objectContaining({
+        id: 'call_ok',
+        name: 'late_tool',
+        args: { q: 'bolts' },
+      }),
+    ]);
+    expect(result.messages[0]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_ok',
+      content: 'found',
+    });
+    expect(completions).toEqual([
+      expect.objectContaining({
+        id: 'call_ok',
+        name: 'call_tool',
+        args: JSON.stringify(dispatcherArgs),
+        dispatched: { name: 'late_tool', args: '{"q":"bolts"}' },
+      }),
+    ]);
+  });
+
+  it('answers a call to a tool that is not deferred with an error and does not run it', async () => {
+    const execute = jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockResolvedValue(undefined);
+
+    const result = await invoke(createNode(), 'call_bad', {
+      name: 'bound_tool',
+    });
+
+    expect(result.messages[0]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_bad',
+      status: 'error',
+    });
+    expect(result.messages[0].content).toContain(
+      'not available through call_tool'
+    );
+    expect(
+      execute.mock.calls.some(([event]) => event === GraphEvents.ON_TOOL_EXECUTE)
+    ).toBe(false);
+  });
+
+  it('stores a direct call to a deferred tool as a dispatcher call', async () => {
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          const batch = data as t.ToolExecuteBatchRequest;
+          batch.resolve([
+            { toolCallId: 'call_ok', content: 'found', status: 'success' },
+          ]);
+        }
+      });
+    const ai = new AIMessage({
+      id: 'ai_1',
+      content: [
+        { type: 'tool_use', id: 'call_ok', name: 'late_tool', input: { q: 'x' } },
+      ],
+      additional_kwargs: {
+        tool_calls: [
+          {
+            id: 'call_ok',
+            type: 'function',
+            function: { name: 'late_tool', arguments: '{"q":"x"}' },
+          },
+        ],
+      },
+      response_metadata: {
+        output: [
+          {
+            type: 'function_call',
+            id: 'fc_1',
+            call_id: 'call_ok',
+            name: 'late_tool',
+            arguments: '{"q":"x"}',
+          },
+        ],
+      },
+      tool_calls: [{ id: 'call_ok', name: 'late_tool', args: { q: 'x' } }],
+    });
+
+    const result = (await createNode().invoke({ messages: [ai] })) as {
+      messages: Array<AIMessage | ToolMessage>;
+    };
+
+    const [rewritten, answer] = result.messages as [AIMessage, ToolMessage];
+    const dispatcherArgs = { name: 'late_tool', arguments: '{"q":"x"}' };
+    expect(rewritten.tool_calls?.[0]).toMatchObject({
+      id: 'call_ok',
+      name: 'call_tool',
+      args: dispatcherArgs,
+    });
+    expect(rewritten.content).toEqual([
+      {
+        type: 'tool_use',
+        id: 'call_ok',
+        name: 'call_tool',
+        input: dispatcherArgs,
+      },
+    ]);
+    expect(rewritten.additional_kwargs.tool_calls?.[0].function).toEqual({
+      name: 'call_tool',
+      arguments: JSON.stringify(dispatcherArgs),
+    });
+    expect(rewritten.response_metadata.output).toEqual([
+      {
+        type: 'function_call',
+        id: 'fc_1',
+        call_id: 'call_ok',
+        name: 'call_tool',
+        arguments: JSON.stringify(dispatcherArgs),
+      },
+    ]);
+    expect(answer).toMatchObject({ name: 'call_tool', content: 'found' });
+  });
+
+  it('keeps a direct call and its result under the target name when the message cannot be replaced', async () => {
+    const completions: t.ProcessedToolCall[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          (data as t.ToolExecuteBatchRequest).resolve([
+            { toolCallId: 'call_ok', content: 'found', status: 'success' },
+          ]);
+        } else if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completions.push(
+            (data as { result: t.ToolCompleteEvent }).result.tool_call
+          );
+        }
+      });
+    const ai = new AIMessage({
+      id: 'ai_1',
+      content: '',
+      tool_calls: [{ id: 'call_ok', name: 'late_tool', args: { q: 'x' } }],
+    });
+
+    const result = (await createNode().invoke([ai])) as Array<AIMessage | ToolMessage>;
+
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({ name: 'late_tool', content: 'found' });
+    expect(completions).toEqual([
+      expect.objectContaining({ id: 'call_ok', name: 'late_tool' }),
+    ]);
+    expect(completions[0].dispatched).toBeUndefined();
+  });
+
+  it('keeps a Gemini-signed direct call as signed instead of rewriting it', async () => {
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          (data as t.ToolExecuteBatchRequest).resolve([
+            { toolCallId: 'call_ok', content: 'found', status: 'success' },
+          ]);
+        }
+      });
+    const model = 'gemini-3-pro-preview';
+    const ai = new AIMessage({
+      id: 'ai_1',
+      content: '',
+      tool_calls: [
+        { id: 'call_ok', name: 'late_tool', args: { q: 'x' }, type: 'tool_call' },
+      ],
+    });
+    const signedCall = {
+      functionCall: { id: 'call_ok', name: 'late_tool', args: { q: 'x' } },
+      thoughtSignature: 'SIG',
+    };
+    captureGeminiReplayParts(ai, [signedCall], model);
+
+    const result = (await createNode().invoke({ messages: [ai] })) as {
+      messages: Array<AIMessage | ToolMessage>;
+    };
+
+    expect(result.messages).toHaveLength(1);
+    const [answer] = result.messages as [ToolMessage];
+    expect(answer).toMatchObject({ name: 'late_tool', content: 'found' });
+    const request = convertBaseMessagesToContent(
+      [new HumanMessage('hi'), ai, answer],
+      false,
+      false,
+      model
+    );
+    expect(request?.[1].parts[0]).toMatchObject({
+      functionCall: { name: 'late_tool' },
+      thoughtSignature: 'SIG',
+    });
+  });
+
+  it('keeps the target resolved_args under dispatched, beside the dispatcher args', async () => {
+    const completions: t.ProcessedToolCall[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completions.push(
+            (data as { result: t.ToolCompleteEvent }).result.tool_call
+          );
+        }
+      });
+    const echo = tool(
+      async (input) => `ran ${(input as { command: string }).command}`,
+      {
+        name: 'echo',
+        description: 'echo',
+        schema: z.object({ command: z.string() }),
+      }
+    ) as StructuredToolInterface;
+    const node = new ToolNode({
+      tools: [echo],
+      toolDefinitions: new Map([['echo', { name: 'echo', defer_loading: true }]]),
+      toolDispatch: true,
+      toolOutputReferences: { enabled: true },
+      toolCallStepIds: new Map([
+        ['c1', 'step_c1'],
+        ['c2', 'step_c2'],
+      ]),
+    });
+    const dispatch = (id: string, command: string): Promise<unknown> =>
+      node.invoke(
+        {
+          messages: [
+            new AIMessage({
+              content: '',
+              tool_calls: [
+                {
+                  id,
+                  name: 'call_tool',
+                  args: { name: 'echo', arguments: JSON.stringify({ command }) },
+                },
+              ],
+            }),
+          ],
+        },
+        { configurable: { run_id: 'dispatch-refs' } }
+      );
+
+    await dispatch('c1', 'first');
+    await dispatch('c2', 'echo {{tool0turn0}}');
+
+    const second = completions.find((call) => call.id === 'c2');
+    expect(second).toMatchObject({ name: 'call_tool' });
+    expect(second).not.toHaveProperty('resolved_args');
+    expect(JSON.parse(second?.dispatched?.args as string)).toEqual({
+      command: 'echo {{tool0turn0}}',
+    });
+    expect(JSON.parse(second?.dispatched?.resolved_args as string)).toEqual({
+      command: 'echo ran first',
+    });
+  });
+
+  it('refuses a deferred target that canDispatch rejects without running it', async () => {
+    const execute = jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockResolvedValue(undefined);
+    const node = new ToolNode({
+      tools: [makeTool('bound_tool'), makeTool('late_tool')],
+      eventDrivenMode: true,
+      toolDefinitions: definitions,
+      toolDispatch: { canDispatch: (name) => name !== 'late_tool' },
+      toolCallStepIds: new Map([['call_bad', 'step_bad']]),
+    });
+
+    const result = await invoke(node, 'call_bad', {
+      name: 'late_tool',
+      arguments: '{"q":"x"}',
+    });
+
+    expect(result.messages[0]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_bad',
+      status: 'error',
+    });
+    expect(completedArgs(execute, 'call_bad')).toEqual({
+      name: 'late_tool',
+      arguments: '{"q":"x"}',
+    });
+    expect(result.messages[0].content).toContain(
+      'not available through call_tool'
+    );
+    expect(
+      execute.mock.calls.some(([event]) => event === GraphEvents.ON_TOOL_EXECUTE)
+    ).toBe(false);
+  });
+
+  it('refuses a disabled tool without running it', async () => {
+    const execute = jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockResolvedValue(undefined);
+    const node = new ToolNode({
+      tools: [makeTool('off_tool')],
+      eventDrivenMode: true,
+      toolDefinitions: new Map([
+        ['off_tool', { name: 'off_tool', disabled: { reason: 'switched off' } }],
+      ]),
+      toolCallStepIds: new Map([['call_bad', 'step_bad']]),
+    });
+
+    const result = await invoke(node, 'call_bad', { q: 'x' }, 'off_tool');
+
+    expect(result.messages[0]).toMatchObject({
+      name: 'off_tool',
+      status: 'error',
+    });
+    expect(result.messages[0].content).toContain('switched off');
+    expect(completedArgs(execute, 'call_bad')).toEqual({ q: 'x' });
+    expect(
+      execute.mock.calls.some(([event]) => event === GraphEvents.ON_TOOL_EXECUTE)
+    ).toBe(false);
+  });
+
+  it('completes a failed dispatched call under the dispatcher call, not through the error handler', async () => {
+    const completions: t.ProcessedToolCall[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completions.push(
+            (data as { result: t.ToolCompleteEvent }).result.tool_call
+          );
+        }
+      });
+    const errorHandler = jest.fn(async () => true);
+    const node = new ToolNode({
+      tools: [
+        makeTool('late_tool', async () => {
+          throw new Error('boom');
+        }),
+      ],
+      toolDefinitions: definitions,
+      toolDispatch: true,
+      errorHandler:
+        errorHandler as unknown as t.ToolNodeConstructorParams['errorHandler'],
+      toolCallStepIds: new Map([['call_ok', 'step_ok']]),
+    });
+
+    const result = await invoke(node, 'call_ok', {
+      name: 'late_tool',
+      arguments: '{"q":"x"}',
+    });
+
+    expect(errorHandler).not.toHaveBeenCalled();
+    expect(result.messages[0]).toMatchObject({
+      name: 'call_tool',
+      status: 'error',
+    });
+    expect(completions).toEqual([
+      expect.objectContaining({
+        id: 'call_ok',
+        name: 'call_tool',
+        dispatched: { name: 'late_tool', args: '{"q":"x"}' },
+      }),
+    ]);
+  });
+
+  it('unwraps and refuses calls that arrive through Send like those in an assistant message', async () => {
+    const requests: t.ToolCallRequest[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          const batch = data as t.ToolExecuteBatchRequest;
+          requests.push(...batch.toolCalls);
+          batch.resolve(
+            batch.toolCalls.map((call) => ({
+              toolCallId: call.id,
+              content: 'found',
+              status: 'success' as const,
+            }))
+          );
+        }
+      });
+    const node = new ToolNode({
+      tools: [makeTool('late_tool'), makeTool('off_tool')],
+      eventDrivenMode: true,
+      toolDefinitions: new Map([
+        ...definitions,
+        ['off_tool', { name: 'off_tool', disabled: { reason: 'switched off' } }],
+      ]),
+      toolDispatch: true,
+    });
+    const send = (
+      id: string,
+      name: string,
+      args: Record<string, unknown>
+    ): Promise<{ messages: ToolMessage[] }> =>
+      node.invoke({
+        messages: [],
+        lg_tool_call: { id, name, args },
+      }) as Promise<{ messages: ToolMessage[] }>;
+
+    const dispatched = await send('call_ok', 'call_tool', {
+      name: 'late_tool',
+      arguments: '{"q":"x"}',
+    });
+    const disabled = await send('call_off', 'off_tool', {});
+
+    expect(requests).toEqual([
+      expect.objectContaining({ id: 'call_ok', name: 'late_tool' }),
+    ]);
+    expect(dispatched.messages[0]).toMatchObject({
+      name: 'call_tool',
+      content: 'found',
+    });
+    expect(disabled.messages[0]).toMatchObject({
+      name: 'off_tool',
+      status: 'error',
+    });
+    expect(disabled.messages[0].content).toContain('switched off');
+  });
+
+  describe('hook edits of a dispatched call', () => {
+    /** Collects completions; event-path calls succeed with the args they ran with. */
+    const capture = (): {
+      completions: t.ProcessedToolCall[];
+      requests: t.ToolCallRequest[];
+    } => {
+      const completions: t.ProcessedToolCall[] = [];
+      const requests: t.ToolCallRequest[] = [];
+      jest
+        .spyOn(events, 'safeDispatchCustomEvent')
+        .mockImplementation(async (event, data): Promise<void> => {
+          if (event === GraphEvents.ON_TOOL_EXECUTE) {
+            const batch = data as t.ToolExecuteBatchRequest;
+            requests.push(...batch.toolCalls);
+            batch.resolve(
+              batch.toolCalls.map((call) => ({
+                toolCallId: call.id,
+                content: 'found',
+                status: 'success' as const,
+              }))
+            );
+          } else if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+            completions.push(
+              (data as { result: t.ToolCompleteEvent }).result.tool_call
+            );
+          }
+        });
+      return { completions, requests };
+    };
+
+    const hookNode = (
+      hook: (input: { toolInput: Record<string, unknown> }) => PreToolUseHookOutput,
+      eventDrivenMode = true
+    ): ToolNode => {
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        hooks: [async (input): Promise<PreToolUseHookOutput> => hook(input)],
+      });
+      return new ToolNode({
+        tools: [
+          tool(async (input) => `ran ${(input as { q: string }).q}`, {
+            name: 'late_tool',
+            description: 'late_tool',
+            schema: z.object({ q: z.string() }),
+          }) as StructuredToolInterface,
+        ],
+        eventDrivenMode,
+        toolDefinitions: definitions,
+        toolDispatch: true,
+        hookRegistry: registry,
+        toolCallStepIds: new Map([['call_ok', 'step_ok']]),
+      });
+    };
+
+    it('persists a PreToolUse updatedInput in the dispatcher args', async () => {
+      const { completions, requests } = capture();
+
+      await invoke(
+        hookNode(() => ({ updatedInput: { q: 'safe' } })),
+        'call_ok',
+        { name: 'late_tool', arguments: '{"q":"unsafe"}' }
+      );
+
+      expect(requests[0].args).toEqual({ q: 'safe' });
+      expect(completions[0]).toMatchObject({
+        name: 'call_tool',
+        args: JSON.stringify({ name: 'late_tool', arguments: '{"q":"safe"}' }),
+        dispatched: { name: 'late_tool', args: '{"q":"safe"}' },
+      });
+    });
+
+    it('persists an in-place PreToolUse edit in the dispatcher args', async () => {
+      const { completions, requests } = capture();
+
+      await invoke(
+        hookNode((input) => {
+          input.toolInput.q = 'safe';
+          return {};
+        }),
+        'call_ok',
+        { name: 'late_tool', arguments: '{"q":"unsafe"}' }
+      );
+
+      expect(requests[0].args).toEqual({ q: 'safe' });
+      expect(completions[0]).toMatchObject({
+        args: JSON.stringify({ name: 'late_tool', arguments: '{"q":"safe"}' }),
+      });
+    });
+
+    it('persists a PreToolUse rewrite of a directly run dispatched call', async () => {
+      const { completions } = capture();
+
+      const result = await invoke(
+        hookNode(() => ({ updatedInput: { q: 'safe' } }), false),
+        'call_ok',
+        { name: 'late_tool', arguments: '{"q":"unsafe"}' }
+      );
+
+      expect(result.messages[0].content).toBe('ran safe');
+      expect(completions[0]).toMatchObject({
+        name: 'call_tool',
+        args: JSON.stringify({ name: 'late_tool', arguments: '{"q":"safe"}' }),
+      });
+    });
+
+    it('keeps the dispatcher args as the model wrote them when a hook only looks', async () => {
+      const { completions } = capture();
+      const dispatcherArgs = { name: 'late_tool', arguments: '{ "q": "x" }' };
+
+      await invoke(hookNode(() => ({})), 'call_ok', dispatcherArgs);
+
+      expect(completions[0]).toMatchObject({
+        args: JSON.stringify(dispatcherArgs),
+        dispatched: { name: 'late_tool', args: '{"q":"x"}' },
+      });
+    });
+
+    it('keeps the dispatcher args as the model wrote them when only schema coercion changed the target args', async () => {
+      const { completions, requests } = capture();
+      const node = new ToolNode({
+        tools: [makeTool('count_tool')],
+        eventDrivenMode: true,
+        toolDefinitions: new Map([
+          [
+            'count_tool',
+            {
+              name: 'count_tool',
+              defer_loading: true,
+              parameters: {
+                type: 'object',
+                properties: { n: { type: 'integer' } },
+              },
+            },
+          ],
+        ]),
+        toolDispatch: true,
+        toolCallStepIds: new Map([['call_ok', 'step_ok']]),
+      });
+      const dispatcherArgs = { name: 'count_tool', arguments: '{"n":"5"}' };
+
+      await invoke(node, 'call_ok', dispatcherArgs);
+
+      expect(requests[0].args).toEqual({ n: 5 });
+      expect(completions[0]).toMatchObject({
+        args: JSON.stringify(dispatcherArgs),
+        dispatched: { name: 'count_tool', args: '{"n":5}' },
+      });
+    });
+
+    it.each([true, false])(
+      'persists an approval edit of a checkpoint-resumed dispatched call (event=%s)',
+      async (eventDrivenMode) => {
+        const { completions } = capture();
+        const registry = new HookRegistry();
+        registry.register('PreToolUse', {
+          hooks: [
+            async (): Promise<PreToolUseHookOutput> => ({ decision: 'ask' }),
+          ],
+        });
+        const node = new ToolNode({
+          tools: [makeTool('late_tool')],
+          eventDrivenMode,
+          toolDefinitions: definitions,
+          toolDispatch: true,
+          hookRegistry: registry,
+          humanInTheLoop: { enabled: true },
+          toolCallStepIds: new Map([['call_ok', 'step_ok']]),
+        });
+        const graph = new StateGraph(MessagesAnnotation)
+          .addNode('tools', (state, options) => node.invoke(state, options))
+          .addEdge(START, 'tools')
+          .addEdge('tools', END)
+          .compile({ checkpointer: new MemorySaver() });
+        const options = {
+          configurable: {
+            run_id: 'run',
+            thread_id: `dispatch-edit-${eventDrivenMode}`,
+          },
+        };
+        await graph.invoke(
+          {
+            messages: [
+              new AIMessage({
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'call_ok',
+                    name: 'call_tool',
+                    args: { name: 'late_tool', arguments: '{"q":"unsafe"}' },
+                  },
+                ],
+              }),
+            ],
+          },
+          options
+        );
+        await graph.invoke(
+          new Command({
+            resume: [{ type: 'edit', updatedInput: { q: 'safe' } }],
+          }),
+          options
+        );
+
+        expect(completions.at(-1)).toMatchObject({
+          name: 'call_tool',
+          args: JSON.stringify({ name: 'late_tool', arguments: '{"q":"safe"}' }),
+        });
+      }
+    );
+
+    it('gives PermissionDenied the target and keeps the denied dispatcher call', async () => {
+      const { completions, requests } = capture();
+      const denied: Array<{ toolName: string; toolInput: unknown }> = [];
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        hooks: [
+          async (): Promise<PreToolUseHookOutput> => ({ decision: 'deny' }),
+        ],
+      });
+      registry.register('PermissionDenied', {
+        hooks: [
+          async (input): Promise<Record<string, never>> => {
+            denied.push({ toolName: input.toolName, toolInput: input.toolInput });
+            return {};
+          },
+        ],
+      });
+      const node = new ToolNode({
+        tools: [makeTool('late_tool')],
+        eventDrivenMode: true,
+        toolDefinitions: definitions,
+        toolDispatch: true,
+        hookRegistry: registry,
+        toolCallStepIds: new Map([['call_ok', 'step_ok']]),
+      });
+      const dispatcherArgs = { name: 'late_tool', arguments: '{"q":"x"}' };
+
+      const result = await invoke(node, 'call_ok', dispatcherArgs);
+
+      expect(requests).toEqual([]);
+      expect(denied).toEqual([{ toolName: 'late_tool', toolInput: { q: 'x' } }]);
+      expect(result.messages[0]).toMatchObject({
+        name: 'call_tool',
+        status: 'error',
+      });
+      expect(completions[0]).toMatchObject({
+        name: 'call_tool',
+        args: JSON.stringify(dispatcherArgs),
+      });
+    });
   });
 });

@@ -5,7 +5,7 @@
  */
 import { describe, it, expect } from '@jest/globals';
 import { webcrypto as nodeWebcrypto } from 'node:crypto';
-import type { ToolMetadata, LCToolRegistry } from '@/types';
+import type { LCTool, ToolMetadata, LCToolRegistry } from '@/types';
 import {
   sanitizeRegex,
   escapeRegexSpecialChars,
@@ -1620,6 +1620,179 @@ describe('tool_search mcp_server filtering', () => {
     expect(output).toContain('clickhouse');
     expect(output).toContain('github');
     expect(output).not.toContain('The tool registry is empty');
+  });
+});
+
+describe('createToolSearch with a dispatcher', () => {
+  const registry = new Map<string, LCTool>([
+    [
+      'lookup_order_mcp_shop',
+      {
+        name: 'lookup_order_mcp_shop',
+        description: 'Looks up an order.',
+        parameters: { type: 'object', properties: { order: { type: 'string' } } },
+        defer_loading: true,
+      },
+    ],
+  ]);
+  const search = async (
+    toolDispatch?: boolean
+  ): Promise<{
+    tools: Array<{ name: string; parameters?: unknown }>;
+    call_with?: string;
+  }> =>
+    JSON.parse(
+      String(
+        await createToolSearch({
+          mode: 'local',
+          toolRegistry: registry as never,
+          mcpNameFormat: 'base',
+          toolDispatch,
+        }).invoke({ query: 'order' })
+      )
+    );
+
+  it('returns full names and schemas and points to the dispatcher', async () => {
+    const result = await search(true);
+    expect(result.tools[0]).toMatchObject({
+      name: 'lookup_order_mcp_shop',
+      parameters: { properties: { order: { type: 'string' } } },
+    });
+    expect(result.call_with).toContain('call_tool');
+  });
+
+  it('keeps the plain output without a dispatcher', async () => {
+    const result = await search();
+    expect(result.tools[0].name).toBe('lookup_order');
+    expect(result.tools[0].parameters).toBeUndefined();
+    expect(result.call_with).toBeUndefined();
+  });
+
+  it('sends found deferred tools to the dispatcher and keeps an already-loaded hit direct', async () => {
+    const mixed = new Map<string, LCTool>([
+      ...registry,
+      [
+        'order_status',
+        {
+          name: 'order_status',
+          description: 'Order status.',
+          parameters: {
+            type: 'object',
+            properties: { order: { type: 'string' } },
+          },
+          defer_loading: false,
+        },
+      ],
+    ]);
+    const result = JSON.parse(
+      String(
+        await createToolSearch({
+          mode: 'local',
+          toolRegistry: mixed as never,
+          toolDispatch: true,
+        }).invoke({ query: 'order_status order' })
+      )
+    ) as {
+      next?: string;
+      call_with?: string;
+      tools: Array<{ name: string; status: string; parameters?: unknown }>;
+    };
+
+    expect(result.tools.map(({ name, status }) => [name, status])).toEqual([
+      ['order_status', 'already_loaded'],
+      ['lookup_order_mcp_shop', 'loaded'],
+    ]);
+    expect(result.tools[0].parameters).toBeUndefined();
+    expect(result.tools[1].parameters).toBeDefined();
+    expect(result.next).toBeUndefined();
+    expect(result.call_with).toContain('status "loaded"');
+  });
+
+  it('keeps a found code-only tool with code execution, not the dispatcher', async () => {
+    const mixed = new Map<string, LCTool>([
+      ...registry,
+      [
+        'bulk_export',
+        {
+          name: 'bulk_export',
+          description: 'Export many order rows at once.',
+          parameters: { type: 'object', properties: {} },
+          defer_loading: true,
+          allowed_callers: ['code_execution'],
+        },
+      ],
+    ]);
+    const result = JSON.parse(
+      String(
+        await createToolSearch({
+          mode: 'local',
+          toolRegistry: mixed as never,
+          toolDispatch: true,
+        }).invoke({ query: 'order' })
+      )
+    ) as {
+      call_with?: string;
+      tools: Array<{ name: string; parameters?: unknown }>;
+    };
+    const byName = new Map(result.tools.map((entry) => [entry.name, entry]));
+
+    expect(byName.get('lookup_order_mcp_shop')?.parameters).toBeDefined();
+    expect(byName.get('bulk_export')?.parameters).toBeUndefined();
+    expect(result.call_with).toContain(
+      'callable_from: code_execution only run from code execution'
+    );
+  });
+
+  it('offers a tool canDispatch rejects only where the model can call it', async () => {
+    const tools = new Map<string, LCTool>([
+      ...registry,
+      [
+        'refund_order_mcp_shop',
+        {
+          name: 'refund_order_mcp_shop',
+          description: 'Refunds an order.',
+          parameters: { type: 'object', properties: {} },
+          defer_loading: true,
+        },
+      ],
+      [
+        'export_orders_mcp_shop',
+        {
+          name: 'export_orders_mcp_shop',
+          description: 'Exports order rows.',
+          parameters: { type: 'object', properties: {} },
+          defer_loading: true,
+          allowed_callers: ['direct', 'code_execution'],
+        },
+      ],
+    ]);
+    const search = createToolSearch({
+      mode: 'local',
+      toolRegistry: tools,
+      toolDispatch: {
+        canDispatch: (name) => name === 'lookup_order_mcp_shop',
+      },
+    });
+    const result = JSON.parse(String(await search.invoke({ query: 'order' }))) as {
+      tools: Array<{
+        name: string;
+        parameters?: unknown;
+        callable_from?: string;
+      }>;
+    };
+    const byName = new Map(result.tools.map((entry) => [entry.name, entry]));
+
+    expect([...byName.keys()].sort()).toEqual([
+      'export_orders_mcp_shop',
+      'lookup_order_mcp_shop',
+    ]);
+    expect(byName.get('lookup_order_mcp_shop')?.parameters).toBeDefined();
+    expect(byName.get('export_orders_mcp_shop')).toMatchObject({
+      callable_from: 'code_execution',
+    });
+    expect(byName.get('export_orders_mcp_shop')?.parameters).toBeUndefined();
+    expect(search.description).toContain('lookup_order');
+    expect(search.description).not.toContain('refund_order');
   });
 });
 

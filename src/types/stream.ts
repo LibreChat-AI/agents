@@ -237,6 +237,14 @@ export type ToolEndCallback = (
   metadata?: Record<string, unknown>
 ) => Promise<void>;
 
+/** Target of a dispatcher call, as executed. */
+export type DispatchedToolCall = {
+  name: string;
+  args: string | Record<string, unknown>;
+  /** The target's `resolved_args` (see `ProcessedToolCall.resolved_args`). */
+  resolved_args?: string;
+};
+
 export type ProcessedToolCall = {
   name: string;
   args: string | Record<string, unknown>;
@@ -249,6 +257,12 @@ export type ProcessedToolCall = {
   resolved_args?: string;
   output: string;
   progress: number;
+  /**
+   * The tool that actually ran when `name` is the dispatcher tool. The call
+   * keeps the model's form (`name`/`args` of the dispatcher call) so stored
+   * history stays valid; renderers should key on this field when present.
+   */
+  dispatched?: DispatchedToolCall;
   /**
    * Settled label for the call, resolved from the tool-supplied
    * `outcome`/`outcome_patch` result fields against the model-authored
@@ -566,6 +580,8 @@ export type ToolCallPart = {
    * preserved through aggregation so it survives persistence/reload.
    */
   outcome?: string;
+  /** Tool that ran when `name` is the dispatcher tool (see `ProcessedToolCall.dispatched`). */
+  dispatched?: DispatchedToolCall;
   /** Auth URL */
   auth?: string;
   /** Expiration time */
