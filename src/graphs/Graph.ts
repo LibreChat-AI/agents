@@ -5847,6 +5847,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
               parentConfigurable: config.configurable as
                 | Record<string, unknown>
                 | undefined,
+              /** Traces the child run beneath this call's observation. */
+              parentCallbacks: config.callbacks,
               ...(hostArgInput.hostArgs == null
                 ? {}
                 : { hostArgs: hostArgInput.hostArgs }),
