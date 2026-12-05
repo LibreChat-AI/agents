@@ -548,27 +548,15 @@ function createCodeExecutionTool(
         ...executionParams
       } = params ?? {};
       void _baseUrl;
-      /* Drop any model-supplied `runtime_session_hint` from the raw args: the
-       * hint is host-controlled and must only ever come from ToolNode's
-       * injected `_runtime_session_hint` (below). Spreading `...rest` into
-       * postData would otherwise let a tool call opt itself into / pick a
-       * stateful runtime even when statefulSessions is off. */
-      /* `intent` is a UI display label — never part of the wire body. */
-      const {
-        lang,
-        code,
-        intent: _ignoredIntent,
-        runtime_session_hint: _ignoredModelHint,
-        ...rest
-      } = rawInput as {
+      /* JSON-schema tools pass undeclared keys through: read only the declared
+       * fields so nothing else from the tool call reaches the wire body. Host
+       * values such as `runtime_session_hint` come from params or ToolNode's
+       * injection (below), never from the model. */
+      const { lang, code, args } = rawInput as {
         lang: SupportedLanguage;
         code: string;
-        intent?: unknown;
-        runtime_session_hint?: unknown;
         args?: string[];
       };
-      void _ignoredModelHint;
-      void _ignoredIntent;
       /**
        * Extract session context from config.toolCall (injected by ToolNode).
        * - session_id: associates with the previous run.
@@ -584,7 +572,7 @@ function createCodeExecutionTool(
       const postData: Record<string, unknown> = {
         lang,
         code,
-        ...rest,
+        ...(args != null ? { args } : {}),
         ...executionParams,
       };
 

@@ -1,9 +1,31 @@
-import { describe, it, expect } from '@jest/globals';
+import { describe, it, expect, jest, afterEach } from '@jest/globals';
+import type { RunnableConfig } from '@langchain/core/runnables';
+
+/* BashExecutor posts through the default export of node-fetch; capture bodies. */
+const fetchCalls: Array<Record<string, unknown>> = [];
+jest.mock('node-fetch', () => ({
+  __esModule: true,
+  default: async (_url: string, init?: { body?: string }) => {
+    fetchCalls.push(JSON.parse(init?.body ?? '{}'));
+    return {
+      ok: true,
+      json: async () => ({
+        status: 'completed',
+        session_id: 's1',
+        stdout: 'ok',
+        stderr: '',
+        files: [],
+      }),
+    };
+  },
+}));
+
 import {
   BashExecutionToolDescription,
   BashToolOutputReferencesGuide,
   StatefulBashExecutionToolDescription,
   buildBashExecutionToolDescription,
+  createBashExecutionTool,
 } from '../BashExecutor';
 import { CODE_ARTIFACT_PATH_GUIDANCE } from '../CodeExecutor';
 
@@ -127,5 +149,79 @@ describe('buildBashExecutionToolDescription', () => {
     expect(description).toContain('Write anything needed later into the selected project');
     expect(description).not.toContain('Prior /mnt/data files');
     expect(description).not.toContain('Anything a later call needs');
+  });
+});
+
+describe('BashExecutor request body', () => {
+  afterEach(() => {
+    fetchCalls.length = 0;
+  });
+
+  async function run(
+    input: Record<string, unknown>,
+    params: Record<string, unknown> = {}
+  ): Promise<Record<string, unknown>> {
+    await createBashExecutionTool(params).invoke(input, {
+      toolCall: {},
+    } as unknown as RunnableConfig);
+    return fetchCalls[0];
+  }
+
+  it.each([
+    ['a numeric timeout', { timeout: 30 }],
+    ['a string timeout', { timeout: '15000' }],
+    ['a user_id', { user_id: 'someone-else' }],
+    ['a session_id', { session_id: 'another-session' }],
+    ['files', { files: [{ id: 'f1', name: 'a.txt', session_id: 's0' }] }],
+  ])(
+    'keeps %s invented by the model out of the body',
+    async (_label, extra) => {
+      const body = await run({ command: 'echo 1', ...extra });
+      for (const key of Object.keys(extra)) {
+        expect(body).not.toHaveProperty(key);
+      }
+    }
+  );
+
+  it('never lets model arguments overwrite lang or code', async () => {
+    const body = await run({
+      command: 'echo 1',
+      lang: 'py',
+      code: 'print(2)',
+    });
+    expect(body.lang).toBe('bash');
+    expect(body.code).toBe('echo 1');
+  });
+
+  it('sends exactly the declared fields and host parameters', async () => {
+    const body = await run(
+      {
+        command: 'echo "$1"',
+        args: ['a b'],
+        intent: 'Print an argument',
+        timeout: 30,
+      },
+      { user_id: 'host-user', session_id: 'host-session' }
+    );
+    expect(body).toEqual({
+      lang: 'bash',
+      code: 'echo "$1"',
+      args: ['a b'],
+      user_id: 'host-user',
+      session_id: 'host-session',
+    });
+  });
+
+  it('keeps model-supplied tools out of an attached workspace request', async () => {
+    const body = await run(
+      {
+        command: 'echo 1',
+        tools: [{ name: 'injected' }],
+        timeout: 30,
+      },
+      { workspaceId: 'project:a' }
+    );
+    expect(body.tools).toEqual([]);
+    expect(body).not.toHaveProperty('timeout');
   });
 });

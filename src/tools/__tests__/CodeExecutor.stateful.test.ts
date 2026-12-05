@@ -130,3 +130,65 @@ describe('CodeExecutor runtime_session_hint wire field', () => {
     expect(fetchCalls[0].runtime_session_hint).toBe('host-conv');
   });
 });
+
+describe('CodeExecutor request body', () => {
+  afterEach(() => {
+    fetchCalls.length = 0;
+  });
+
+  async function run(
+    input: Record<string, unknown>,
+    params: Record<string, unknown> = {}
+  ): Promise<Record<string, unknown>> {
+    await createCodeExecutionTool(params).invoke(input, {
+      toolCall: {},
+    } as unknown as RunnableConfig);
+    return fetchCalls[0];
+  }
+
+  it.each([
+    ['a numeric timeout', { timeout: 30 }],
+    ['a string timeout', { timeout: '15000' }],
+    ['a user_id', { user_id: 'someone-else' }],
+    ['a session_id', { session_id: 'another-session' }],
+    ['files', { files: [{ id: 'f1', name: 'a.txt', session_id: 's0' }] }],
+  ])(
+    'keeps %s invented by the model out of the body',
+    async (_label, extra) => {
+      const body = await run({ lang: 'py', code: 'print(1)', ...extra });
+      for (const key of Object.keys(extra)) {
+        expect(body).not.toHaveProperty(key);
+      }
+    }
+  );
+
+  it('sends exactly the declared fields and host parameters', async () => {
+    const body = await run(
+      {
+        lang: 'py',
+        code: 'import sys; print(sys.argv)',
+        args: ['a', 'b'],
+        intent: 'Print the arguments',
+        timeout: 30,
+      },
+      {
+        user_id: 'host-user',
+        session_id: 'host-session',
+        files: [{ id: 'f1', name: 'data.csv', session_id: 'host-session' }],
+      }
+    );
+    expect(body).toEqual({
+      lang: 'py',
+      code: 'import sys; print(sys.argv)',
+      args: ['a', 'b'],
+      user_id: 'host-user',
+      session_id: 'host-session',
+      files: [{ id: 'f1', name: 'data.csv', session_id: 'host-session' }],
+    });
+  });
+
+  it('omits args when the model does not supply them', async () => {
+    const body = await run({ lang: 'py', code: 'print(1)' });
+    expect(body).toEqual({ lang: 'py', code: 'print(1)' });
+  });
+});
