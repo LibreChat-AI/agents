@@ -911,9 +911,10 @@ export async function executeTools(
             error_message: gate.denyReason,
           };
         }
-        if (gate.input !== hookInput) {
-          input = normalizeToolInput(gate.input, tool);
-        }
+        input =
+          typeof input === 'string' && typeof gate.input.input === 'string'
+            ? gate.input.input
+            : normalizeToolInput(gate.input, tool);
       }
       const result = await tool.invoke(input, {
         metadata: { [programmaticToolName]: true },
