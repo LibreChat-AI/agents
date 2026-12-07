@@ -29,6 +29,7 @@ import {
   selectProgrammaticTools,
   type ProgrammaticInvocationParams,
 } from './ProgrammaticCallerPolicy';
+import { applyPreToolUseHooksForBridge } from './ProgrammaticToolApproval';
 import {
   clampCodeApiRunTimeoutMs,
   createCodeApiRunTimeoutSchema,
@@ -877,7 +878,8 @@ function normalizeToolInput(
 export async function executeTools(
   toolCalls: t.PTCToolCall[],
   toolMap: t.ToolMap,
-  programmaticToolName = Constants.PROGRAMMATIC_TOOL_CALLING
+  programmaticToolName = Constants.PROGRAMMATIC_TOOL_CALLING,
+  hookContext?: t.ProgrammaticHookContext
 ): Promise<t.PTCToolResult[]> {
   const executions = toolCalls.map(async (call): Promise<t.PTCToolResult> => {
     const tool = toolMap.get(call.name);
@@ -892,7 +894,28 @@ export async function executeTools(
     }
 
     try {
-      const result = await tool.invoke(normalizeToolInput(call.input, tool), {
+      let input = normalizeToolInput(call.input, tool);
+      if (hookContext?.registry != null) {
+        const hookInput = typeof input === 'string' ? { input } : input;
+        const gate = await applyPreToolUseHooksForBridge(
+          hookContext,
+          call.name,
+          call.id,
+          hookInput
+        );
+        if (gate.denyReason != null) {
+          return {
+            call_id: call.id,
+            result: null,
+            is_error: true,
+            error_message: gate.denyReason,
+          };
+        }
+        if (gate.input !== hookInput) {
+          input = normalizeToolInput(gate.input, tool);
+        }
+      }
+      const result = await tool.invoke(input, {
         metadata: { [programmaticToolName]: true },
       });
 
@@ -1275,7 +1298,9 @@ export function createProgrammaticToolCallingTool(
 
           const toolResults = await executeTools(
             response.tool_calls ?? [],
-            effectiveToolMap
+            effectiveToolMap,
+            Constants.PROGRAMMATIC_TOOL_CALLING,
+            toolCall.hookContext
           );
 
           response = await makeRequest(
