@@ -130,18 +130,19 @@ export const formatMediaMessage = ({
     content: [] as MessageContentComplex[],
   };
 
+  // An empty text part next to media adds nothing, and strict providers reject
+  // the whole request over it (e.g. HTTP 422 "text cannot be empty").
+  const textPart: MessageContentComplex[] =
+    typeof message.content === 'string' && message.content.trim() !== ''
+      ? [{ type: ContentTypes.TEXT, text: message.content }]
+      : [];
+
   if (endpoint === Providers.ANTHROPIC) {
-    result.content = [
-      ...mediaParts,
-      { type: ContentTypes.TEXT, text: message.content },
-    ] as MessageContentComplex[];
+    result.content = [...mediaParts, ...textPart] as MessageContentComplex[];
     return result;
   }
 
-  result.content = [
-    { type: ContentTypes.TEXT, text: message.content },
-    ...mediaParts,
-  ] as MessageContentComplex[];
+  result.content = [...textPart, ...mediaParts] as MessageContentComplex[];
 
   return result;
 };
