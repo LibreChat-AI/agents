@@ -180,6 +180,13 @@ export type PruneMessagesFactoryParams = {
    * current context window without losing their latched provenance.
    */
   fadingTier?: FadingTier | null;
+  /**
+   * Provider-space tokens kept free for wire formatting the pruner cannot see,
+   * such as reference annotations and handoff cues added after pruning.
+   * Packing stops this far short of the budget, while the reported remaining
+   * tokens still include it, so the pre-invoke measurement can spend it.
+   */
+  formattingReserveTokens?: number;
   /** Optional diagnostic log callback wired by the graph for observability. */
   log?: (
     level: 'debug' | 'info' | 'warn' | 'error',
@@ -2586,6 +2593,10 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
   const contextPruningSettings = resolveContextPruningSettings(
     factoryParams.contextPruningConfig
   );
+  const formattingReserve = Math.max(
+    0,
+    Math.round(factoryParams.formattingReserveTokens ?? 0)
+  );
 
   return function pruneMessages(params: PruneMessagesParams): {
     context: BaseMessage[];
@@ -3221,7 +3232,8 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
       lastCutOffIndex === 0 &&
       calibratedTotalTokens +
         calibratedReplyPrimerTokens +
-        currentInstructionTokens <=
+        currentInstructionTokens +
+        formattingReserve <=
         pruningBudget
     ) {
       return {
@@ -3255,6 +3267,10 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
       calibrationRatio > 0
         ? Math.round(currentInstructionTokens / calibrationRatio)
         : currentInstructionTokens;
+    const rawSpaceFormattingReserve =
+      calibrationRatio > 0
+        ? Math.round(formattingReserve / calibrationRatio)
+        : formattingReserve;
 
     const {
       context: initialContext,
@@ -3262,7 +3278,7 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
       messagesToRefine,
       remainingContextTokens: initialRemainingContextTokens,
     } = getMessagesWithinTokenLimit({
-      maxContextTokens: rawSpaceBudget,
+      maxContextTokens: Math.max(0, rawSpaceBudget - rawSpaceFormattingReserve),
       messages: params.messages,
       indexTokenCountMap,
       startType: params.startType,
@@ -3384,7 +3400,7 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
         });
 
         const retryResult = getMessagesWithinTokenLimit({
-          maxContextTokens: pruningBudget,
+          maxContextTokens: Math.max(0, pruningBudget - formattingReserve),
           messages: emergencyMessages,
           indexTokenCountMap,
           startType: params.startType,
@@ -3435,7 +3451,9 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
      *  directly comparable with pruningBudget and prePruneContextTokens */
     const rawRemaining = Math.max(
       0,
-      initialRemainingContextTokens + reclaimedTokens
+      initialRemainingContextTokens +
+        reclaimedTokens +
+        rawSpaceFormattingReserve
     );
     const remainingContextTokens = Math.max(
       0,

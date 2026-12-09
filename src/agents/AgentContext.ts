@@ -693,6 +693,12 @@ export class AgentContext {
    * disturbing a `maxContextTokens` that no correction ever touched.
    */
   private _preOverflowMaxContextTokens?: number;
+  /**
+   * Provider-space headroom the pruner leaves for wire formatting it cannot
+   * see. Grown only by a local pre-invoke overflow and cleared with the rest
+   * of the run's overflow state.
+   */
+  private _formattingReserveTokens: number = 0;
   private correctedContextBudgetMode?: t.ContextBudgetMode;
 
   get summarizationBudgetMode(): t.ContextBudgetMode {
@@ -2223,6 +2229,22 @@ export class AgentContext {
     return this._overflowRecoveryAttempts;
   }
 
+  get formattingReserveTokens(): number {
+    return this._formattingReserveTokens;
+  }
+
+  /** Whether an overflow correction of this run moved the budget itself. */
+  get contextBudgetCorrected(): boolean {
+    return this.correctedContextBudgetMode != null;
+  }
+
+  /** Sets the formatting headroom the next pruner leaves; never shrinks it within a run. */
+  reserveFormattingTokens(tokens: number): void {
+    if (Number.isFinite(tokens) && tokens > this._formattingReserveTokens) {
+      this._formattingReserveTokens = Math.ceil(tokens);
+    }
+  }
+
   shouldSummarizeOverflow(): boolean {
     return (
       this.summarizationEnabled === true &&
@@ -2584,6 +2606,7 @@ export class AgentContext {
     this.correctedContextBudgetMode = undefined;
     this._lastOverflowPromptTokens = undefined;
     this._overflowRecoveryAttempts = 0;
+    this._formattingReserveTokens = 0;
   }
 
   clearSummary(): void {
