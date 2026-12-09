@@ -4094,9 +4094,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             formatting:
               primary && projection.availableMessageTokens != null
                 ? {
-                  overshootTokens:
+                  formattingTokens:
                       projection.projectedMessageTokens -
-                      projection.availableMessageTokens,
+                      projection.availableMessageTokens +
+                      Math.min(
+                        projection.availableMessageTokens,
+                        Math.max(0, contextUsage?.remainingContextTokens ?? 0)
+                      ),
                   availableMessageTokens: projection.availableMessageTokens,
                 }
                 : undefined,
@@ -4918,13 +4922,21 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
            * projection when one exists so unlike provider formats are never
            * compared through the primary's cheaper pre-projection estimate.
            */
-          if (agentContext.overflowRecoveryStalled(recoveryPromptEstimate)) {
+          const stalled = agentContext.overflowRecoveryStalled(
+            recoveryPromptEstimate
+          );
+          /** Headroom that freed nothing still leaves the budget correction untried. */
+          const headroomStalled =
+            stalled &&
+            agentContext.formattingReserveTokens > 0 &&
+            !agentContext.contextBudgetCorrected;
+          if (stalled && !headroomStalled) {
             return null;
           }
           const formatting =
             fallbackContext == null ? localMeasurement?.formatting : undefined;
           const formattingRecovery =
-            formatting != null && agentContext.tokenCounter != null
+            !stalled && formatting != null && agentContext.tokenCounter != null
               ? planFormattingOverflowRecovery({
                 provider: agentContext.provider,
                 formatting,

@@ -2233,6 +2233,11 @@ export class AgentContext {
     return this._formattingReserveTokens;
   }
 
+  /** Whether an overflow correction of this run moved the budget itself. */
+  get contextBudgetCorrected(): boolean {
+    return this.correctedContextBudgetMode != null;
+  }
+
   /** Sets the formatting headroom the next pruner leaves; never shrinks it within a run. */
   reserveFormattingTokens(tokens: number): void {
     if (Number.isFinite(tokens) && tokens > this._formattingReserveTokens) {

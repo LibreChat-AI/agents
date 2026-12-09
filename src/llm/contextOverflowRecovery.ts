@@ -45,10 +45,10 @@ const MIN_MESSAGE_HEADROOM_TOKENS = 2_000;
 /** Bound on forced-compaction retries per agent, per run. */
 export const DEFAULT_MAX_OVERFLOW_RECOVERIES = 2;
 
-/** Headroom added per token of measured formatting overshoot. */
+/** Headroom reserved per token of measured formatting. */
 const FORMATTING_RESERVE_GROWTH = 1.5;
 
-/** Flat headroom added with every formatting overshoot. */
+/** Flat headroom reserved on top of the measured formatting. */
 const FORMATTING_RESERVE_MARGIN_TOKENS = 256;
 
 /**
@@ -85,8 +85,11 @@ export interface OverflowRecoveryPlan {
 
 /** What the local pre-invoke measurement saw when formatting overran the budget. */
 export interface FormattingOverflow {
-  /** Tokens by which the formatted payload exceeded the message budget. */
-  overshootTokens: number;
+  /**
+   * Tokens formatting added past what the pruner packed: the overshoot plus
+   * the room the pruner had left, including any headroom already reserved.
+   */
+  formattingTokens: number;
   /** Message budget the payload was measured against. */
   availableMessageTokens: number;
 }
@@ -216,13 +219,12 @@ function resolveTargetBudget(
  * after provider formatting. Shrinking the budget does not help a cost spread
  * across the retained history: the pruner and the measurement share the
  * budget, so a smaller one is packed just as full and the same formatting
- * overruns it again. The retry keeps the budget and widens the headroom the
- * pruner leaves for formatting, past the overshoot by a margin so one
- * re-prune normally suffices.
+ * overruns it again. The retry keeps the budget and reserves headroom for the
+ * measured formatting, with a margin so one re-prune normally suffices.
  *
- * Returns `null` when the headroom would pass its share of the message
- * budget, leaving the caller's budget correction to drop the few messages
- * that carry the cost.
+ * Returns `null` when the headroom would not grow, or would pass its share of
+ * the message budget, leaving the caller's budget correction to drop the few
+ * messages that carry the cost.
  */
 export function planFormattingOverflowRecovery({
   provider,
@@ -238,21 +240,21 @@ export function planFormattingOverflowRecovery({
   attemptsSoFar: number;
   maxAttempts?: number;
 }): OverflowRecoveryPlan | null {
-  const { overshootTokens, availableMessageTokens } = formatting;
+  const { formattingTokens, availableMessageTokens } = formatting;
   if (
     attemptsSoFar >= maxAttempts ||
-    !isUsable(overshootTokens) ||
+    !isUsable(formattingTokens) ||
     !isUsable(availableMessageTokens)
   ) {
     return null;
   }
   const formattingReserveTokens =
-    reserveTokens +
-    Math.ceil(overshootTokens * FORMATTING_RESERVE_GROWTH) +
+    Math.ceil(formattingTokens * FORMATTING_RESERVE_GROWTH) +
     FORMATTING_RESERVE_MARGIN_TOKENS;
   if (
+    formattingReserveTokens <= reserveTokens ||
     formattingReserveTokens >
-    availableMessageTokens * MAX_FORMATTING_RESERVE_SHARE
+      availableMessageTokens * MAX_FORMATTING_RESERVE_SHARE
   ) {
     return null;
   }

@@ -1,5 +1,9 @@
 import { describe, expect, it } from '@jest/globals';
-import { HumanMessage, AIMessage } from '@langchain/core/messages';
+import {
+  SystemMessage,
+  HumanMessage,
+  AIMessage,
+} from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
 import { createPruneMessages } from '@/messages/prune';
@@ -63,5 +67,15 @@ describe('formatting reserve', () => {
     const messages = conversation(9);
     expect(prune(messages).context).toHaveLength(messages.length);
     expect(prune(messages, 450).context.length).toBeLessThan(messages.length);
+  });
+
+  it('reserves headroom when the history starts with a system message', () => {
+    const messages = [new SystemMessage('instructions'), ...conversation(30)];
+    const full = prune(messages);
+    const reserved = prune(messages, 450);
+
+    expect(reserved.context.length).toBeLessThan(full.context.length);
+    expect(reserved.context[0]?.getType()).toBe('system');
+    expect(reserved.remainingContextTokens).toBeGreaterThanOrEqual(450);
   });
 });

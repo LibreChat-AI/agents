@@ -3278,13 +3278,13 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
       messagesToRefine,
       remainingContextTokens: initialRemainingContextTokens,
     } = getMessagesWithinTokenLimit({
-      maxContextTokens: rawSpaceBudget,
+      maxContextTokens: Math.max(0, rawSpaceBudget - rawSpaceFormattingReserve),
       messages: params.messages,
       indexTokenCountMap,
       startType: params.startType,
       thinkingEnabled: factoryParams.thinkingEnabled,
       tokenCounter: factoryParams.tokenCounter,
-      instructionTokens: rawSpaceInstructionTokens + rawSpaceFormattingReserve,
+      instructionTokens: rawSpaceInstructionTokens,
       reasoningType: usesBedrockThinking
         ? ContentTypes.REASONING_CONTENT
         : ContentTypes.THINKING,
@@ -3400,13 +3400,13 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
         });
 
         const retryResult = getMessagesWithinTokenLimit({
-          maxContextTokens: pruningBudget,
+          maxContextTokens: Math.max(0, pruningBudget - formattingReserve),
           messages: emergencyMessages,
           indexTokenCountMap,
           startType: params.startType,
           thinkingEnabled: factoryParams.thinkingEnabled,
           tokenCounter: factoryParams.tokenCounter,
-          instructionTokens: currentInstructionTokens + formattingReserve,
+          instructionTokens: currentInstructionTokens,
           reasoningType: usesBedrockThinking
             ? ContentTypes.REASONING_CONTENT
             : ContentTypes.THINKING,

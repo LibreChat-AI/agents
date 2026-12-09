@@ -403,43 +403,45 @@ describe('planContextOverflowRecovery', () => {
 
 describe('planFormattingOverflowRecovery', () => {
   const formatting = {
-    overshootTokens: 1_115,
+    formattingTokens: 1_200,
     availableMessageTokens: 170_438,
   };
 
-  it('keeps the budget and reserves past the overshoot', () => {
+  it('keeps the budget and reserves past the measured formatting', () => {
     const plan = planFormattingOverflowRecovery({
       provider: Providers.OPENAI,
       formatting,
       attemptsSoFar: 0,
     });
     expect(plan?.budgetTokens).toBeUndefined();
-    expect(plan?.formattingReserveTokens).toBeGreaterThan(1_115);
+    expect(plan?.formattingReserveTokens).toBeGreaterThan(1_200);
     expect(plan?.info.provider).toBe(Providers.OPENAI);
   });
 
-  it('grows the headroom the rejected payload already had', () => {
+  it('declines headroom that would not grow past what the payload already had', () => {
     const first = planFormattingOverflowRecovery({
       provider: Providers.OPENAI,
       formatting,
       attemptsSoFar: 0,
     });
-    const second = planFormattingOverflowRecovery({
-      provider: Providers.OPENAI,
-      formatting,
-      reserveTokens: first?.formattingReserveTokens,
-      attemptsSoFar: 1,
-    });
-    expect(second?.formattingReserveTokens).toBe(
-      2 * (first?.formattingReserveTokens ?? 0)
-    );
+    expect(
+      planFormattingOverflowRecovery({
+        provider: Providers.OPENAI,
+        formatting,
+        reserveTokens: first?.formattingReserveTokens,
+        attemptsSoFar: 1,
+      })
+    ).toBeNull();
   });
 
   it('leaves a concentrated cost to the budget correction', () => {
     expect(
       planFormattingOverflowRecovery({
         provider: Providers.OPENAI,
-        formatting: { overshootTokens: 28_714, availableMessageTokens: 18_628 },
+        formatting: {
+          formattingTokens: 28_714,
+          availableMessageTokens: 18_628,
+        },
         attemptsSoFar: 0,
       })
     ).toBeNull();
@@ -455,11 +457,11 @@ describe('planFormattingOverflowRecovery', () => {
     ).toBeNull();
   });
 
-  it('declines a measurement that did not overshoot', () => {
+  it('declines a measurement without formatting', () => {
     expect(
       planFormattingOverflowRecovery({
         provider: Providers.OPENAI,
-        formatting: { overshootTokens: 0, availableMessageTokens: 170_438 },
+        formatting: { formattingTokens: 0, availableMessageTokens: 170_438 },
         attemptsSoFar: 0,
       })
     ).toBeNull();
