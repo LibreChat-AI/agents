@@ -235,11 +235,11 @@ export class CustomChatGoogleGenerativeAI extends ChatGoogleGenerativeAI {
       total_tokens: usageMetadata.totalTokenCount ?? 0,
     };
 
-    if ((usageMetadata.cachedContentTokenCount ?? 0) > 0) {
-      output.input_token_details ??= {};
-      output.input_token_details.cache_read =
-        usageMetadata.cachedContentTokenCount;
-    }
+    // Gemini omits `cachedContentTokenCount` on a miss; a response that carries usage reports zero reads
+    output.input_token_details = {
+      ...output.input_token_details,
+      cache_read: usageMetadata.cachedContentTokenCount ?? 0,
+    };
 
     // gemini-3-pro-preview has bracket based tracking of tokens per request
     if (model === 'gemini-3-pro-preview') {

@@ -147,6 +147,28 @@ describe('Vertex Hydrogen native history', () => {
     expect(generation.message.usage_metadata).toBeUndefined();
   });
 
+  test('reports a missing cached count as zero reads, streamed or not', () => {
+    const miss = structuredClone(response);
+    if (!('usageMetadata' in miss.data))
+      throw new Error('Invalid response fixture');
+    Reflect.deleteProperty(miss.data.usageMetadata, 'cachedContentTokenCount');
+    const model = createModel();
+    const streamed =
+      model.decodeGeneration(miss)?.generationInfo?.usage_metadata;
+    const message = model.decode(miss, false);
+    const usageOnly = structuredClone(miss);
+    if (!('candidates' in usageOnly.data))
+      throw new Error('Invalid response fixture');
+    Reflect.deleteProperty(usageOnly.data.candidates[0], 'content');
+    const trailing =
+      model.decodeGeneration(usageOnly)?.generationInfo?.usage_metadata;
+    expect(streamed?.input_token_details).toEqual({ cache_read: 0 });
+    expect(trailing?.input_token_details).toEqual({ cache_read: 0 });
+    expect(message).toMatchObject({
+      usage_metadata: { input_token_details: { cache_read: 0 } },
+    });
+  });
+
   test.each([false, true])(
     'preserves the safety error for contentless candidates in stream=%s @scenario:vertex-safety-failure',
     (stream) => {

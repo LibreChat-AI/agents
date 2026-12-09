@@ -5,7 +5,7 @@ import {
   HumanMessage,
 } from '@langchain/core/messages';
 import type { EnhancedGenerateContentResponse } from '@google/generative-ai';
-import type { BaseMessage } from '@langchain/core/messages';
+import type { UsageMetadata } from '@langchain/core/messages';
 import { toLangChainContent } from '@/messages/langchain';
 import { CustomChatGoogleGenerativeAI } from './index';
 import { GoogleTransport } from './transport';
@@ -34,6 +34,39 @@ function createModel(): CustomChatGoogleGenerativeAI {
   });
 }
 
+async function usageOf(
+  stream: boolean,
+  usageMetadata: NonNullable<EnhancedGenerateContentResponse['usageMetadata']>
+): Promise<UsageMetadata | undefined> {
+  const responseWithUsage = { ...response, usageMetadata };
+  const model = createModel();
+  if (!stream) {
+    jest
+      .spyOn(GoogleTransport.prototype, 'generateContent')
+      .mockResolvedValue({ response: responseWithUsage });
+    const result = await model._generate([new HumanMessage('Question.')], {});
+    return (result.generations[0].message as AIMessage).usage_metadata;
+  }
+  async function* responses(): AsyncGenerator<EnhancedGenerateContentResponse> {
+    yield responseWithUsage;
+  }
+  jest
+    .spyOn(GoogleTransport.prototype, 'generateContentStream')
+    .mockResolvedValue({
+      stream: responses(),
+    });
+  let combined = new AIMessageChunk('');
+  for await (const chunk of model._streamResponseChunks(
+    [new HumanMessage('Question.')],
+    {}
+  )) {
+    if (!(chunk.message instanceof AIMessageChunk))
+      throw new Error('Expected AI chunk');
+    combined = combined.concat(chunk.message);
+  }
+  return combined.usage_metadata;
+}
+
 describe('Google Hydrogen request configuration', () => {
   test.each([false, true])(
     'counts thinking as output and cached input on stream=%s @scenario:google-thinking-usage',
@@ -46,43 +79,25 @@ describe('Google Hydrogen request configuration', () => {
         cachedContentTokenCount: 1,
         promptTokensDetails: [],
       };
-      const responseWithUsage = { ...response, usageMetadata };
-      const model = createModel();
-      let message: BaseMessage;
-      if (stream) {
-        async function* responses(): AsyncGenerator<EnhancedGenerateContentResponse> {
-          yield responseWithUsage;
-        }
-        jest
-          .spyOn(GoogleTransport.prototype, 'generateContentStream')
-          .mockResolvedValue({
-            stream: responses(),
-          });
-        let combined = new AIMessageChunk('');
-        for await (const chunk of model._streamResponseChunks(
-          [new HumanMessage('Question.')],
-          {}
-        )) {
-          if (!(chunk.message instanceof AIMessageChunk))
-            throw new Error('Expected AI chunk');
-          combined = combined.concat(chunk.message);
-        }
-        message = combined;
-      } else {
-        jest
-          .spyOn(GoogleTransport.prototype, 'generateContent')
-          .mockResolvedValue({ response: responseWithUsage });
-        message = (await model._generate([new HumanMessage('Question.')], {}))
-          .generations[0].message;
-      }
-      expect(message).toMatchObject({
-        usage_metadata: {
-          input_tokens: 3,
-          output_tokens: 6,
-          total_tokens: 9,
-          input_token_details: { cache_read: 1 },
-        },
+      const usage = await usageOf(stream, usageMetadata);
+      expect(usage).toMatchObject({
+        input_tokens: 3,
+        output_tokens: 6,
+        total_tokens: 9,
+        input_token_details: { cache_read: 1 },
       });
+    }
+  );
+
+  test.each([false, true])(
+    'reports a missing cached count as zero reads on stream=%s',
+    async (stream) => {
+      const usage = await usageOf(stream, {
+        promptTokenCount: 3,
+        candidatesTokenCount: 2,
+        totalTokenCount: 5,
+      });
+      expect(usage?.input_token_details).toEqual({ cache_read: 0 });
     }
   );
 
