@@ -1,9 +1,10 @@
 import { describe, expect, it } from '@jest/globals';
 import {
   getBlindRecoveryBudget,
-  planContextOverflowRecovery,
-  DEFAULT_MAX_OVERFLOW_RECOVERIES,
   translateRecoveryBudget,
+  planContextOverflowRecovery,
+  planFormattingOverflowRecovery,
+  DEFAULT_MAX_OVERFLOW_RECOVERIES,
 } from '@/llm/contextOverflowRecovery';
 import { OVERFLOW_SIGNATURES } from '@/utils/__tests__/fixtures/contextOverflowSignatures';
 import { clampCalibrationRatio } from '@/messages';
@@ -397,5 +398,70 @@ describe('planContextOverflowRecovery', () => {
 
     expect(plan).not.toBeNull();
     expect(plan?.budgetTokens).toBeUndefined();
+  });
+});
+
+describe('planFormattingOverflowRecovery', () => {
+  const formatting = {
+    overshootTokens: 1_115,
+    availableMessageTokens: 170_438,
+  };
+
+  it('keeps the budget and reserves past the overshoot', () => {
+    const plan = planFormattingOverflowRecovery({
+      provider: Providers.OPENAI,
+      formatting,
+      attemptsSoFar: 0,
+    });
+    expect(plan?.budgetTokens).toBeUndefined();
+    expect(plan?.formattingReserveTokens).toBeGreaterThan(1_115);
+    expect(plan?.info.provider).toBe(Providers.OPENAI);
+  });
+
+  it('grows the headroom the rejected payload already had', () => {
+    const first = planFormattingOverflowRecovery({
+      provider: Providers.OPENAI,
+      formatting,
+      attemptsSoFar: 0,
+    });
+    const second = planFormattingOverflowRecovery({
+      provider: Providers.OPENAI,
+      formatting,
+      reserveTokens: first?.formattingReserveTokens,
+      attemptsSoFar: 1,
+    });
+    expect(second?.formattingReserveTokens).toBe(
+      2 * (first?.formattingReserveTokens ?? 0)
+    );
+  });
+
+  it('leaves a concentrated cost to the budget correction', () => {
+    expect(
+      planFormattingOverflowRecovery({
+        provider: Providers.OPENAI,
+        formatting: { overshootTokens: 28_714, availableMessageTokens: 18_628 },
+        attemptsSoFar: 0,
+      })
+    ).toBeNull();
+  });
+
+  it('declines once the recovery allowance is spent', () => {
+    expect(
+      planFormattingOverflowRecovery({
+        provider: Providers.OPENAI,
+        formatting,
+        attemptsSoFar: DEFAULT_MAX_OVERFLOW_RECOVERIES,
+      })
+    ).toBeNull();
+  });
+
+  it('declines a measurement that did not overshoot', () => {
+    expect(
+      planFormattingOverflowRecovery({
+        provider: Providers.OPENAI,
+        formatting: { overshootTokens: 0, availableMessageTokens: 170_438 },
+        attemptsSoFar: 0,
+      })
+    ).toBeNull();
   });
 });

@@ -45,6 +45,20 @@ const MIN_MESSAGE_HEADROOM_TOKENS = 2_000;
 /** Bound on forced-compaction retries per agent, per run. */
 export const DEFAULT_MAX_OVERFLOW_RECOVERIES = 2;
 
+/** Headroom added per token of measured formatting overshoot. */
+const FORMATTING_RESERVE_GROWTH = 1.5;
+
+/** Flat headroom added with every formatting overshoot. */
+const FORMATTING_RESERVE_MARGIN_TOKENS = 256;
+
+/**
+ * Largest share of the message budget formatting headroom may claim. An
+ * overshoot past it comes from a few heavily formatted messages, which
+ * headroom cannot remove because the pruner keeps the newest messages
+ * whatever they cost; a smaller budget drops them instead.
+ */
+const MAX_FORMATTING_RESERVE_SHARE = 0.5;
+
 export interface OverflowRecoveryPlan {
   /** Budget the retry should target, in provider token units when known. */
   budgetTokens?: number;
@@ -62,6 +76,19 @@ export interface OverflowRecoveryPlan {
    * fold the completion allowance into the latter.
    */
   observedCalibrationRatio?: number;
+  /**
+   * Formatting headroom the retry's pruner should leave. Set only for an
+   * overflow no provider reported, where the budget itself was right.
+   */
+  formattingReserveTokens?: number;
+}
+
+/** What the local pre-invoke measurement saw when formatting overran the budget. */
+export interface FormattingOverflow {
+  /** Tokens by which the formatted payload exceeded the message budget. */
+  overshootTokens: number;
+  /** Message budget the payload was measured against. */
+  availableMessageTokens: number;
 }
 
 export interface OverflowRecoveryParams {
@@ -182,6 +209,57 @@ function resolveTargetBudget(
     return maxContextTokens * BLIND_SHRINK_RATIO;
   }
   return null;
+}
+
+/**
+ * Plans the retry for a prompt the local pre-invoke measurement rejected
+ * after provider formatting. Shrinking the budget does not help a cost spread
+ * across the retained history: the pruner and the measurement share the
+ * budget, so a smaller one is packed just as full and the same formatting
+ * overruns it again. The retry keeps the budget and widens the headroom the
+ * pruner leaves for formatting, past the overshoot by a margin so one
+ * re-prune normally suffices.
+ *
+ * Returns `null` when the headroom would pass its share of the message
+ * budget, leaving the caller's budget correction to drop the few messages
+ * that carry the cost.
+ */
+export function planFormattingOverflowRecovery({
+  provider,
+  formatting,
+  reserveTokens = 0,
+  attemptsSoFar,
+  maxAttempts = DEFAULT_MAX_OVERFLOW_RECOVERIES,
+}: {
+  provider: ProviderName;
+  formatting: FormattingOverflow;
+  /** Headroom the rejected payload was already packed with. */
+  reserveTokens?: number;
+  attemptsSoFar: number;
+  maxAttempts?: number;
+}): OverflowRecoveryPlan | null {
+  const { overshootTokens, availableMessageTokens } = formatting;
+  if (
+    attemptsSoFar >= maxAttempts ||
+    !isUsable(overshootTokens) ||
+    !isUsable(availableMessageTokens)
+  ) {
+    return null;
+  }
+  const formattingReserveTokens =
+    reserveTokens +
+    Math.ceil(overshootTokens * FORMATTING_RESERVE_GROWTH) +
+    FORMATTING_RESERVE_MARGIN_TOKENS;
+  if (
+    formattingReserveTokens >
+    availableMessageTokens * MAX_FORMATTING_RESERVE_SHARE
+  ) {
+    return null;
+  }
+  return {
+    info: { kind: 'context_window', source: 'langchain', provider },
+    formattingReserveTokens,
+  };
 }
 
 /**
