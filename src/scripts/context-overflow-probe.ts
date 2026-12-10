@@ -553,12 +553,6 @@ const PROBE_MATRIX: ProbeTarget[] = [
   },
   {
     provider: Providers.ANTHROPIC,
-    model: 'claude-sonnet-4-5-20250929',
-    contextWindow: 200_000,
-    tier: 'full',
-  },
-  {
-    provider: Providers.ANTHROPIC,
     model: 'claude-sonnet-4-6',
     contextWindow: 200_000,
     tier: 'full',
