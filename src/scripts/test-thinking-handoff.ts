@@ -63,7 +63,7 @@ async function testThinkingHandoff() {
         agentId: 'code_reviewer',
         provider: Providers.ANTHROPIC,
         clientOptions: {
-          modelName: 'claude-sonnet-4-5-20250929',
+          modelName: 'claude-haiku-4-5',
           apiKey: process.env.ANTHROPIC_API_KEY,
           thinking: {
             type: 'enabled',
