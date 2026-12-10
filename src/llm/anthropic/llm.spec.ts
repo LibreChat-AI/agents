@@ -2718,10 +2718,10 @@ test('Can handle google function calling blocks in content', async () => {
   expect(res.content.length).toBeGreaterThan(1);
 });
 
-describe('Opus 4.1', () => {
+describe('Opus 5.5', () => {
   test('works without passing any args', async () => {
     const model = new ChatAnthropic({
-      model: 'claude-opus-4-1',
+      model: 'claude-opus-5-5',
     });
 
     const response = await model.invoke(
@@ -2733,11 +2733,8 @@ describe('Opus 4.1', () => {
 
   test('works with streaming and thinking', async () => {
     const model = new ChatAnthropic({
-      model: 'claude-opus-4-1',
-      thinking: {
-        type: 'enabled',
-        budget_tokens: 1024,
-      },
+      model: 'claude-opus-5-5',
+      thinking: { type: 'adaptive' },
     });
 
     const response = await model.invoke(
@@ -2805,7 +2802,7 @@ describe('Opus 4.5', () => {
 test("won't modify structured output content if outputVersion is set", async () => {
   const schema = z.object({ name: z.string() });
   const model = new ChatAnthropic({
-    model: 'claude-opus-4-1',
+    model: modelName,
     outputVersion: 'v1',
   });
 
@@ -2819,7 +2816,7 @@ test("won't modify structured output content if outputVersion is set", async () 
 describe('will work with native structured output', () => {
   const schema = z.object({ name: z.string() });
 
-  test.each(['claude-opus-4-1', 'claude-sonnet-5-5'])(
+  test.each(['claude-opus-5-5', 'claude-sonnet-5-5'])(
     'works with %s',
     async (structuredOutputModelName) => {
       const model = new ChatAnthropic({
