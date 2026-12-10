@@ -5,6 +5,46 @@ import {
 } from './index';
 import { calculateMaxToolCallInputChars, HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 
+describe('Responses reasoning summaries', () => {
+  it.each([
+    { name: 'empty', parts: [] as [number, string][], expected: [] },
+    { name: 'single', parts: [[0, 'Thinking']], expected: ['Thinking'] },
+    {
+      name: 'streamed',
+      parts: [
+        [0, ''],
+        [0, 'First '],
+        [0, 'part'],
+        [1, 'Second part'],
+      ],
+      expected: ['First part', 'Second part'],
+    },
+  ])('strips indexes from $name summaries', ({ parts, expected }) => {
+    const message = new AIMessage({
+      content: '',
+      additional_kwargs: {
+        reasoning: {
+          id: 'rs_summary',
+          type: 'reasoning',
+          summary: parts.map(([index, text]) => ({
+            index,
+            text,
+            type: 'summary_text',
+          })),
+        },
+      },
+    });
+
+    const items = _convertMessagesToOpenAIResponsesParams([message]);
+
+    expect(items[0]).toEqual({
+      id: 'rs_summary',
+      type: 'reasoning',
+      summary: expected.map((text) => ({ type: 'summary_text', text })),
+    });
+  });
+});
+
 describe('_convertMessagesToOpenAIParams', () => {
   it('includes reasoning_content for assistant messages in tool-call context when requested', () => {
     const messages = [
@@ -221,6 +261,43 @@ describe('_convertMessagesToOpenAIParams', () => {
 
     expect(typeof defaultContent).toBe('string');
     expect(openRouterContent).toEqual(toolMessage.content);
+  });
+
+  it('sends a plain tool result as the text block the tail marker produces', () => {
+    const plain = new ToolMessage({
+      content: 'result body',
+      tool_call_id: 'call_plain',
+    });
+    const marked = new ToolMessage({
+      content: [
+        {
+          type: 'text',
+          text: 'result body',
+          cache_control: { type: 'ephemeral', ttl: '1h' },
+        },
+      ],
+      tool_call_id: 'call_plain',
+    });
+    const convert = (message: ToolMessage): unknown =>
+      _convertMessagesToOpenAIParams([message], 'anthropic/claude-sonnet-4', {
+        preserveToolCacheControl: true,
+      })[0].content;
+
+    expect(convert(plain)).toEqual([{ type: 'text', text: 'result body' }]);
+    const plainBlock = new ToolMessage({
+      content: [{ type: 'text', text: 'result body' }],
+      tool_call_id: 'call_plain',
+    });
+    expect(convert(plainBlock)).toEqual([{ type: 'text', text: 'result body' }]);
+    expect(JSON.stringify(convert(marked))).toBe(
+      JSON.stringify([
+        {
+          type: 'text',
+          text: 'result body',
+          cache_control: { type: 'ephemeral', ttl: '1h' },
+        },
+      ])
+    );
   });
 
   it('bounds direct structured tool-call args without invoking accessors or toJSON', () => {

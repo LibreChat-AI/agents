@@ -18,8 +18,7 @@ import type * as e from '@/common/enum';
 import type * as g from '@/types/graph';
 import type * as l from '@/types/llm';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type ZodObjectAny = z.ZodObject<any, any, any, any>;
+export type ZodObjectAny = z.ZodObject;
 export type BaseGraphConfig = {
   llmConfig: l.LLMConfig;
   provider?: l.ProviderName;
@@ -34,8 +33,15 @@ export type LegacyGraphConfig = BaseGraphConfig & {
     /** `streamLimits` is excluded because legacy graphs receive limits only
      * via the top-level `RunConfig.streamLimits`; accepting the field here
      * would type-check but be silently ignored by `createLegacyGraph`.
-     * Required provider-text protection also belongs only to RunConfig. */
-    'provider' | 'clientOptions' | 'agents' | 'streamLimits' | 'providerTextProtection'
+     * Required provider-text protection also belongs only to RunConfig, as
+     * does the attachment resolver. */
+    | 'provider'
+    | 'clientOptions'
+    | 'agents'
+    | 'streamLimits'
+    | 'providerTextProtection'
+    | 'toolResultProtection'
+    | 'resolveAttachment'
   > &
   Omit<g.AgentInputs, 'provider' | 'clientOptions' | 'agentId'>;
 
@@ -338,6 +344,12 @@ export type RunConfig = {
    * opt-in. See {@link StreamLimits}.
    */
   providerTextProtection?: g.StandardGraphInput['providerTextProtection'];
+  /** Host inspection of selected tools' result text. Default off. */
+  toolResultProtection?: g.StandardGraphInput['toolResultProtection'];
+  /** Resolves attachments that messages carry by reference, for every graph of the run. */
+  resolveAttachment?: g.StandardGraphInput['resolveAttachment'];
+  /** Optional host queue for a top-level standard graph; never inherited by child graphs. */
+  claimQueuedCompaction?: g.StandardGraphInput['claimQueuedCompaction'];
   streamLimits?: StreamLimits;
   returnContent?: boolean;
   tokenCounter?: TokenCounter;

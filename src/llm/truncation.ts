@@ -43,6 +43,62 @@ function normalizeStopValue(value: unknown): TruncationStopReason | null {
   return null;
 }
 
+/** Normalizes native invoke and stream stop reasons without hiding conflicting fields. */
+export function getProviderStopReasons(
+  message:
+    | Pick<BaseMessage, 'response_metadata' | 'additional_kwargs'>
+    | undefined
+    | null
+): string[] {
+  const meta = message?.response_metadata as
+    | Record<string, unknown>
+    | undefined;
+  const additionalKwargs = message?.additional_kwargs as
+    | Record<string, unknown>
+    | undefined;
+  if (meta == null && additionalKwargs == null) {
+    return [];
+  }
+
+  const messageStop = meta?.messageStop as { stopReason?: unknown } | undefined;
+  const incompleteDetails = meta?.incomplete_details as
+    | { reason?: unknown }
+    | undefined;
+  const candidates: unknown[] = [
+    meta?.stopReason,
+    meta?.stop_reason,
+    meta?.finish_reason,
+    meta?.finishReason,
+    messageStop?.stopReason,
+    incompleteDetails?.reason,
+    additionalKwargs?.stop_reason,
+  ];
+
+  const reasons: string[] = [];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const reason = candidate.trim().toLowerCase();
+    if (reason !== '') reasons.push(reason);
+  }
+  return reasons;
+}
+
+/**
+ * Whether Anthropic paused the turn (`stop_reason: 'pause_turn'`). Anthropic
+ * returns this when a long-running server tool loop hit its iteration limit;
+ * the caller is expected to send the response back unchanged so the turn
+ * continues. Reads the same invoke (`response_metadata`) and stream
+ * (`additional_kwargs`) fields as {@link getProviderStopReasons}.
+ */
+export function isPauseTurn(
+  message:
+    | Pick<BaseMessage, 'response_metadata' | 'additional_kwargs'>
+    | undefined
+    | null
+): boolean {
+  return getProviderStopReasons(message).includes('pause_turn');
+}
+
 /**
  * Reads the truncation stop reason off a message, covering every provider
  * shape we stream:
@@ -63,31 +119,7 @@ export function getTruncationStopReason(
     | undefined
     | null
 ): TruncationStopReason | null {
-  const meta = message?.response_metadata as
-    | Record<string, unknown>
-    | undefined;
-  const additionalKwargs = message?.additional_kwargs as
-    | Record<string, unknown>
-    | undefined;
-  if (meta == null && additionalKwargs == null) {
-    return null;
-  }
-
-  const messageStop = meta?.messageStop as { stopReason?: unknown } | undefined;
-  const incompleteDetails = meta?.incomplete_details as
-    | { reason?: unknown }
-    | undefined;
-  const candidates: unknown[] = [
-    meta?.stopReason,
-    meta?.stop_reason,
-    meta?.finish_reason,
-    meta?.finishReason,
-    messageStop?.stopReason,
-    incompleteDetails?.reason,
-    additionalKwargs?.stop_reason,
-  ];
-
-  for (const candidate of candidates) {
+  for (const candidate of getProviderStopReasons(message)) {
     const normalized = normalizeStopValue(candidate);
     if (normalized != null) {
       return normalized;

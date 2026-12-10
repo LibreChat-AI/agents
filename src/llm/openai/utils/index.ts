@@ -38,6 +38,7 @@ import type {
 import type { ToolCall, ToolCallChunk } from '@langchain/core/messages/tool';
 import {
   getBoundedCacheControlledTextToolContent,
+  getBoundedSingleTextToolContent,
   getComputerCallOutputScreenshot,
   isComputerCallOutputMessage,
   serializeStructuredValueBounded,
@@ -364,8 +365,23 @@ export function _convertMessagesToOpenAIParams(
 
     let hasReasoningBlock = false;
 
+    let toolText: string | undefined;
+    if (role === 'tool' && options?.preserveToolCacheControl === true) {
+      toolText =
+        typeof message.content === 'string'
+          ? message.content
+          : getBoundedSingleTextToolContent(
+            message.content,
+            HARD_MAX_TOOL_RESULT_CHARS
+          );
+    }
+
     let content: unknown;
-    if (
+    if (toolText != null && toolText !== '') {
+      // The tail breakpoint needs a text block; sending every tool result as
+      // one keeps its bytes the same before and after the marker moves on.
+      content = [{ type: 'text', text: toolText }];
+    } else if (
       role === 'tool' &&
       typeof message.content !== 'string' &&
       !isComputerCallOutputMessage(message)
@@ -560,7 +576,7 @@ function _convertReasoningSummaryToOpenAIResponsesParams(
   reasoning: ChatOpenAIReasoningSummary
 ): OpenAIClient.Responses.ResponseReasoningItem {
   // combine summary parts that have the the same index and then remove the indexes
-  const summary = (
+  const summary: OpenAIClient.Responses.ResponseReasoningItem.Summary[] = (
     reasoning.summary.length > 1
       ? reasoning.summary.reduce(
         (acc, curr) => {
@@ -576,9 +592,7 @@ function _convertReasoningSummaryToOpenAIResponsesParams(
         [{ ...reasoning.summary[0] }]
       )
       : reasoning.summary
-  ).map((s) =>
-    Object.fromEntries(Object.entries(s).filter(([k]) => k !== 'index'))
-  ) as OpenAIClient.Responses.ResponseReasoningItem.Summary[];
+  ).map(({ index: _index, ...part }) => part);
 
   return {
     ...reasoning,

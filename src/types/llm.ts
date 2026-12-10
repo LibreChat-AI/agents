@@ -74,7 +74,12 @@ export type AnthropicReasoning = {
 export type GoogleThinkingConfig = {
   thinkingBudget?: number;
   includeThoughts?: boolean;
-  thinkingLevel?: 'THINKING_LEVEL_UNSPECIFIED' | 'LOW' | 'MEDIUM' | 'HIGH';
+  thinkingLevel?:
+    | 'THINKING_LEVEL_UNSPECIFIED'
+    | 'LOW'
+    | 'MEDIUM'
+    | 'HIGH'
+    | 'XHIGH';
 };
 /** GPT-5.6 managed-request passthrough fields, shared by the OpenAI and
  *  Azure wrappers that both read them. */
@@ -130,6 +135,12 @@ export type AnthropicClientOptions = Omit<AnthropicInput, 'thinking'> &
      * 5-minute behavior.
      */
     promptCacheTtl?: PromptCacheTtl;
+    /**
+     * Ask the API to drop replayed thinking blocks that no longer match the
+     * conversation prefix instead of rejecting the request. Set by the SDK
+     * when `AgentInputs.providerReasoningReplay` is enabled.
+     */
+    dropMismatchedThinkingBlocks?: boolean;
   };
 export type MistralAIClientOptions = ChatMistralAIInput &
   StreamSmoothingOptions;
@@ -150,10 +161,19 @@ export type BedrockAnthropicInput = ChatBedrockConverseInput &
      * server-side, so the default is safe to leave on.
      */
     promptCacheTtl?: PromptCacheTtl;
+    /**
+     * Retry a request once without signed reasoning when Bedrock rejects the
+     * replayed blocks. Set by the SDK when `AgentInputs.providerReasoningReplay`
+     * is enabled.
+     */
+    retryWithoutReasoningOnRejection?: boolean;
   };
 export type BedrockConverseClientOptions = BedrockAnthropicInput;
 export type BedrockAnthropicClientOptions = BedrockAnthropicInput;
-export type GoogleClientOptions = GoogleGenerativeAIChatInput &
+export type GoogleClientOptions = Omit<
+  GoogleGenerativeAIChatInput,
+  'thinkingConfig'
+> &
   StreamSmoothingOptions & {
     customHeaders?: RequestOptions['customHeaders'];
     thinkingConfig?: GoogleThinkingConfig;
@@ -226,9 +246,13 @@ export type ProviderClientOptionsConfig =
       clientOptions: ClientOptions;
     };
 
+export type ContextBudgetMode = 'input' | 'window';
+
 export type FallbackConfig = ProviderClientOptionsConfig & {
   /** Context window used to corroborate ambiguous fallback overflow errors. */
   maxContextTokens?: number;
+  /** Applies to an explicit maxContextTokens; inherited ceilings retain their source units. */
+  contextBudgetMode?: ContextBudgetMode;
 };
 
 type LLMConfigFor<P extends CustomProviderName> = SharedLLMConfig<P> &

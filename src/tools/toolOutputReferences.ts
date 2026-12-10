@@ -10,7 +10,12 @@
  * Subsequent tool calls can pipe a previous output into their args by
  * embedding `{{tool<idx>turn<turn>}}` inside any string argument;
  * {@link ToolOutputReferenceRegistry.resolve} walks the args and
- * substitutes the placeholders immediately before invocation.
+ * substitutes the placeholders immediately before invocation. Backslashes
+ * directly before a placeholder follow the usual escape rule: each pair
+ * collapses to one literal backslash, and a remaining single backslash is
+ * removed and escapes the placeholder, which then passes through as literal
+ * text without a registry lookup. So `\{{tool0turn0}}` is the literal
+ * placeholder and `\\{{tool0turn0}}` is a backslash followed by the output.
  *
  * The registry stores the *raw, untruncated* tool output so a later
  * `{{…}}` substitution pipes the full payload into the next tool —
@@ -31,6 +36,7 @@ import {
 } from '@/utils/truncation';
 import { isComputerCallOutputMessage } from '@/utils/toolContent';
 import { INTENT_ARG } from '@/tools/intentArg';
+import type { ToolMessageRefMetadata } from '@/types/messages';
 
 /** Parses a stringified JSON object arg; undefined for anything else. */
 function parseStringifiedArgsObject(
@@ -78,9 +84,54 @@ export function buildReferencePrefix(key: string): string {
   return `[ref: ${key}]`;
 }
 
+/**
+ * Whether `args` may hold a `{{toolNturnM}}` placeholder: any string value
+ * containing `{{tool`. Only such calls persist the arguments the model wrote,
+ * since their substituted form can carry whole stored outputs. Walks the
+ * values without serializing them; a near miss such as `{{toolbar}}` only
+ * means the completion compares two identical forms and keeps one.
+ */
+export function hasReferencePlaceholder(args: unknown): boolean {
+  return hasAnyPlaceholder(args);
+}
+
 /** Stable registry key for a tool output. */
 export function buildReferenceKey(toolIndex: number, turn: number): string {
   return `tool${toolIndex}turn${turn}`;
+}
+
+const REFERENCE_KEY_TURN_PATTERN = /^tool\d+turn(\d+)$/;
+
+/**
+ * Fields that persist a tool result's reference labels on the completed
+ * `tool_call` part, so a restored history re-creates the same `[ref: …]`
+ * and `[unresolved refs: …]` markers the live run showed the model.
+ */
+export function buildCompletionRefFields(
+  meta: ToolMessageRefMetadata | undefined
+): { ref?: string; unresolved_refs?: string[] } {
+  const ref = readRefKey(meta as Record<string, unknown> | undefined);
+  const unresolved = readUnresolvedRefs(meta as Record<string, unknown> | undefined);
+  return {
+    ...(ref != null && { ref }),
+    ...(unresolved.length > 0 && { unresolved_refs: unresolved }),
+  };
+}
+
+/**
+ * First turn number not used by any `_refKey` in `messages`. Seeds the
+ * registry so keys stay unique across the conversation instead of
+ * restarting at `turn0` on every run.
+ */
+export function nextReferenceTurn(messages: BaseMessage[]): number {
+  let next = 0;
+  for (const m of messages) {
+    if (m._getType() !== 'tool') continue;
+    const key = readRefKey(m.additional_kwargs);
+    const match = key != null ? REFERENCE_KEY_TURN_PATTERN.exec(key) : null;
+    if (match != null) next = Math.max(next, Number(match[1]) + 1);
+  }
+  return next;
 }
 
 export type ToolOutputReferenceRegistryOptions = {
@@ -118,6 +169,7 @@ export type ResolveResult<T> = {
  * point in time, ignoring any subsequent registrations.
  */
 export interface ToolOutputResolveView {
+  readonly availableKeys?: readonly string[];
   resolve<T>(args: T, options?: ResolveOptions): ResolveResult<T>;
 }
 
@@ -130,6 +182,8 @@ export interface ToolOutputResolveView {
  */
 export type ResolveOptions = {
   substituteIntentKey?: boolean;
+  /** Detached pre-editor input; unchanged string leaves stay literal. */
+  previouslyResolved?: Record<string, unknown> | string;
 };
 
 /**
@@ -152,6 +206,11 @@ export type ResolvedArgsByCallId = Map<string, Record<string, unknown>>;
 
 const EMPTY_ENTRIES: ReadonlyMap<string, string> = new Map<string, string>();
 
+const BACKSLASH = 0x5c;
+
+/** Keys a snapshot offers as a correction hint for an unknown reference. */
+const AVAILABLE_KEY_HINT_LIMIT = 10;
+
 /**
  * Per-run state bucket held inside the registry. Each distinct
  * `run_id` gets its own bucket so overlapping concurrent runs on a
@@ -162,6 +221,8 @@ class RunStateBucket {
   entries: Map<string, string> = new Map();
   totalSize: number = 0;
   turnCounter: number = 0;
+  /** Whether the turn counter has been raised past the run's history. */
+  historySeeded: boolean = false;
   warnedNonStringTools: Set<string> = new Set();
 }
 
@@ -196,9 +257,11 @@ export class ToolOutputReferenceRegistry {
   private readonly maxTotalSize: number;
   private readonly maxActiveRuns: number;
   /**
-   * Local stateful matcher used only by `replaceInString`. Kept
-   * off-module so callers of the exported `TOOL_OUTPUT_REF_PATTERN`
-   * never see a stale `lastIndex`.
+   * Global matcher used only by `replaceInString`. Kept off-module so
+   * callers of the exported `TOOL_OUTPUT_REF_PATTERN` never see a stale
+   * `lastIndex`. Leading backslashes are counted by hand rather than
+   * matched: a `\\*` prefix would backtrack quadratically over a long
+   * backslash run that no placeholder follows.
    */
   private static readonly PLACEHOLDER_MATCHER = /\{\{(tool\d+turn\d+)\}\}/g;
 
@@ -288,9 +351,7 @@ export class ToolOutputReferenceRegistry {
 
   /**
    * Returns `true` when `key` is currently stored in `runId`'s bucket.
-   * Used by {@link annotateMessagesForLLM} to gate transient annotation
-   * on whether the registry still owns the referenced output (a stale
-   * `_refKey` from a prior run silently no-ops here).
+   * Placeholder resolution depends on this; labelling does not.
    */
   has(runId: string | undefined, key: string): boolean {
     return this.runStates.get(this.keyFor(runId))?.entries.has(key) ?? false;
@@ -349,6 +410,27 @@ export class ToolOutputReferenceRegistry {
     return bucket.turnCounter++;
   }
 
+  /** Raises `runId`'s turn counter to at least `turn`; never lowers it. */
+  seedTurn(runId: string | undefined, turn: number): void {
+    const bucket = this.getOrCreate(runId);
+    bucket.turnCounter = Math.max(bucket.turnCounter, turn);
+  }
+
+  /**
+   * Raises `runId`'s turn counter past every key in `messages`, once per
+   * run. A ToolNode calls this with the graph state it runs on, which
+   * includes history a checkpointer restored and the run's input lacked.
+   */
+  seedTurnFromHistory(runId: string | undefined, messages: BaseMessage[]): void {
+    const bucket = this.getOrCreate(runId);
+    if (bucket.historySeeded) return;
+    bucket.historySeeded = true;
+    bucket.turnCounter = Math.max(
+      bucket.turnCounter,
+      nextReferenceTurn(messages)
+    );
+  }
+
   /**
    * Records that `toolName` has been warned about in `runId` (returns
    * `true` on the first call per run, `false` after). Used by
@@ -378,7 +460,7 @@ export class ToolOutputReferenceRegistry {
     args: T,
     options?: ResolveOptions
   ): ResolveResult<T> {
-    if (!hasAnyPlaceholder(args)) {
+    if (options?.previouslyResolved == null && !hasAnyPlaceholder(args)) {
       return { resolved: args, unresolved: [] };
     }
     const bucket = this.runStates.get(this.keyFor(runId));
@@ -402,6 +484,10 @@ export class ToolOutputReferenceRegistry {
       ? new Map(bucket.entries)
       : EMPTY_ENTRIES;
     return {
+      /** Newest registrations: the key a model mistyped is usually recent. */
+      get availableKeys(): readonly string[] {
+        return [...entries.keys()].slice(-AVAILABLE_KEY_HINT_LIMIT);
+      },
       resolve: <T>(args: T, options?: ResolveOptions): ResolveResult<T> =>
         this.resolveAgainst(entries, args, options),
     };
@@ -421,7 +507,10 @@ export class ToolOutputReferenceRegistry {
   }
 
   /** Restore batch inputs without rolling back graph-owned concurrent outputs. */
-  resumeBatch(runId: string, state: ToolOutputReferenceState): ToolOutputResolveView {
+  resumeBatch(
+    runId: string,
+    state: ToolOutputReferenceState
+  ): ToolOutputResolveView {
     if (!this.runStates.has(runId)) {
       this.restoreState(runId, state);
     }
@@ -457,24 +546,26 @@ export class ToolOutputReferenceRegistry {
     args: T,
     options?: ResolveOptions
   ): ResolveResult<T> {
-    if (!hasAnyPlaceholder(args)) {
+    if (options?.previouslyResolved == null && !hasAnyPlaceholder(args)) {
       return { resolved: args, unresolved: [] };
     }
     const exemptIntentKey = options?.substituteIntentKey !== true;
     const unresolved = new Set<string>();
-    /**
-     * Providers may deliver the args OBJECT as a JSON string. A plain
-     * string-root transform would expand placeholders inside the `intent`
-     * label too, bypassing the top-level exclusion below — parse, transform
-     * key-aware, and re-serialize so the label stays verbatim while every
-     * other field still substitutes. Only taken when an `intent` key is
-     * actually present; other strings keep the fast raw-string path.
-     */
-    if (exemptIntentKey && typeof args === 'string') {
+    /** Parse object-shaped provider args before substitution so keys, intent
+     * labels and JSON escaping obey the same contract as object inputs. */
+    if (typeof args === 'string') {
       const parsedRoot = parseStringifiedArgsObject(args);
-      if (parsedRoot != null && INTENT_ARG in parsedRoot) {
+      if (parsedRoot != null) {
         const resolved = JSON.stringify(
-          this.transform(entries, parsedRoot, unresolved, true)
+          this.transform(
+            entries,
+            parsedRoot,
+            unresolved,
+            exemptIntentKey,
+            typeof options?.previouslyResolved === 'string'
+              ? parseStringifiedArgsObject(options.previouslyResolved)
+              : options?.previouslyResolved
+          )
         ) as T;
         return { resolved, unresolved: Array.from(unresolved) };
       }
@@ -483,7 +574,8 @@ export class ToolOutputReferenceRegistry {
       entries,
       args,
       unresolved,
-      exemptIntentKey
+      exemptIntentKey,
+      options?.previouslyResolved
     ) as T;
     return { resolved, unresolved: Array.from(unresolved) };
   }
@@ -492,13 +584,25 @@ export class ToolOutputReferenceRegistry {
     entries: ReadonlyMap<string, string>,
     value: unknown,
     unresolved: Set<string>,
-    exemptRootIntent = false
+    exemptRootIntent = false,
+    previouslyResolved?: unknown
   ): unknown {
     if (typeof value === 'string') {
+      if (value === previouslyResolved) return value;
       return this.replaceInString(entries, value, unresolved);
     }
     if (Array.isArray(value)) {
-      return value.map((item) => this.transform(entries, item, unresolved));
+      return value.map((item, index) =>
+        this.transform(
+          entries,
+          item,
+          unresolved,
+          false,
+          Array.isArray(previouslyResolved)
+            ? previouslyResolved[index]
+            : undefined
+        )
+      );
     }
     if (value !== null && typeof value === 'object') {
       const source = value as Record<string, unknown>;
@@ -513,7 +617,16 @@ export class ToolOutputReferenceRegistry {
         next[key] =
           exemptRootIntent && key === INTENT_ARG
             ? item
-            : this.transform(entries, item, unresolved);
+            : this.transform(
+              entries,
+              item,
+              unresolved,
+              false,
+              previouslyResolved != null &&
+                  typeof previouslyResolved === 'object'
+                ? (previouslyResolved as Record<string, unknown>)[key]
+                : undefined
+            );
       }
       return next;
     }
@@ -528,17 +641,31 @@ export class ToolOutputReferenceRegistry {
     if (input.indexOf('{{tool') === -1) {
       return input;
     }
-    return input.replace(
-      ToolOutputReferenceRegistry.PLACEHOLDER_MATCHER,
-      (match, key: string) => {
-        const stored = entries.get(key);
-        if (stored == null) {
-          unresolved.add(key);
-          return match;
-        }
-        return stored;
+    let output = '';
+    let cursor = 0;
+    for (const match of input.matchAll(
+      ToolOutputReferenceRegistry.PLACEHOLDER_MATCHER
+    )) {
+      const [placeholder, key] = match;
+      let start = match.index;
+      while (start > cursor && input.charCodeAt(start - 1) === BACKSLASH) {
+        start--;
       }
-    );
+      const backslashes = match.index - start;
+      const replacement =
+        backslashes % 2 === 1 ? placeholder : entries.get(key);
+      if (replacement == null) {
+        /** Left verbatim: the caller rejects the call on any unresolved key. */
+        unresolved.add(key);
+        continue;
+      }
+      output +=
+        input.slice(cursor, start) +
+        '\\'.repeat(backslashes >> 1) +
+        replacement;
+      cursor = match.index + placeholder.length;
+    }
+    return cursor === 0 ? input : output + input.slice(cursor);
   }
 
   private evictWithinBucket(bucket: RunStateBucket): void {
@@ -585,6 +712,15 @@ function hasAnyPlaceholder(value: unknown): boolean {
     return false;
   }
   return false;
+}
+
+const EMPTY_RESOLVED_ARGS: Record<string, unknown> = Object.freeze({});
+
+/** Detached editor baseline; reference-free inputs need no retained values. */
+export function snapshotResolvedArgs(
+  args: Record<string, unknown>
+): Record<string, unknown> {
+  return hasAnyPlaceholder(args) ? structuredClone(args) : EMPTY_RESOLVED_ARGS;
 }
 
 /**
@@ -728,32 +864,27 @@ function arraysShallowEqual(a: unknown, b: readonly string[]): boolean {
 /**
  * Lazy projection that, given a registry and a runId, returns a new
  * `messages` array where each `ToolMessage` carrying ref metadata is
- * projected into a transient copy with annotated content (when the ref
- * is live in the registry) and with the framework-owned `additional_
- * kwargs` keys (`_refKey`, `_refScope`, `_unresolvedRefs`) stripped
- * regardless of whether annotation applied. The original input array
- * and its messages are never mutated.
+ * projected into a transient copy with annotated content and with the
+ * framework-owned `additional_kwargs` keys (`_refKey`, `_refScope`,
+ * `_unresolvedRefs`) stripped. The original input array and its
+ * messages are never mutated.
  *
- * Annotation is gated on registry presence: a stale `_refKey` from a
- * prior run (e.g. one that survived in persisted history) silently
- * no-ops on the *content* side. The strip-metadata side still runs so
- * stale framework keys never leak onto the wire under any custom or
- * future provider serializer that might transmit `additional_kwargs`.
- * `_unresolvedRefs` is always meaningful and is not gated.
+ * The label is the output's name, not a registry lookup: `_refKey` is
+ * persisted with the tool result and restored with the history, so a
+ * message is labelled identically in the run that produced it and in
+ * every later run, whether or not the registry still holds the output.
+ * Resolving a placeholder is what depends on the registry.
  *
- * **Feature-disabled fast path:** when the host hasn't enabled the
- * tool-output-reference feature, the registry is `undefined` and this
- * function returns the input array reference-equal *without iterating
- * a single message*. The loop is exclusive to the feature-enabled
- * code path.
+ * This holds in a run with the feature off as well (no registry, e.g.
+ * code execution switched off since the round ran): a restored round
+ * keeps the label the earlier turns sent, so the request stays a prefix
+ * continuation of theirs.
  */
 export function annotateMessagesForLLM(
   messages: BaseMessage[],
-  registry: ToolOutputReferenceRegistry | undefined,
-  runId: string | undefined
+  _registry: ToolOutputReferenceRegistry | undefined,
+  _runId?: string
 ): BaseMessage[] {
-  if (registry == null) return messages;
-
   /**
    * Lazy-allocate the output array so the common case (no ToolMessage
    * carries framework metadata) returns the input reference-equal with
@@ -789,18 +920,7 @@ export function annotateMessagesForLLM(
     const refKey = readRefKey(meta);
     const unresolved = readUnresolvedRefs(meta);
 
-    /**
-     * Prefer the message-stamped `_refScope` for the registry lookup.
-     * For named runs it equals the current `runId`; for anonymous
-     * invocations it carries the per-batch synthetic scope minted by
-     * ToolNode (`\0anon-<n>`), which `runId` from config cannot
-     * recover. Falling back to `runId` keeps backward compatibility
-     * with messages stamped before this field existed.
-     */
-    const lookupScope = readRefScope(meta) ?? runId;
-    const liveRef =
-      refKey != null && registry.has(lookupScope, refKey) ? refKey : undefined;
-    const annotates = liveRef != null || unresolved.length > 0;
+    const annotates = refKey != null || unresolved.length > 0;
 
     const tm = m as ToolMessage;
     let nextContent: ToolMessage['content'] = tm.content;
@@ -808,7 +928,7 @@ export function annotateMessagesForLLM(
     if (annotates && typeof tm.content === 'string') {
       nextContent = annotateToolOutputWithReference(
         tm.content,
-        liveRef,
+        refKey,
         unresolved
       );
     } else if (annotates && Array.isArray(tm.content)) {
@@ -829,10 +949,10 @@ export function annotateMessagesForLLM(
        * prepended.
        */
       const prefixBlocks: Array<{ type: 'text'; text: string }> = [];
-      if (liveRef != null) {
+      if (refKey != null) {
         prefixBlocks.push({
           type: 'text',
-          text: buildReferencePrefix(liveRef),
+          text: buildReferencePrefix(refKey),
         });
       }
       if (unresolved.length > 0) {
@@ -850,8 +970,8 @@ export function annotateMessagesForLLM(
     }
 
     /**
-     * Project unconditionally: even when no annotation applies (stale
-     * `_refKey` or non-annotatable content), `cloneToolMessageWithContent`
+     * Project unconditionally: even when no annotation applies
+     * (non-annotatable content), `cloneToolMessageWithContent`
      * runs `stripFrameworkRefMetadata` on `additional_kwargs` so the
      * framework-owned keys never reach the wire.
      */
@@ -871,19 +991,6 @@ function readRefKey(
   meta: Record<string, unknown> | undefined
 ): string | undefined {
   const v = meta?._refKey;
-  return typeof v === 'string' ? v : undefined;
-}
-
-/**
- * Reads `_refScope` defensively from untyped `additional_kwargs`.
- * Mirrors {@link readRefKey} — non-string scopes are dropped (the
- * caller falls back to the run-derived scope) rather than passed into
- * the registry as a malformed key.
- */
-function readRefScope(
-  meta: Record<string, unknown> | undefined
-): string | undefined {
-  const v = meta?._refScope;
   return typeof v === 'string' ? v : undefined;
 }
 

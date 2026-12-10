@@ -28,16 +28,20 @@ import {
   AnthropicThinkingBlockParam,
   AnthropicRedactedThinkingBlockParam,
   AnthropicServerToolUseBlockParam,
-  AnthropicWebSearchToolResultBlockParam,
   isAnthropicImageBlockParam,
   AnthropicSearchResultBlockParam,
   AnthropicCompactionBlockParam,
   AnthropicToolResponse,
+  AnthropicMessageParam,
+  AnthropicTextCitationParam,
+  AnthropicContentBlockParam,
+  AnthropicDocumentCitationParam,
 } from '../types';
 import {
   cloneToolMessageWithContent,
   serializeStructuredValueBounded,
 } from '@/utils/toolContent';
+import { isAnthropicServerToolResultType } from '@/messages/anthropicServerTools';
 import { isReasoningContentBlock } from '@/messages/reasoningTypes';
 import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 import { Constants } from '@/common';
@@ -167,9 +171,10 @@ function hoistToolResultCacheControl(
     return { content, cacheControl: undefined };
   }
   let cacheControl: unknown;
-  const stripped = content.map((block) => {
+  const stripped = content.map((part) => {
+    const block = part as MessageContentComplex | null;
     if (typeof block !== 'object' || block == null || isProxy(block)) {
-      return block;
+      return part;
     }
     try {
       const descriptors = Object.getOwnPropertyDescriptors(block);
@@ -210,7 +215,7 @@ function unwrapToolMessageResultContent(content: ToolMessage['content']): {
     return { content, cacheControl: undefined, isError: undefined };
   }
 
-  const block = content[0];
+  const block = content[0] as MessageContentComplex | null;
   if (typeof block !== 'object' || block == null || isProxy(block)) {
     return { content, cacheControl: undefined, isError: undefined };
   }
@@ -303,6 +308,27 @@ function unwrapToolMessageResultContent(content: ToolMessage['content']): {
   }
 }
 
+/**
+ * A lone plain text block is the same tool result as its string, which is
+ * how restored history carries it; the tail cache marker turns a string into
+ * that block, so collapsing it keeps the bytes stable when the marker moves.
+ */
+function toPlainTextResult(
+  content: string | MessageContentComplex[]
+): string | MessageContentComplex[] {
+  if (!Array.isArray(content) || content.length !== 1) {
+    return content;
+  }
+  const [block] = content;
+  const isPlainText =
+    typeof block === 'object' &&
+    block.type === 'text' &&
+    typeof block.text === 'string' &&
+    block.text !== '' &&
+    Object.keys(block).every((key) => key === 'type' || key === 'text');
+  return isPlainText ? (block.text as string) : content;
+}
+
 function _ensureMessageContents(
   messages: BaseMessage[]
 ): (SystemMessage | HumanMessage | AIMessage)[] {
@@ -366,12 +392,14 @@ function _ensureMessageContents(
             ? hoistToolResultCacheControl(formattedContent)
             : { content: undefined, cacheControl: undefined };
         const cacheControl = unwrapped.cacheControl ?? innerCacheControl;
+        const resultContent =
+          hoistedContent != null ? toPlainTextResult(hoistedContent) : undefined;
         updatedMsgs.push(
           new HumanMessage({
             content: [
               {
                 type: 'tool_result',
-                ...(hoistedContent != null ? { content: hoistedContent } : {}),
+                ...(resultContent != null ? { content: resultContent } : {}),
                 ...(unwrapped.isError != null
                   ? { is_error: unwrapped.isError }
                   : {}),
@@ -650,7 +678,6 @@ function _formatContent(message: BaseMessage) {
     'tool_result',
     'input_json_delta',
     'server_tool_use',
-    'web_search_tool_result',
     'web_search_result',
   ];
   const textTypes = ['text', 'text_delta'];
@@ -694,46 +721,60 @@ function _formatContent(message: BaseMessage) {
         const corrected: AnthropicServerToolUseBlockParam = {
           type: 'server_tool_use',
           id: rawPart.id as string,
-          name: (rawPart.name ?? 'web_search') as 'web_search',
+          name: (rawPart.name ??
+            'web_search') as AnthropicServerToolUseBlockParam['name'],
           input: coerceAnthropicToolUseInput(rawPart.input ?? rawPart.args),
+          ...(rawPart.caller != null
+            ? {
+              caller:
+                  rawPart.caller as AnthropicServerToolUseBlockParam['caller'],
+            }
+            : {}),
+          ...(rawPart.cache_control != null
+            ? {
+              cache_control:
+                  rawPart.cache_control as AnthropicServerToolUseBlockParam['cache_control'],
+            }
+            : {}),
         };
         return corrected;
       }
 
-      /**
-       * Normalize web_search_tool_result blocks into a clean shape.
-       * Same rationale as above — the block may carry extra properties from
-       * streaming (input, index, etc.) that the API rejects. Rebuild cleanly.
-       */
+      const isServerResult = isAnthropicServerToolResultType(contentPart.type);
       if (
+        isServerResult ||
+        ((contentPart.type === 'text' || contentPart.type === 'tool_result') &&
         'tool_use_id' in contentPart &&
-        typeof (contentPart as Record<string, unknown>).tool_use_id ===
-          'string' &&
-        (
-          (contentPart as Record<string, unknown>).tool_use_id as string
-        ).startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) &&
-        'content' in contentPart
+          typeof contentPart.tool_use_id === 'string' &&
+          contentPart.tool_use_id.startsWith(
+            Constants.ANTHROPIC_SERVER_TOOL_PREFIX
+          ))
       ) {
-        const rawPart = contentPart as Record<string, unknown>;
-        const content = rawPart.content;
-        const isValidContent =
-          Array.isArray(content) ||
-          (content != null &&
-            typeof content === 'object' &&
-            'type' in content &&
-            (content as Record<string, unknown>).type ===
-              'web_search_tool_result_error');
-
-        if (isValidContent) {
-          const corrected: AnthropicWebSearchToolResultBlockParam = {
-            type: 'web_search_tool_result',
-            tool_use_id: rawPart.tool_use_id as string,
-            content:
-              content as AnthropicWebSearchToolResultBlockParam['content'],
-          };
-          return corrected;
+        const { tool_use_id, content, caller, cache_control } =
+          contentPart as Record<string, unknown>;
+        const type = isServerResult
+          ? contentPart.type
+          : 'web_search_tool_result';
+        if (
+          typeof tool_use_id !== 'string' ||
+          !tool_use_id.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ||
+          content == null ||
+          typeof content !== 'object' ||
+          (type === 'web_search_tool_result'
+            ? !Array.isArray(content) &&
+              (!('type' in content) ||
+                content.type !== 'web_search_tool_result_error')
+            : Array.isArray(content))
+        ) {
+          return null;
         }
-        return null;
+        return {
+          type,
+          tool_use_id,
+          content,
+          ...(caller != null ? { caller } : {}),
+          ...(cache_control != null ? { cache_control } : {}),
+        };
       }
 
       /**
@@ -749,22 +790,14 @@ function _formatContent(message: BaseMessage) {
         typeof contentPart.name === 'string' &&
         'args' in contentPart
       ) {
-        let args = contentPart.args;
-        if (typeof args === 'string') {
-          try {
-            args = JSON.parse(args);
-          } catch {
-            args = {};
-          }
-        }
-        if (args == null || typeof args !== 'object' || Array.isArray(args)) {
-          args = {};
-        }
-        return _convertLangChainToolCallToAnthropic({
-          id: contentPart.id,
+        const caller = 'caller' in contentPart ? contentPart.caller : undefined;
+        return {
+          type: 'tool_use' as const,
+          id: normalizeAnthropicToolCallId(contentPart.id),
           name: contentPart.name,
-          args: args as Record<string, unknown>,
-        });
+          input: coerceAnthropicToolUseInput(contentPart.args),
+          ...(caller != null ? { caller } : {}),
+        };
       }
 
       /**
@@ -1213,9 +1246,87 @@ export function _convertMessagesToAnthropicPayload(
     }
   });
   return {
-    messages: mergeMessages(formattedMessages),
+    messages: dropOrphanDocumentCitations(mergeMessages(formattedMessages)),
     system,
   } as AnthropicMessageCreateParams;
+}
+
+const isDocumentCitation = (
+  citation: AnthropicTextCitationParam
+): citation is AnthropicDocumentCitationParam =>
+  citation.type === 'char_location' ||
+  citation.type === 'page_location' ||
+  citation.type === 'content_block_location';
+
+/**
+ * Documents a block puts in the request: a document block itself, documents a client tool
+ * returned, or the page a web fetch returned. Citations index into all of them.
+ */
+function countDocuments(block: AnthropicContentBlockParam): number {
+  switch (block.type) {
+  case 'document':
+    return 1;
+  case 'tool_result':
+    return Array.isArray(block.content)
+      ? block.content.filter((inner) => inner.type === 'document').length
+      : 0;
+  case 'web_fetch_tool_result':
+    return block.content.type === 'web_fetch_result' ? 1 : 0;
+  default:
+    return 0;
+  }
+}
+
+/**
+ * Removes document citations whose `document_index` points past the documents this request
+ * carries. A replayed answer keeps the citations it was given, but compaction or pruning can send
+ * it without the user message that held the documents, and Anthropic rejects such a request with
+ * "Invalid document index". The answer's text stays; only the dangling citation goes.
+ */
+export function dropOrphanDocumentCitations(
+  messages: AnthropicMessageParam[]
+): AnthropicMessageParam[] {
+  let documentCount = 0;
+  let maxCitedIndex = -1;
+  for (const message of messages) {
+    if (typeof message.content === 'string') continue;
+    for (const block of message.content) {
+      documentCount += countDocuments(block);
+      if (block.type !== 'text' || block.citations == null) continue;
+      for (const citation of block.citations) {
+        if (
+          isDocumentCitation(citation) &&
+          citation.document_index > maxCitedIndex
+        ) {
+          maxCitedIndex = citation.document_index;
+        }
+      }
+    }
+  }
+  /** Every cited document is in the request (or nothing cites one): nothing to drop or copy. */
+  if (maxCitedIndex < documentCount) return messages;
+
+  const isValid = (citation: AnthropicTextCitationParam): boolean =>
+    !isDocumentCitation(citation) || citation.document_index < documentCount;
+  const result = messages.slice();
+  for (let index = 0; index < result.length; index++) {
+    const { content } = result[index];
+    if (typeof content === 'string') continue;
+    let pruned: AnthropicContentBlockParam[] | undefined;
+    for (let blockIndex = 0; blockIndex < content.length; blockIndex++) {
+      const block = content[blockIndex];
+      if (block.type !== 'text' || block.citations == null) continue;
+      const kept = block.citations.filter(isValid);
+      if (kept.length === block.citations.length) continue;
+      pruned ??= content.slice();
+      const { citations: _dropped, ...rest } = block;
+      pruned[blockIndex] = kept.length > 0 ? { ...rest, citations: kept } : rest;
+    }
+    if (pruned != null) {
+      result[index] = { ...result[index], content: pruned };
+    }
+  }
+  return result;
 }
 
 /** Claude 4.6 and every later release (5.x, Fable, Mythos) reject a trailing assistant prefill. */

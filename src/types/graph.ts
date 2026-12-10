@@ -1,4 +1,6 @@
 import type { ProviderTextProtection } from '@/protection/providerText';
+import type { ToolResultProtection } from '@/protection/toolResult';
+import type { AttachmentResolver } from './attachments';
 // src/types/graph.ts
 import type {
   BaseMessage,
@@ -18,12 +20,14 @@ import type {
   RunStepDeltaEvent,
   RunStepResumeState,
   RunStepClosedEvent,
+  ProviderOutputItemsEvent,
   ToolCallsDispatchedEvent,
   MessageDeltaEvent,
   ReasoningDeltaEvent,
 } from '@/types/stream';
 import type {
   SummarizationNodeInput,
+  ClaimQueuedCompaction,
   SummarizeCompleteEvent,
   CompactionSemanticIndex,
   SummarizationConfig,
@@ -133,6 +137,15 @@ export type BaseGraphState = {
 
 export type AgentSubgraphState = BaseGraphState & {
   summarizationRequest?: SummarizationNodeInput;
+  queuedCompactionApplied?: boolean;
+  queuedCompactionSummary?: {
+    text: string;
+    tokenCount: number;
+    precedesMessages: boolean;
+    /** Absent on older checkpoints. */
+    retainedMessageCount?: number;
+  };
+  queuedCompactionDeferredCount?: number | null;
 };
 
 export type SubagentGraphResult = {
@@ -222,6 +235,7 @@ export interface EventHandler {
       | AgentLogEvent
       | ContextUsageEvent
       | ToolExecuteBatchRequest
+      | ProviderOutputItemsEvent
       | { result: ToolEndEvent },
     metadata?: Record<string, unknown>,
     graph?: StandardGraph | MultiAgentGraph
@@ -410,6 +424,10 @@ export type ModelEndData =
 export type GraphTools = GenericTool[] | BindToolsInput[] | GoogleAIToolType[];
 export type StandardGraphInput = {
   providerTextProtection?: ProviderTextProtection;
+  /** Host inspection of selected tools' result text, for every graph of the run. */
+  toolResultProtection?: ToolResultProtection;
+  /** Resolves attachments that messages carry by reference; see {@link AttachmentResolver}. */
+  resolveAttachment?: AttachmentResolver;
   runId?: string;
   signal?: AbortSignal;
   agents: AgentInputs[];
@@ -463,6 +481,7 @@ export type StandardGraphInput = {
    * provider-safe sealing path without targeting the top-level conversation.
    */
   preemption?: StreamPreemption;
+  claimQueuedCompaction?: ClaimQueuedCompaction;
   /**
    * Stream circuit breakers, forwarded from `RunConfig.streamLimits` and
    * resolved once at graph construction. Enforced by the stream handler on
@@ -645,8 +664,10 @@ export interface SubagentConfig extends SubagentConfigBase {
   agentInputs?: AgentInputs;
   /**
    * Resolve the full child config only after this descriptor is selected.
-   * Eager `agentInputs` take precedence when also supplied. `self` and a
-   * resolver are mutually exclusive and normalization rejects that pairing.
+   * Eager `agentInputs` take precedence when also supplied. A `self` config
+   * may set a resolver only together with `hostArgs` and a `configId`; it then
+   * runs only for calls that pass host arguments, and every other call reuses
+   * the self inputs. Normalization rejects any other `self` + resolver pairing.
    *
    * Resolvers should rebuild inputs from the stable execution context instead
    * of retaining request-owned state. The SDK keeps resolved inputs in memory
@@ -660,7 +681,8 @@ export interface SubagentConfig extends SubagentConfigBase {
   /**
    * Optional per-call arguments the parent model may pass for this subagent,
    * delivered to `resolveAgentInputs` as `context.hostArgs`. Only lazy
-   * configs accept them. Declaring none leaves the tool schema unchanged.
+   * configs and `self` configs with a resolver accept them. Declaring none
+   * leaves the tool schema unchanged.
    */
   hostArgs?: SubagentHostArgSpecs;
   /** When true, reuse the parent's AgentInputs (context isolation without separate config). */
@@ -677,7 +699,8 @@ export interface SingleAgentSubagentConfig extends SubagentConfig {
 
 export interface GraphSubagentConfig extends SubagentConfigBase {
   kind: 'graph';
-  configId?: never;
+  /** Host revision for executable implementations. Required for HITL executable tools, functional prompts, and opaque member options. */
+  configId?: string;
   resolveAgentInputs?: never;
   hostArgs?: never;
   allowNested?: false;
@@ -940,6 +963,25 @@ export type LangfuseToolNodeTracingConfig = {
   enabled?: boolean;
 };
 
+export type LangfusePrivacyConfig = {
+  /**
+   * `metricsOnly` replaces every exported trace and observation input,
+   * output, and metadata value with `redactionText` and disables media
+   * upload, while trace structure, timing, model, usage, and status stay
+   * intact. The default `full` mode exports content unchanged; any other
+   * value is treated as `metricsOnly`.
+   *
+   * The policy masks what runs produce. Run-correlation identity (message,
+   * parent message, agent id and name) is configuration identity and stays,
+   * and host-owned configuration (`tags`, `userId`, `librechatTraceAttributes`)
+   * is exported as configured under every mode, so a host keeps content out
+   * of it.
+   */
+  mode?: 'full' | 'metricsOnly';
+  /** Replacement text used for suppressed content. */
+  redactionText?: string;
+};
+
 export interface LangfuseConfig {
   enabled?: boolean;
   publicKey?: string;
@@ -990,6 +1032,18 @@ export interface LangfuseConfig {
   toolNodeTracing?: LangfuseToolNodeTracingConfig;
   toolOutputTracing?: LangfuseToolOutputTracingConfig;
   /**
+   * Content privacy policy applied to trace data before it leaves the
+   * process. Applies to every export destination the run resolves to.
+   *
+   * Run-level only: shared observations (the root trace, conversation
+   * payloads, activity-phase traces, parent generations embedding subagent
+   * results) carry every agent's content, so a policy only some spans enforce
+   * would leak the rest. An agent overlay setting `metricsOnly` while the run
+   * does not fails closed: export is disabled for those spans instead of
+   * sending content the host asked to suppress.
+   */
+  privacy?: LangfusePrivacyConfig;
+  /**
    * When true, derive the run's root Langfuse trace id deterministically from
    * its `runId` (`sha256(runId)` → 32 hex chars, matching `@langfuse/tracing`
    * `createTraceId`) instead of a random id. This lets external systems attach
@@ -997,6 +1051,12 @@ export interface LangfuseConfig {
    * from the run/message id, without a trace lookup. Default: random ids.
    */
   deterministicTraceId?: boolean;
+  /**
+   * Skills the agent can load with the `skill` tool, reported to Langfuse on
+   * the observations its run starts. `name` matches the tool's `skillName`;
+   * `version` is the skill's Langfuse version, when it has one.
+   */
+  skillsAvailable?: { name: string; version?: number }[];
 }
 
 interface AgentInputFields {
@@ -1022,11 +1082,43 @@ interface AgentInputFields {
   maxContextTokens?: number;
   /** Per-agent Langfuse tracing configuration. */
   langfuse?: LangfuseConfig;
-  /** Dynamic system tail appended after stable instructions without provider cache markers. */
+  /**
+   * Per-turn volatile context appended after the other instructions without
+   * provider cache markers. With Anthropic or OpenRouter prompt caching it
+   * travels as a user message ahead of the newest human message, so a change
+   * every turn leaves the cached history intact.
+   */
   additional_instructions?: string;
+  /**
+   * Per-conversation context that stays the same for a whole conversation
+   * (for example its start time, memory, attached file lists). Kept in the
+   * system message right after `instructions`, never moved, with its own
+   * prompt-cache breakpoint where the provider supports one, so each request
+   * of the conversation extends the previous one while `instructions` stays
+   * shared across conversations. The compaction summary follows it.
+   */
+  conversation_instructions?: string;
   reasoningKey?: 'reasoning_content' | 'reasoning';
+  /**
+   * Opt-in persistence of signed provider reasoning (Anthropic `thinking` /
+   * `redacted_thinking`, Bedrock `reasoningContent`). When set, streamed
+   * `think` parts carry `provider_replay` with the blocks and the identity of
+   * the model that served the call, and Anthropic requests ask the API to
+   * drop thinking blocks that no longer match the conversation prefix instead
+   * of rejecting the request. Pair it with the `replayProviderReasoning`
+   * option of `formatAgentMessages`.
+   */
+  providerReasoningReplay?: boolean;
   /** Format content blocks as strings (for legacy compatibility i.e. Ollama/Azure Serverless) */
   useLegacyContent?: boolean;
+  /**
+   * Whether this agent's model reads image input. `false` replaces every
+   * image in the agent's provider requests (its own calls, fallbacks and
+   * summarization) with a short text marker, so a text-only model in a
+   * multi-agent run never receives images the other agents can read. Unset
+   * sends images unchanged.
+   */
+  vision?: boolean;
   /**
    * Tool definitions for all tools, including deferred and programmatic.
    * Used for tool search and programmatic tool calling.
@@ -1069,7 +1161,9 @@ interface AgentInputFields {
    */
   compactionSemanticIndex?: CompactionSemanticIndex;
   /** Cross-run summary from a previous run, forwarded from formatAgentMessages.
-   *  Injected into the dynamic system tail via AgentContext. */
+   *  With `conversation_instructions` set it is sent as its own user message
+   *  right after the system message, where the run that created it placed it;
+   *  without it, it is injected into the dynamic system tail. */
   initialSummary?: { text: string; tokenCount: number };
   contextPruningConfig?: ContextPruningConfig;
   maxToolResultChars?: number;

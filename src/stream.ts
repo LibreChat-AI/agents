@@ -33,6 +33,7 @@ import {
   CODE_EXECUTION_TOOLS,
   LOCAL_CODING_BUNDLE_NAMES,
 } from '@/common';
+import { resolveClientOptionsModel } from '@/llm/request';
 import {
   getMessageCreationContentMetadata,
   splitAssistantTextContentByPhase,
@@ -55,13 +56,18 @@ import {
   calculateMaxToolResultChars,
   truncateToolResultContent,
 } from '@/utils/truncation';
-import { createToolCallsDispatchedEvent, safeDispatchCustomEvent } from '@/utils/events';
+import {
+  createToolCallsDispatchedEvent,
+  safeDispatchCustomEvent,
+} from '@/utils/events';
 import { resolveToolOutcome, outcomeFieldsFromResult } from '@/tools/intentArg';
 import { snapshotValidatedModelChunk } from '@/graphs/acceptedModelResponse';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { TOOL_OUTPUT_REF_PATTERN } from '@/tools/toolOutputReferences';
+import { getGoogleGroundingMetadata } from '@/tools/search/google';
 import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
+import { applyTextEdits } from '@/tools/search/citations';
 import { isReasoningContentBlock } from '@/messages/core';
 import { composeAbortSignals } from '@/utils/misc';
 import { isGoogleLike } from '@/utils/llm';
@@ -173,6 +179,12 @@ function hasToolOutputReference(value: unknown): boolean {
   return false;
 }
 
+function hasAnthropicServerToolId(toolCall: ToolCall): boolean {
+  return (
+    toolCall.id?.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ?? false
+  );
+}
+
 function isEagerExecutionExcludedTool(
   name: string,
   graph: StandardGraph,
@@ -183,6 +195,11 @@ function isEagerExecutionExcludedTool(
   }
   const excluded = graph.eagerEventToolExecution?.excludeToolNames;
   if (excluded != null && excluded.includes(name)) {
+    return true;
+  }
+  // A protected result must be inspected before its completion is published,
+  // which only the committed ToolNode path guarantees.
+  if (graph.toolResultProtection?.toolNames.includes(name) === true) {
     return true;
   }
   // Run-scoped circuit breaker: once a prestart for this tool diverged from
@@ -456,6 +473,17 @@ function isGoogleServerSideToolContentPart(
   return contentPart.type === 'toolCall' || contentPart.type === 'toolResponse';
 }
 
+function isReasoningContentPart(
+  contentPart: t.MessageContentComplex
+): boolean {
+  return (
+    (contentPart.type?.startsWith(ContentTypes.THINKING) ?? false) ||
+    (contentPart.type?.startsWith(ContentTypes.REASONING) ?? false) ||
+    (contentPart.type?.startsWith(ContentTypes.REASONING_CONTENT) ?? false) ||
+    contentPart.type === 'redacted_thinking'
+  );
+}
+
 function isTextContentPart(contentPart: t.MessageContentComplex): boolean {
   return contentPart.type?.startsWith(ContentTypes.TEXT) ?? false;
 }
@@ -470,6 +498,89 @@ function getReasoningTextFromContentPart(
       ?.text ??
     ''
   );
+}
+
+interface SignedReasoningPart {
+  type?: string;
+  thinking?: string;
+  reasoning?: string;
+  signature?: string;
+  data?: string;
+  reasoningText?: { text?: string; signature?: string };
+  redactedContent?: string;
+}
+
+/** The signed blocks a streamed reasoning part carries, tagged with the model that served the call. */
+function getReasoningReplay(
+  contentPart: t.MessageContentComplex,
+  model: string | undefined
+): t.ProviderReasoningReplay | undefined {
+  const part = contentPart as SignedReasoningPart;
+  if (model == null || model === '') {
+    return undefined;
+  }
+  const hasSignature = typeof part.signature === 'string';
+  if (
+    part.type === ContentTypes.THINKING ||
+    (part.type === ContentTypes.REASONING && hasSignature)
+  ) {
+    const thinking =
+      part.type === ContentTypes.THINKING ? part.thinking : part.reasoning;
+    if (typeof thinking !== 'string' && !hasSignature) {
+      return undefined;
+    }
+    return {
+      anthropic: {
+        model,
+        blocks: [
+          {
+            type: ContentTypes.THINKING,
+            ...(typeof thinking === 'string' && { thinking }),
+            ...(hasSignature && { signature: part.signature }),
+          },
+        ],
+      },
+    };
+  }
+  if (part.type === 'redacted_thinking' && part.data != null && part.data !== '') {
+    return {
+      anthropic: { model, blocks: [{ type: 'redacted_thinking', data: part.data }] },
+    };
+  }
+  if (part.type !== ContentTypes.REASONING_CONTENT) {
+    return undefined;
+  }
+  const { text, signature } = part.reasoningText ?? {};
+  if (typeof text === 'string' || typeof signature === 'string') {
+    return {
+      bedrock: {
+        model,
+        blocks: [
+          {
+            type: ContentTypes.REASONING_CONTENT,
+            reasoningText: {
+              ...(typeof text === 'string' && { text }),
+              ...(typeof signature === 'string' && { signature }),
+            },
+          },
+        ],
+      },
+    };
+  }
+  if (part.redactedContent != null && part.redactedContent !== '') {
+    return {
+      bedrock: {
+        model,
+        blocks: [
+          {
+            type: ContentTypes.REASONING_CONTENT,
+            redactedContent: part.redactedContent,
+          },
+        ],
+      },
+    };
+  }
+  return undefined;
 }
 
 function getReasoningTextFromChunk(
@@ -725,9 +836,12 @@ function createEagerToolExecutionPlan(args: {
   // Drop host-excluded tools only AFTER the batch-level guards above have run
   // against the full batch, so excluding a call never hides a sibling direct
   // tool from `hasDirectToolCallInBatch`. Excluded calls fall through to normal
-  // ToolNode execution; siblings may still eager-execute.
+  // ToolNode execution; siblings may still eager-execute. Provider-executed
+  // server tool calls (`srvtoolu_`, e.g. Anthropic web_search) already ran on
+  // the provider side, so they are never dispatched to the host.
   const candidateToolCalls = unstartedToolCalls.filter(
     (toolCall) =>
+      !hasAnthropicServerToolId(toolCall) &&
       !isEagerExecutionExcludedTool(toolCall.name, graph, agentContext)
   );
   if (candidateToolCalls.length === 0) {
@@ -882,7 +996,8 @@ function startEagerToolExecutions(args: {
     void safeDispatchCustomEvent(
       GraphEvents.ON_TOOL_EXECUTE,
       batchRequest,
-      graph.config
+      graph.config,
+      toolCalls
     )
       .then(() => {
         dispatchSettled = true;
@@ -1366,7 +1481,8 @@ function startPreparedSubagents(
   if ((graph.clientDelegatedToolNames?.size ?? 0) > 0) return;
   // A parsed string call is not executable even if the same event carries
   // sealed raw fragments. Wait for a separately validated complete call.
-  if (chunk.tool_calls?.some((call) => typeof call.args === 'string') === true) return;
+  if (chunk.tool_calls?.some((call) => typeof call.args === 'string') === true)
+    return;
   if (
     (graph as Partial<StandardGraph>).canPrestartSubagents?.(agentContext) !==
       true ||
@@ -1434,6 +1550,15 @@ export function getChunkContent({
     isGoogleLike(provider) &&
     Array.isArray(chunk?.content) &&
     chunk.content.some((c) => isGoogleServerSideToolContentPart(c))
+  ) {
+    return chunk.content;
+  }
+
+  if (
+    provider === Providers.BEDROCK &&
+    Array.isArray(chunk?.content) &&
+    chunk.content.length > 0 &&
+    chunk.content.every((contentPart) => isReasoningContentPart(contentPart))
   ) {
     return chunk.content;
   }
@@ -1688,7 +1813,11 @@ export class ChatModelStreamHandler implements t.EventHandler {
       graph.breakerAbort instanceof AbortController
         ? graph.breakerAbort
         : undefined;
-    const entrySignals = [eventBreaker?.signal, graph.signal, graph.config.signal];
+    const entrySignals = [
+      eventBreaker?.signal,
+      graph.signal,
+      graph.config.signal,
+    ];
     /** Immutable scope captured at handler entry. A reset while this
      * handler is suspended in an await replaces the object, so ONE
      * reference comparison proves the event still belongs to the live run
@@ -1698,10 +1827,12 @@ export class ChatModelStreamHandler implements t.EventHandler {
       entryRunScope != null && graph.runScope !== entryRunScope;
     const throwIfRunBreakerTripped = (): void => {
       for (const signal of entrySignals) {
-        if (signal?.aborted === true &&
-            (signal.reason instanceof StreamLimitExceededError ||
-              signal.reason instanceof PreparedSubagentError ||
-              signal.reason instanceof ProviderTextProtectionError)) {
+        if (
+          signal?.aborted === true &&
+          (signal.reason instanceof StreamLimitExceededError ||
+            signal.reason instanceof PreparedSubagentError ||
+            signal.reason instanceof ProviderTextProtectionError)
+        ) {
           throw signal.reason;
         }
         if (signal?.aborted === true && graph.providerTextProtection != null) {
@@ -1788,8 +1919,15 @@ export class ChatModelStreamHandler implements t.EventHandler {
       return;
     }
     throwIfRunBreakerTripped();
+    if (metadata?.summarization === true) return;
 
     const agentContext = graph.getAgentContext(metadata);
+    const grounding = isGoogleLike(agentContext.provider)
+      ? getGoogleGroundingMetadata(chunk)
+      : undefined;
+    if (grounding != null) {
+      graph.groundSearchCitations(metadata, grounding);
+    }
 
     const content = getChunkContent({
       chunk,
@@ -1923,7 +2061,8 @@ export class ChatModelStreamHandler implements t.EventHandler {
           chunk.response_metadata as Record<string, unknown> | undefined
         );
       const canStreamEager =
-        chunk.tool_calls?.some((call) => typeof call.args === 'string') !== true &&
+        chunk.tool_calls?.some((call) => typeof call.args === 'string') !==
+          true &&
         (allowSequentialSeal || hasExplicitStreamedToolCallSeals(chunk)) &&
         !hasPotentialDirectToolInStreamContext({ graph, agentContext }) &&
         isEagerToolExecutionEnabledForBatch({ graph, metadata, agentContext });
@@ -2170,18 +2309,37 @@ hasToolCallChunks: ${hasToolCallChunks}
         metadata
       );
     } else if (content.every((c) => isReasoningContentBlock(c))) {
+      /** Resolved only for an agent that replays reasoning, not per delta of every stream. */
+      let servingModel: string | undefined;
+      if (agentContext.providerReasoningReplay) {
+        const invokedModel = metadata?.[Constants.INVOKED_MODEL];
+        servingModel =
+          typeof invokedModel === 'string' && invokedModel !== ''
+            ? invokedModel
+            : resolveClientOptionsModel(agentContext.clientOptions);
+      }
       await graph.dispatchReasoningDelta(
         stepId,
         {
-          content: content.map((c) => ({
-            type: ContentTypes.THINK,
-            think:
-              (c as t.ThinkingContentText).thinking ??
-              (c as Partial<t.GoogleReasoningContentText>).reasoning ??
-              (c as Partial<t.BedrockReasoningContentText>).reasoningText
-                ?.text ??
-              '',
-          })),
+          content: content.map((c) => {
+            const think: t.ReasoningDeltaUpdate = {
+              type: ContentTypes.THINK,
+              think:
+                (c as t.ThinkingContentText).thinking ??
+                (c as Partial<t.GoogleReasoningContentText>).reasoning ??
+                (c as Partial<t.BedrockReasoningContentText>).reasoningText
+                  ?.text ??
+                '',
+            };
+            const providerReplay =
+              servingModel != null
+                ? getReasoningReplay(c, servingModel)
+                : undefined;
+            if (providerReplay != null) {
+              think.provider_replay = providerReplay;
+            }
+            return think;
+          }),
         },
         metadata
       );
@@ -2275,6 +2433,89 @@ hasToolCallChunks: ${hasToolCallChunks}
   }
 }
 
+type SignedText = Record<string, string | undefined>;
+
+/**
+ * Appends a streamed delta's replay blocks to the stored ones. Copy-on-write:
+ * only the open last block takes text, so it alone is copied and a delta
+ * costs O(blocks) rather than O(reasoning text) over a long thought.
+ */
+function mergeReplayBlocks<B extends object>(
+  existing: { model: string; blocks: B[] } | undefined,
+  incoming: { model: string; blocks: B[] } | undefined,
+  signedText: (block: B) => SignedText | undefined,
+  textKey: 'thinking' | 'text',
+  copy: (block: B) => B
+): { model: string; blocks: B[] } | undefined {
+  if (incoming == null) {
+    return existing;
+  }
+  const blocks =
+    existing?.model === incoming.model ? existing.blocks.slice() : [];
+  let ownsLast = false;
+  for (const block of incoming.blocks) {
+    const next = signedText(block);
+    const last = blocks.length - 1;
+    const current = last >= 0 ? signedText(blocks[last]) : undefined;
+    // A signature closes its block, so later text or a signature of its own starts the next one
+    const startsNewBlock =
+      current?.signature != null &&
+      current.signature !== '' &&
+      (typeof next?.[textKey] === 'string' ||
+        (next?.signature != null && next.signature !== ''));
+    if (next == null || current == null || startsNewBlock) {
+      blocks.push(copy(block));
+      ownsLast = true;
+      continue;
+    }
+    if (!ownsLast) {
+      blocks[last] = copy(blocks[last]);
+      ownsLast = true;
+    }
+    const target = signedText(blocks[last]) as SignedText;
+    const text = next[textKey];
+    if (typeof text === 'string') {
+      target[textKey] = (target[textKey] ?? '') + text;
+    }
+    if (typeof next.signature === 'string') {
+      target.signature = (target.signature ?? '') + next.signature;
+    }
+  }
+  return { model: incoming.model, blocks };
+}
+
+function mergeProviderReasoningReplay(
+  existing: t.ProviderReasoningReplay | undefined,
+  incoming: t.ProviderReasoningReplay | undefined
+): t.ProviderReasoningReplay | undefined {
+  if (incoming == null) {
+    return existing;
+  }
+  const anthropic = mergeReplayBlocks(
+    existing?.anthropic,
+    incoming.anthropic,
+    (block) => (block.type === ContentTypes.THINKING ? block : undefined),
+    'thinking',
+    (block) => ({ ...block })
+  );
+  const bedrock = mergeReplayBlocks(
+    existing?.bedrock,
+    incoming.bedrock,
+    (block) => block.reasoningText,
+    'text',
+    (block) => ({
+      ...block,
+      ...(block.reasoningText != null && {
+        reasoningText: { ...block.reasoningText },
+      }),
+    })
+  );
+  return {
+    ...(anthropic != null && { anthropic }),
+    ...(bedrock != null && { bedrock }),
+  };
+}
+
 export function createContentAggregator(): t.ContentAggregatorResult {
   type ToolStepContentState = {
     indices: Set<number>;
@@ -2287,6 +2528,7 @@ export function createContentAggregator(): t.ContentAggregatorResult {
   const contentParts: Array<t.MessageContentComplex | undefined> = [];
   const stepMap = new Map<string, t.RunStep>();
   const toolCallContentIndexMap = new Map<string, number>();
+  const providerItemsByToolCallId = new Map<string, t.ProviderOutputItems>();
   const sourceContentIndexMap = new Map<number, number>();
   const toolStepContentMap = new Map<string, ToolStepContentState>();
   let indexedContentLength = 0;
@@ -2476,16 +2718,24 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       citations?: t.MessageDeltaUpdate['citations'];
     };
     const incomingCitations = Array.isArray(citations) ? citations : undefined;
+    const { edits } = contentPart as { edits?: t.MessageDeltaUpdate['edits'] };
+    const incomingEdits = Array.isArray(edits) ? edits : undefined;
 
     if (
       partType.startsWith(ContentTypes.TEXT) &&
-      (incomingText !== undefined || incomingCitations !== undefined)
+      (incomingText !== undefined ||
+        incomingCitations !== undefined ||
+        incomingEdits !== undefined)
     ) {
       // TODO: update this!!
       const currentContent = contentParts[index] as t.MessageDeltaUpdate;
+      const text = (currentContent.text || '') + (incomingText ?? '');
       const update: t.MessageDeltaUpdate = {
         type: ContentTypes.TEXT,
-        text: (currentContent.text || '') + (incomingText ?? ''),
+        text:
+          incomingEdits === undefined
+            ? text
+            : applyTextEdits(text, incomingEdits),
       };
 
       if (contentPart.tool_call_ids) {
@@ -2510,9 +2760,14 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       typeof contentPart.think === 'string'
     ) {
       const currentContent = contentParts[index] as t.ReasoningDeltaUpdate;
+      const providerReplay = mergeProviderReasoningReplay(
+        currentContent.provider_replay,
+        (contentPart as t.ReasoningContentText).provider_replay
+      );
       const update: t.ReasoningDeltaUpdate = {
         type: ContentTypes.THINK,
         think: (currentContent.think || '') + contentPart.think,
+        ...(providerReplay != null && { provider_replay: providerReplay }),
       };
       contentParts[index] = update;
     } else if (
@@ -2544,13 +2799,18 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       partType === ContentTypes.IMAGE_URL &&
       'image_url' in contentPart
     ) {
-      const currentContent = contentParts[index] as {
-        type: 'image_url';
-        image_url: string;
-      };
-      contentParts[index] = {
-        ...currentContent,
-      };
+      const current = contentParts[index];
+      if (
+        current == null ||
+        !('image_url' in current) ||
+        current.image_url == null
+      ) {
+        contentParts[index] = {
+          ...current,
+          type: partType,
+          image_url: contentPart.image_url,
+        };
+      }
     } else if (
       partType === ContentTypes.TOOL_CALL &&
       'tool_call' in contentPart
@@ -2608,12 +2868,20 @@ export function createContentAggregator(): t.ContentAggregatorResult {
         toolCallContentIndexMap.delete(existingToolCallId);
       }
 
-      const newToolCall: ToolCall & t.PartMetadata & { outcome?: string } = {
-        id,
-        name,
-        args,
-        type: ToolCallTypes.TOOL_CALL,
-      };
+      const newToolCall: ToolCall &
+        t.PartMetadata &
+        Pick<
+          t.ToolCallPart,
+          | 'outcome'
+          | 'roundId'
+          | 'providerItems'
+          | 'outputFormat'
+        > = {
+          id,
+          name,
+          args,
+          type: ToolCallTypes.TOOL_CALL,
+        };
 
       const auth =
         contentPart.tool_call.auth ?? existingContent?.tool_call?.auth;
@@ -2624,13 +2892,36 @@ export function createContentAggregator(): t.ContentAggregatorResult {
         newToolCall.auth = auth;
         newToolCall.expires_at = expiresAt;
       }
+      const roundId =
+        (contentPart.tool_call as t.ToolCallPart).roundId ??
+        existingContent?.tool_call?.roundId;
+      if (roundId != null) {
+        newToolCall.roundId = roundId;
+      }
+      const providerItems =
+        existingContent?.tool_call?.providerItems ??
+        providerItemsByToolCallId.get(id);
+      if (providerItems != null) {
+        newToolCall.providerItems = providerItems;
+      }
 
       if (finalUpdate) {
         newToolCall.progress = 1;
         newToolCall.output = contentPart.tool_call.output;
+        const { ref, unresolved_refs, resolved_args } =
+          contentPart.tool_call as t.ToolCallPart;
+        Object.assign(newToolCall, {
+          ...(ref != null && { ref }),
+          ...(unresolved_refs != null && { unresolved_refs }),
+          ...(resolved_args != null && { resolved_args }),
+        });
         const outcome = (contentPart.tool_call as t.ToolCallPart).outcome;
         if (outcome != null) {
           newToolCall.outcome = outcome;
+        }
+        const { outputFormat } = contentPart.tool_call as t.ToolCallPart;
+        if (outputFormat != null) {
+          newToolCall.outputFormat = outputFormat;
         }
       }
 
@@ -2659,16 +2950,33 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       | t.MessageDeltaEvent
       | t.ReasoningDeltaEvent
       | t.RunStepDeltaEvent
+      | t.ProviderOutputItemsEvent
       | t.SummarizeDeltaData
       | t.SummarizeCompleteEvent
       | { result: t.ToolEndEvent };
   }): void => {
+    if (event === GraphEvents.ON_PROVIDER_OUTPUT_ITEMS) {
+      for (const { id, providerItems } of (data as t.ProviderOutputItemsEvent)
+        .tool_calls) {
+        providerItemsByToolCallId.set(id, providerItems);
+        const index = toolCallContentIndexMap.get(id);
+        const part = index != null ? contentParts[index] : undefined;
+        if (part?.type === ContentTypes.TOOL_CALL && part.tool_call != null) {
+          part.tool_call = { ...part.tool_call, providerItems };
+        }
+      }
+      return;
+    }
+
     if (event === GraphEvents.ON_SUMMARIZE_DELTA) {
       const deltaData = data as t.SummarizeDeltaData;
       const runStep = stepMap.get(deltaData.id);
       if (!runStep) {
         console.warn('No run step found for summarize delta event');
         return;
+      }
+      if (deltaData.reset === true) {
+        contentParts[runStep.index] = { type: ContentTypes.SUMMARY };
       }
       updateContent(runStep.index, deltaData.delta.summary);
       return;
@@ -2749,6 +3057,7 @@ export function createContentAggregator(): t.ContentAggregatorResult {
                 args: toolCall.args,
                 name: toolCall.name,
                 id: toolCallId,
+                ...(runStep.roundId != null && { roundId: runStep.roundId }),
               },
             };
 
@@ -2879,6 +3188,11 @@ export function createContentAggregator(): t.ContentAggregatorResult {
               id: toolCallId,
               auth: runStepDelta.delta.auth,
               expires_at: runStepDelta.delta.expires_at,
+              /** A call first seen as a nameless chunk opens an empty step,
+               *  so this delta, not `ON_RUN_STEP`, creates its part.
+               *  Assigned rather than spread so a delta allocates nothing
+               *  more; `updateContent` keeps only a defined id. */
+              roundId: runStep.roundId,
             },
           };
 
@@ -2930,9 +3244,14 @@ export function createContentAggregator(): t.ContentAggregatorResult {
         if (runStep != null) {
           setContentMeta(contentIndex, runStep);
         }
+        const toolCall = (result as t.ToolEndEvent).tool_call;
         const contentPart: t.MessageContentComplex = {
           type: ContentTypes.TOOL_CALL,
-          tool_call: (result as t.ToolEndEvent).tool_call,
+          tool_call:
+            runStep?.roundId != null &&
+            (toolCall as t.ToolCallPart).roundId == null
+              ? { ...toolCall, roundId: runStep.roundId }
+              : toolCall,
         };
         updateContent(contentIndex, contentPart, true);
       }

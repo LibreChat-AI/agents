@@ -1,12 +1,7 @@
 import { concat } from '@langchain/core/utils/stream';
 import { AIMessageChunk } from '@langchain/core/messages';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
-import { getCallbackManagerForConfig } from '@langchain/core/runnables';
-import {
-  CallbackManager,
-  CallbackManagerForLLMRun,
-  type Callbacks,
-} from '@langchain/core/callbacks/manager';
+import { ensureConfig, getCallbackManagerForConfig } from '@langchain/core/runnables';
 import type { Serialized } from '@langchain/core/load/serializable';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { ChatGeneration } from '@langchain/core/outputs';
@@ -30,8 +25,10 @@ import {
   STREAM_LIMIT_ATTEMPT_KEY,
 } from '@/llm/streamLimits';
 import {
+  BATCHED_PROVIDER_EVENT_OWNER,
   validateProviderTextProtection,
   ProviderTextProtectionError,
+  ProviderTextAttempt,
   createProviderTextRestartCancellation,
   isProviderTextRestartCancellation,
 } from '@/protection/providerText';
@@ -61,14 +58,15 @@ import {
   getProviderFamily,
   providerUsesManualToolStream,
 } from '@/llm/providers';
+import { getContextOverflowInfo, isProviderCancellation } from '@/utils/errors';
 import { ChatModelStreamHandler, dispatchesChatModelStream } from '@/stream';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
 import { withProviderTextBoundary } from '@/llm/providerTextBoundary';
+import { getModelCallbackRunManager } from '@/llm/modelCallbackRun';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { assertNotTruncatedToolCall } from '@/llm/truncation';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { safeDispatchCustomEvent } from '@/utils/events';
-import { getContextOverflowInfo } from '@/utils/errors';
 import { appendCallbacks } from '@/utils/callbacks';
 import { composeAbortSignals } from '@/utils/misc';
 import { initializeModel } from '@/llm/init';
@@ -209,6 +207,74 @@ function withModelStartHandler({
     callbacks: appendCallbacks(config.callbacks, [
       createModelStartHandler({ config, mode, provider, captureRunId }),
     ]),
+  };
+}
+
+/** Publication errors must not start a second attempt after text was committed. */
+async function dispatchBatchEvent(
+  attempt: ProviderTextAttempt,
+  dispatch: () => void | Promise<void>
+): Promise<void> {
+  attempt.check();
+  try {
+    const pending = dispatch();
+    if (pending != null) await attempt.wait(pending, false);
+    attempt.check();
+  } catch (error) {
+    attempt.check();
+    if (error instanceof StreamLimitExceededError || error instanceof PreparedSubagentError) {
+      throw error;
+    }
+    const failure = new ProviderTextProtectionError('unavailable');
+    attempt.stop(failure);
+    throw failure;
+  }
+}
+
+function withBatchCloseDeadline(
+  stream: AsyncIterable<AIMessageChunk>,
+  attempt: ProviderTextAttempt
+): AsyncIterable<AIMessageChunk> {
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<AIMessageChunk> {
+      const iterator = stream[Symbol.asyncIterator]();
+      return {
+        next: iterator.next.bind(iterator),
+        async return(): Promise<IteratorResult<AIMessageChunk>> {
+          // LangChain's iterator close can wait on an in-flight native callback.
+          const closing = iterator.return?.();
+          if (closing != null) await attempt.wait(closing, false).catch(() => {});
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
+}
+
+function captureBatchStart(context: InvokeContext | undefined): {
+  callback: BaseCallbackHandler;
+  dispatch: (attempt: ProviderTextAttempt) => Promise<void>;
+} | undefined {
+  const handler = context?.handlerRegistry?.getHandler(GraphEvents.CHAT_MODEL_START);
+  if (handler == null) return;
+  let start: { messages: BaseMessage[][]; metadata?: Record<string, unknown> } | undefined;
+  const callback = BaseCallbackHandler.fromMethods({
+    handleChatModelStart(_llm, messages, _runId, _parentId, _extra, _tags, metadata): void {
+      start = { messages, metadata };
+    },
+  });
+  callback.name = 'batched-provider-start';
+  callback.awaitHandlers = true;
+  return {
+    callback,
+    dispatch: (attempt): Promise<void> => {
+      const event = start;
+      start = undefined;
+      if (event == null) throw new ProviderTextProtectionError('incompatible');
+      return dispatchBatchEvent(attempt, () => handler.handle(
+        GraphEvents.CHAT_MODEL_START, { input: { messages: event.messages } }, event.metadata, context
+      ));
+    },
   };
 }
 
@@ -478,45 +544,6 @@ function getMessageText(chunk: AIMessageChunk): string {
  * Falls back to a custom-event dispatch if the id was never observed, so the
  * host still records usage even when the native close is unavailable.
  */
-/**
- * Every callbacks source the real model run would compose beyond the per-call
- * config. `model` here is whatever `createCallModel` produced — with tools
- * that is `bindTools(...)`'s `RunnableBinding`, and a system runnable pipes a
- * `RunnableSequence` on top — while `clientOptions.callbacks` lives on the
- * chat model at the BOTTOM of that stack. Walks `bound` (bindings) and
- * `last`/`steps` (sequences), collecting each wrapper's own `callbacks` and
- * any binding-config callbacks along the way, since the binding merges its
- * config into the call before the chat model composes.
- */
-function collectModelCallbackSources(model: unknown): Callbacks[] {
-  const sources: Callbacks[] = [];
-  const seen = new Set<unknown>();
-  let current: unknown = model;
-  while (current != null && typeof current === 'object' && !seen.has(current)) {
-    seen.add(current);
-    const wrapper = current as {
-      callbacks?: Callbacks;
-      config?: { callbacks?: Callbacks };
-      bound?: unknown;
-      last?: unknown;
-      steps?: unknown[];
-    };
-    if (wrapper.callbacks != null) {
-      sources.push(wrapper.callbacks);
-    }
-    if (wrapper.config?.callbacks != null) {
-      sources.push(wrapper.config.callbacks);
-    }
-    current =
-      wrapper.bound ??
-      wrapper.last ??
-      (Array.isArray(wrapper.steps)
-        ? wrapper.steps[wrapper.steps.length - 1]
-        : undefined);
-  }
-  return sources;
-}
-
 async function endSealedModelRun(
   context: InvokeContext | undefined,
   chunk: AIMessageChunk,
@@ -543,34 +570,8 @@ async function endSealedModelRun(
   synthesizeSealedUsage(context, chunk, prompt, metadata);
   if (llmRunId != null) {
     try {
-      let callbackManager = await getCallbackManagerForConfig(config);
-      /**
-       * The real model run composes the per-call config's callbacks WITH the
-       * model's own (`CallbackManager.configure(config.callbacks,
-       * this.callbacks, …)` in `@langchain/core`'s base chat model), so a
-       * handler supplied via `clientOptions.callbacks` received
-       * `handleChatModelStart` for this run. Rebuilding from the config alone
-       * would close the run for every handler EXCEPT those — leaving their
-       * span open forever. Composed the same way the real run composes:
-       * model callbacks appended non-inheritable, parent run id preserved by
-       * `copy`, tracers deduped by `configure`.
-       */
-      for (const source of collectModelCallbackSources(model)) {
-        callbackManager =
-          CallbackManager.configure(callbackManager ?? undefined, source) ??
-          callbackManager;
-      }
-      if (callbackManager != null) {
-        const runManager = new CallbackManagerForLLMRun(
-          llmRunId,
-          callbackManager.handlers,
-          callbackManager.inheritableHandlers,
-          callbackManager.tags,
-          callbackManager.inheritableTags,
-          callbackManager.metadata,
-          callbackManager.inheritableMetadata,
-          callbackManager.getParentRunId()
-        );
+      const runManager = await getModelCallbackRunManager(llmRunId, config, model);
+      if (runManager != null) {
         const generation: ChatGeneration = {
           text: getMessageText(chunk),
           message: chunk,
@@ -633,6 +634,8 @@ interface AttemptInvokeCommonParams {
   context?: InvokeContext;
   providerTextProtection?: ProviderTextProtection;
   onChunk?: OnChunk;
+  /** Observes completed model output synchronously, before terminal validation. */
+  onModelComplete?: (message: BaseMessage) => void;
   /**
    * The agent lane this attempt belongs to, as the model node names it. Only
    * read to record a discarded turn, which the node cannot otherwise detect —
@@ -732,6 +735,9 @@ export async function attemptInvoke(
   const policy =
     params.providerTextProtection ?? params.context?.providerTextProtection;
   if (policy != null) validateProviderTextProtection(policy);
+  if (policy?.batching != null && params.context?.preemption != null) {
+    throw new ProviderTextProtectionError('unsupported');
+  }
   const provider = resolveAttemptProvider(params);
   const providerStampedConfig: RunnableConfig = {
     ...config,
@@ -743,12 +749,36 @@ export async function attemptInvoke(
     },
   };
   const preparedRequest = resolveAttemptRequest(params, providerStampedConfig);
+  const batchConfig = policy?.batching == null ? undefined : ensureConfig(providerStampedConfig);
+  const batchStart = batchConfig == null ? undefined : captureBatchStart(params.context);
+  let batchAttempt: ProviderTextAttempt | undefined;
+  let unbindBatchSignal: (() => void) | undefined;
+  let batchEntered = false;
+  let finishBatch: (() => void) | undefined;
+  const batchInvocation = batchConfig == null ? undefined : {
+    getAttempt(signal?: AbortSignal): ProviderTextAttempt {
+      const attempt = batchAttempt;
+      if (attempt == null || batchEntered) throw new ProviderTextProtectionError('incompatible');
+      attempt.signal.throwIfAborted();
+      attempt.check();
+      unbindBatchSignal = attempt.followSignal(signal);
+      batchEntered = true;
+      finishBatch = attempt.holdFinish();
+      return attempt;
+    },
+    dispatchStart: batchStart?.dispatch,
+  };
   const request =
     policy == null
       ? preparedRequest
       : {
         ...preparedRequest,
-        model: withProviderTextBoundary(preparedRequest.model, policy, provider),
+        model: withProviderTextBoundary(
+          preparedRequest.model,
+          policy,
+          provider,
+          batchInvocation
+        ),
       };
   const configuredModel =
     providerStampedConfig.metadata?.[Constants.INVOKED_MODEL];
@@ -756,9 +786,10 @@ export async function attemptInvoke(
     request.modelId ??
     (typeof configuredModel === 'string' ? configuredModel : undefined);
   const stampedConfig: RunnableConfig = {
-    ...providerStampedConfig,
+    ...(batchConfig ?? providerStampedConfig),
+    ...(batchStart != null && { callbacks: appendCallbacks(batchConfig?.callbacks, [batchStart.callback]) }),
     metadata: {
-      ...providerStampedConfig.metadata,
+      ...(batchConfig ?? providerStampedConfig).metadata,
       ...(modelId == null
         ? {}
         : {
@@ -775,6 +806,7 @@ export async function attemptInvoke(
        * rebuild that already attributes the serving provider.
        */
       [STREAM_LIMIT_ATTEMPT_KEY]: ++streamLimitAttemptSeq,
+      ...(batchInvocation != null && { [BATCHED_PROVIDER_EVENT_OWNER]: true }),
     },
   };
   const rawLeaseTarget = params.context ?? params.streamLimitState;
@@ -799,16 +831,25 @@ export async function attemptInvoke(
   const preparedAttempt = resolveGenerationKey(stampedConfig.metadata);
   prepared?.begin(preparedAttempt, stampedConfig);
   try {
+    if (batchConfig != null && policy != null) {
+      batchAttempt = new ProviderTextAttempt(policy, batchConfig.signal);
+      const attempt = batchAttempt;
+      finishBatch = (): void => attempt.finish();
+      stampedConfig.signal = attempt.signal;
+    }
     const result = await attemptInvokeBody(
       {
         request,
         context: params.context,
         onChunk: params.onChunk,
+        onModelComplete: params.onModelComplete,
         preemptAgentId: params.preemptAgentId,
         providerTextProtection: policy,
+        ...(batchInvocation != null && { batchAttempt: (): ProviderTextAttempt | undefined => batchAttempt }),
       },
       stampedConfig
     );
+    batchAttempt?.check();
     const calls = collectAttemptToolCalls(result.messages);
     prepared?.finish(preparedAttempt, calls);
     return result;
@@ -823,9 +864,30 @@ export async function attemptInvoke(
       prepared?.finish(preparedAttempt, undefined, cancelled);
       throw cancelled;
     }
-    prepared?.finish(preparedAttempt, undefined, error);
-    throw error;
+    let failure = error;
+    if (
+      !(error instanceof StreamLimitExceededError) &&
+      !(error instanceof PreparedSubagentError)
+    ) {
+      // An awaited native error callback can replace the provider's error.
+      if (batchAttempt != null) {
+        try {
+          batchAttempt.check();
+          if (batchAttempt.hasPublishedText && !(error instanceof ProviderTextProtectionError)) {
+            const unavailable = new ProviderTextProtectionError('unavailable');
+            batchAttempt.stop(unavailable);
+            failure = unavailable;
+          }
+        } catch (abort) {
+          failure = abort;
+        }
+      }
+    }
+    prepared?.finish(preparedAttempt, undefined, failure);
+    throw failure;
   } finally {
+    unbindBatchSignal?.();
+    finishBatch?.();
     const chunks = params.context?.eagerEventToolCallChunks;
     if (prepared != null && chunks != null) {
       const prefix = `prepared:${preparedAttempt}\u0000`;
@@ -846,13 +908,20 @@ async function attemptInvokeBody(
     request,
     context,
     onChunk,
+    onModelComplete,
     preemptAgentId,
     providerTextProtection,
+    batchAttempt,
   }: Pick<
     AttemptInvokeCommonParams,
-    'context' | 'onChunk' | 'preemptAgentId' | 'providerTextProtection'
+    | 'context'
+    | 'onChunk'
+    | 'onModelComplete'
+    | 'preemptAgentId'
+    | 'providerTextProtection'
   > & {
     request: PreparedProviderRequest;
+    batchAttempt?: () => ProviderTextAttempt | undefined;
   },
   config: RunnableConfig
 ): Promise<Partial<t.BaseGraphState>> {
@@ -1156,7 +1225,11 @@ async function attemptInvokeBody(
        * close below is conditional.
        */
       if (!evaluatePreemptRestart()) {
-        const stream = await model.stream(messagesForProvider, streamConfig);
+        const nativeStream = await model.stream(messagesForProvider, streamConfig);
+        const attempt = batchAttempt?.();
+        const stream = attempt == null
+          ? nativeStream
+          : withBatchCloseDeadline(nativeStream, attempt);
         if (onChunk) {
           const attemptMetadata = config.metadata as
             | Record<string, unknown>
@@ -1176,18 +1249,23 @@ async function attemptInvokeBody(
                 chunk,
               });
             }
-            await onChunk(chunk, attemptMetadata);
+            const attempt = batchAttempt?.();
+            if (attempt == null) await onChunk(chunk, attemptMetadata);
+            else await dispatchBatchEvent(attempt, () => onChunk(chunk, attemptMetadata));
             finalChunk = appendStreamChunk({
               current: finalChunk,
               next: chunk,
               provider,
             });
           }
-        } else if (registeredStreamHandler == null) {
+        } else if (registeredStreamHandler == null || batchAttempt != null) {
           const metadata = config.metadata as
             | Record<string, unknown>
             | undefined;
-          const streamHandler = new ChatModelStreamHandler();
+          const streamHandler = registeredStreamHandler ?? new ChatModelStreamHandler();
+          const observer = batchAttempt != null && registeredStreamHandler == null
+            ? context?.handlerRegistry?.getHandler(GraphEvents.CHAT_MODEL_STREAM)
+            : undefined;
           for await (const rawChunk of stream) {
             throwIfBreakerTripped();
             const chunk = snapshotValidatedModelChunk(rawChunk);
@@ -1211,12 +1289,16 @@ async function attemptInvokeBody(
             if (handlingChunk != null) {
               dispatchingChunk = true;
               try {
-                await streamHandler.handle(
-                  GraphEvents.CHAT_MODEL_STREAM,
-                  { chunk: handlingChunk },
-                  metadata,
-                  context
-                );
+                const attempt = batchAttempt?.();
+                if (attempt == null) {
+                  await streamHandler.handle(GraphEvents.CHAT_MODEL_STREAM, { chunk: handlingChunk }, metadata, context);
+                } else {
+                  const data = { chunk: handlingChunk };
+                  await dispatchBatchEvent(attempt, () => streamHandler.handle(GraphEvents.CHAT_MODEL_STREAM, data, metadata, context));
+                  if (observer != null) {
+                    await dispatchBatchEvent(attempt, () => observer.handle(GraphEvents.CHAT_MODEL_STREAM, data, metadata, context));
+                  }
+                }
               } finally {
                 dispatchingChunk = false;
               }
@@ -1517,10 +1599,14 @@ async function attemptInvokeBody(
       );
     }
 
+    batchAttempt?.()?.check();
     if (finalChunk == null) {
       throw new Error(EMPTY_PROVIDER_RESPONSE_MESSAGE);
     }
 
+    if (preemptAction === 'none') {
+      onModelComplete?.(snapshotValidatedModelChunk(finalChunk));
+    }
     detachValidatedModelToolCalls(finalChunk);
     if ((finalChunk.tool_calls?.length ?? 0) > 0) {
       finalChunk.tool_calls = finalChunk.tool_calls?.filter(
@@ -1536,6 +1622,7 @@ async function attemptInvokeBody(
     await model.invoke(messagesForProvider, invocationConfig),
     false
   );
+  onModelComplete?.(finalMessage);
   if ((finalMessage.tool_calls?.length ?? 0) > 0) {
     finalMessage.tool_calls = finalMessage.tool_calls?.filter(
       (tool_call: ToolCall) => !!tool_call.name
@@ -1610,6 +1697,7 @@ export function getFallbackOverflowCandidates(
 export async function tryFallbackProviders({
   fallbacks,
   tools,
+  disableToolCalling,
   messages,
   config,
   primaryError,
@@ -1621,9 +1709,13 @@ export async function tryFallbackProviders({
   overflowContext,
   prepareProviderRequest: prepareFallbackRequest,
   prepareProviderMessages,
+  invokeModel = attemptInvoke,
 }: {
   fallbacks: t.FallbackConfig[];
+  /** Allows callers to retry or validate a completed provider attempt. */
+  invokeModel?: typeof attemptInvoke;
   tools?: t.GraphTools;
+  disableToolCalling?: boolean;
   messages: BaseMessage[];
   config?: RunnableConfig;
   primaryError: unknown;
@@ -1655,6 +1747,7 @@ export async function tryFallbackProviders({
     provider: t.ProviderName;
     clientOptions?: t.ClientOptions;
     maxContextTokens?: number;
+    contextBudgetMode?: t.ContextBudgetMode;
     config?: RunnableConfig;
   }) => PreparedProviderRequest | Promise<PreparedProviderRequest>;
   /** @deprecated Return a `PreparedProviderRequest` instead. */
@@ -1664,10 +1757,12 @@ export async function tryFallbackProviders({
     provider: t.ProviderName;
     clientOptions?: t.ClientOptions;
     maxContextTokens?: number;
+    contextBudgetMode?: t.ContextBudgetMode;
     config?: RunnableConfig;
   }) => BaseMessage[] | Promise<BaseMessage[]>;
 }): Promise<Partial<t.BaseGraphState> | undefined> {
-  if (primaryError instanceof ProviderTextProtectionError) throw primaryError;
+  if (primaryError instanceof ProviderTextProtectionError || isProviderCancellation(primaryError)) throw primaryError;
+  config?.signal?.throwIfAborted();
   const isOverflow = (
     error: unknown,
     contextOverride = overflowContext
@@ -1685,10 +1780,12 @@ export async function tryFallbackProviders({
     : undefined;
   for (const fb of fallbacks) {
     try {
+      config?.signal?.throwIfAborted();
       const fbModel = initializeModel({
         provider: fb.provider,
         clientOptions: fb.clientOptions,
         tools,
+        ...(disableToolCalling == null ? {} : {disableToolCalling}),
       });
       /**
        * Stamp the fallback's configured model onto callback metadata so
@@ -1714,6 +1811,7 @@ export async function tryFallbackProviders({
         provider: fb.provider,
         clientOptions: fb.clientOptions,
         maxContextTokens: fb.maxContextTokens,
+        contextBudgetMode: fb.contextBudgetMode,
         config: fbConfig,
       };
       const preparedRequest = await prepareFallbackRequest?.(preparationInput);
@@ -1728,14 +1826,7 @@ export async function tryFallbackProviders({
       let fallbackMessages = messages;
       if (preparedRequest == null) {
         fallbackMessages =
-          (await prepareProviderMessages?.({
-            model: fbModel as t.ChatModel,
-            messages,
-            provider: fb.provider,
-            clientOptions: fb.clientOptions,
-            maxContextTokens: fb.maxContextTokens,
-            config: fbConfig,
-          })) ?? messages;
+          (await prepareProviderMessages?.(preparationInput)) ?? messages;
       }
       /** A sibling can trip the breaker while the preparation above is
        * awaited — and the catch below only sees attempts that THROW, so a
@@ -1749,8 +1840,9 @@ export async function tryFallbackProviders({
       ) {
         throw config.signal.reason;
       }
+      config?.signal?.throwIfAborted();
       if (preparedRequest != null) {
-        return await attemptInvoke(
+        return await invokeModel(
           {
             request: preparedRequest,
             context,
@@ -1762,7 +1854,7 @@ export async function tryFallbackProviders({
           fbConfig
         );
       }
-      return await attemptInvoke(
+      return await invokeModel(
         {
           model: fbModel as t.ChatModel,
           messages: fallbackMessages,
@@ -1785,7 +1877,8 @@ export async function tryFallbackProviders({
         e instanceof StreamLimitExceededError ||
         e instanceof PreparedSubagentError ||
         e instanceof InvalidModelToolCallError ||
-        e instanceof ProviderTextProtectionError
+        e instanceof ProviderTextProtectionError ||
+        isProviderCancellation(e)
       ) {
         throw e;
       }
@@ -1801,6 +1894,7 @@ export async function tryFallbackProviders({
       ) {
         throw config.signal.reason;
       }
+      config?.signal?.throwIfAborted();
       lastError = e;
       const fallbackOverflowContext: ContextOverflowContext = {
         provider: fb.provider,

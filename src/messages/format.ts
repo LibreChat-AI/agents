@@ -14,11 +14,6 @@ import type {
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type {
-  OrderedToolHistoryProjection,
-  ToolHistoryPreparation,
-  ToolHistoryCallMirrors,
-} from './toolHistoryProjection';
-import type {
   BedrockReasoningContentText,
   ExtendedMessageContent,
   GoogleReasoningContentText,
@@ -37,6 +32,11 @@ import type {
   CompactionSemanticIndexEntry,
   CompactionSemanticIndexSnapshot,
 } from '@/types';
+import type {
+  OrderedToolHistoryProjection,
+  ToolHistoryPreparation,
+  ToolHistoryCallMirrors,
+} from './toolHistoryProjection';
 import type {
   ProviderMessageAttribution,
   ProviderMessageProvenancePart,
@@ -71,6 +71,11 @@ import {
   serializeStructuredValueBounded,
 } from '@/utils/toolContent';
 import {
+  createToolHistoryPreparation,
+  isToolHistoryCallMirror,
+  recordToolHistoryCallMirror,
+} from './toolHistoryProjection';
+import {
   Providers,
   ContentTypes,
   Constants,
@@ -78,15 +83,14 @@ import {
 } from '@/common';
 import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
 import { toLangChainContent, toLangChainMessageFields } from './langchain';
-import { isReasoningContentBlock } from './reasoningTypes';
+import {
+  restoreResponsesToolRound,
+  alignProviderItemsWithCall,
+} from './responsesToolRounds';
 import { flattenLegacyContent, isLegacyConvertible } from './content';
 import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
+import { isReasoningContentBlock } from './reasoningTypes';
 import { emitAgentLog } from '@/utils/events';
-import {
-  createToolHistoryPreparation,
-  isToolHistoryCallMirror,
-  recordToolHistoryCallMirror,
-} from './toolHistoryProjection';
 
 interface MediaMessageParams {
   message: {
@@ -396,7 +400,13 @@ interface FormatAssistantMessageOptions {
   intentToolNames?: ReadonlySet<string>;
   preserveUnpairedServerToolUses?: boolean;
   preserveReasoningContent?: boolean;
+  preserveTextContent?: boolean;
   provider?: ProviderName;
+  replayProviderReasoning?: ReplayProviderReasoning;
+  /** Source part index up to which reasoning is not replayed (a summary sits there). */
+  replayAfterSourceIndex?: number;
+  /** Called when replayed blocks enter the message, so its stored token count is stale. */
+  onReplayBlocks?: () => void;
   retainedSourceContentEnd?: number;
   sourceMessageId?: string;
   sourceContentPartOffset?: number;
@@ -406,8 +416,21 @@ interface FormatAssistantMessageOptions {
 
 type SourceContentPartIndices = number | readonly number[];
 
+/** Identity of the model a restored history is about to be sent to. */
+export interface ReplayProviderReasoning {
+  provider: ProviderName;
+  model: string;
+}
+
 export interface FormatAgentMessagesOptions {
   provider?: ProviderName;
+  /** Opt-in: puts signed Anthropic / Bedrock reasoning blocks stored on `THINK`
+   *  parts (`provider_replay`) back at the position of their part, so the
+   *  restored request carries the same blocks the live request of that turn
+   *  did. Applied only when `provider` and `model` equal the identity that
+   *  produced the blocks; anything else is dropped as before. Without this
+   *  option `provider_replay` is ignored. */
+  replayProviderReasoning?: ReplayProviderReasoning;
   /** Emit flattenable text content as the joined string the legacy-content
    *  projection would produce, so the per-request `formatContentStrings` pass
    *  finds nothing to convert and every history message keeps its identity —
@@ -418,6 +441,8 @@ export interface FormatAgentMessagesOptions {
    *  tool-call messages. Explicit opt-in for OpenAI-compatible endpoints that
    *  replay reasoning across turns; defaults to on for DeepSeek thinking-mode. */
   preserveReasoningContent?: boolean;
+  /** Preserve exact assistant text bytes for provider signature replay. */
+  preserveTextContent?: boolean;
   /** Skill names already primed fresh this turn (manual/always-apply). Their
    *  historical `skill` tool_calls are not reconstructed into a HumanMessage,
    *  so the same SKILL.md body is not injected twice in one request. */
@@ -468,6 +493,110 @@ function extractReasoningContent(
   return '';
 }
 
+function firstSourceIndex(indices: SourceContentPartIndices): number {
+  return typeof indices === 'number' ? indices : Math.min(...indices);
+}
+
+/**
+ * Whether a `THINK` part has a block `getReplayBlocks` would restore for
+ * `target`; the same checks without building the blocks.
+ */
+function canReplayReasoning(
+  part: MessageContentComplex,
+  target: ReplayProviderReasoning
+): boolean {
+  const replay = (part as ReasoningContentText).provider_replay;
+  if (replay == null) {
+    return false;
+  }
+  if (target.provider === Providers.ANTHROPIC) {
+    return (
+      replay.anthropic?.model === target.model &&
+      replay.anthropic.blocks.some((block) =>
+        block.type === 'redacted_thinking'
+          ? block.data !== ''
+          : block.signature != null && block.signature !== ''
+      )
+    );
+  }
+  if (target.provider === Providers.BEDROCK) {
+    return (
+      replay.bedrock?.model === target.model &&
+      replay.bedrock.blocks.some(
+        ({ reasoningText, redactedContent }) =>
+          (reasoningText?.text != null &&
+            reasoningText.text !== '' &&
+            reasoningText.signature != null &&
+            reasoningText.signature !== '') ||
+          (redactedContent != null && redactedContent !== '')
+      )
+    );
+  }
+  return false;
+}
+
+/**
+ * Replayed blocks of a `THINK` part, in stored order, when they were produced
+ * by the exact provider and model the history is restored for.
+ */
+function getReplayBlocks(
+  part: MessageContentComplex | undefined | null,
+  target: ReplayProviderReasoning | undefined
+): MessageContentComplex[] {
+  const replay = (part as ReasoningContentText | undefined | null)
+    ?.provider_replay;
+  if (target == null || part?.type !== ContentTypes.THINK || replay == null) {
+    return [];
+  }
+  if (target.provider === Providers.ANTHROPIC) {
+    return replay.anthropic?.model !== target.model
+      ? []
+      : replay.anthropic.blocks.flatMap((block): MessageContentComplex[] => {
+        if (block.type === 'redacted_thinking') {
+          return block.data !== ''
+            ? [{ type: 'redacted_thinking', data: block.data }]
+            : [];
+        }
+        return block.signature != null && block.signature !== ''
+          ? [
+            {
+              type: ContentTypes.THINKING,
+              thinking: block.thinking ?? '',
+              signature: block.signature,
+            },
+          ]
+          : [];
+      });
+  }
+  if (target.provider === Providers.BEDROCK) {
+    return replay.bedrock?.model !== target.model
+      ? []
+      : replay.bedrock.blocks.flatMap((block): MessageContentComplex[] => {
+        const { reasoningText, redactedContent } = block;
+        if (
+          reasoningText?.text != null &&
+          reasoningText.text !== '' &&
+          reasoningText.signature != null &&
+          reasoningText.signature !== ''
+        ) {
+          return [
+            {
+              type: ContentTypes.REASONING_CONTENT,
+              reasoningText: {
+                text: reasoningText.text,
+                signature: reasoningText.signature,
+              },
+            },
+          ];
+        }
+        return redactedContent != null && redactedContent !== ''
+          ? [{ type: ContentTypes.REASONING_CONTENT, redactedContent }]
+          : [];
+      });
+  }
+  return [];
+}
+
 type ServerToolInput = Exclude<NonNullable<ToolCallPart['args']>, string>;
 
 function parseServerToolInput(args: ToolCallPart['args']): ServerToolInput {
@@ -489,6 +618,28 @@ function parseServerToolInput(args: ToolCallPart['args']): ServerToolInput {
 function getTextContent(part: MessageContentComplex): string {
   const { text } = part as { text?: unknown };
   return typeof text === 'string' ? text : '';
+}
+
+/**
+ * Text parts joined as one message's text, in one walk: undefined as soon as
+ * a part is not text. Joined with newlines and trimmed unless `preserve`.
+ */
+function joinTextParts(
+  parts: readonly MessageContentComplex[],
+  preserve: boolean
+): string | undefined {
+  let text = '';
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (part.type !== ContentTypes.TEXT) {
+      return undefined;
+    }
+    text +=
+      index === 0 || preserve
+        ? getTextContent(part)
+        : `\n${getTextContent(part)}`;
+  }
+  return preserve ? text : text.trim();
 }
 
 function hasMeaningfulAssistantContent(part: MessageContentComplex): boolean {
@@ -1318,13 +1469,28 @@ function hasToolCallOutput(part: MessageContentComplex): boolean {
   return output != null && output !== '';
 }
 
+function parseStoredContentBlocks(output: string): unknown[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(output);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function formatToolCallOutput(
-  output: ToolCallPart['output'] | undefined
+  output: ToolCallPart['output'] | undefined,
+  outputFormat?: ToolCallPart['outputFormat']
 ): MessageContent {
   if (output == null) {
     return '';
   }
-  return compactToolContent(output, HARD_MAX_TOOL_RESULT_CHARS).content;
+  const blocks =
+    outputFormat === 'blocks' && typeof output === 'string'
+      ? parseStoredContentBlocks(output)
+      : undefined;
+  return compactToolContent(blocks ?? output, HARD_MAX_TOOL_RESULT_CHARS)
+    .content;
 }
 
 /**
@@ -1538,6 +1704,11 @@ function formatAssistantMessage(
     formattedMessages.push(formattedMessage);
   };
   const finalizeFormattedMessages = (): typeof formattedMessages => {
+    if (providerRoundItems != null) {
+      for (const [roundMessage, items] of providerRoundItems) {
+        restoreResponsesToolRound(roundMessage, items);
+      }
+    }
     for (let index = 0; index < formattedMessages.length; index++) {
       const formattedMessage = formattedMessages[index];
       stampSourceMessageIdentity(
@@ -1601,6 +1772,17 @@ function formatAssistantMessage(
     );
   };
   let lastAIMessage: RoleBearingMessage<AIMessage> | null = null;
+  /**
+   * Stored provider items per restored message, one entry per call that
+   * carries them; created only when one does. A message with a call missing
+   * its items ends up with fewer entries than calls and restores none.
+   */
+  let providerRoundItems:
+    | Map<AIMessage, Array<ToolCallPart['providerItems']>>
+    | undefined;
+  /** Message and round id (`ToolCallPart.roundId`) of the last attached call. */
+  let lastRoundMessage: RoleBearingMessage<AIMessage> | undefined;
+  let lastRoundId: string | undefined;
   let hasReasoning = false;
   let pendingReasoningContent = '';
   let pendingReasoningSourcePartIndices: number[] = [];
@@ -1612,6 +1794,7 @@ function formatAssistantMessage(
       sourceContentPartIndices: SourceContentPartIndices;
     }
   >();
+  const preserveTextContent = options?.preserveTextContent === true;
   const shouldPreserveReasoningContent =
     options?.preserveReasoningContent === true;
   const compactionSemanticIndex = options?.compactionSemanticIndex;
@@ -1689,6 +1872,48 @@ function formatAssistantMessage(
     return created.message;
   };
 
+  /**
+   * Text the model wrote between two calls of one response belongs to that
+   * response's message, in its place: a Responses round replays it from its
+   * provider items, and other providers get it where it was sent, not as an
+   * extra message after the tool results. Replayed signed reasoning among
+   * that text keeps its order with it.
+   */
+  const foldRoundText = (
+    aiMessage: RoleBearingMessage<AIMessage>
+  ): boolean => {
+    const preserve = preserveTextContent === true;
+    const text = joinTextParts(currentContent, preserve);
+    if (
+      text == null &&
+      !currentContent.every(
+        (item) => item.type === ContentTypes.TEXT || isReplayBlock(item)
+      )
+    ) {
+      return false;
+    }
+    const builder = formattedMessageProvenance.get(aiMessage);
+    if (builder != null) {
+      appendProviderProvenanceParts(builder, currentContentProvenance.parts);
+    }
+    if (text == null || Array.isArray(aiMessage.content)) {
+      let existing: MessageContentComplex[] = [];
+      if (Array.isArray(aiMessage.content)) {
+        existing = aiMessage.content as MessageContentComplex[];
+      } else if (aiMessage.content !== '') {
+        existing = [{ type: ContentTypes.TEXT, text: aiMessage.content }];
+      }
+      aiMessage.content = toLangChainContent([...existing, ...currentContent]);
+    } else if (preserve || aiMessage.content === '' || text === '') {
+      aiMessage.content = `${aiMessage.content}${text}`;
+    } else {
+      aiMessage.content = `${aiMessage.content}\n${text}`;
+    }
+    currentContent = [];
+    currentContentProvenance = createProviderMessageProvenanceBuilder();
+    return true;
+  };
+
   const attachPendingReasoningContent = (aiMessage: AIMessage): void => {
     const reasoning = takePendingReasoningContent();
     if (reasoning.content == null) {
@@ -1703,6 +1928,33 @@ function formatAssistantMessage(
       'model',
       reasoning.sourceContentPartIndices
     );
+  };
+
+  /** Replayed blocks in `currentContent`; created with the first one. */
+  let replayBlockSet: WeakSet<object> | undefined;
+  const isReplayBlock = (item: MessageContentComplex): boolean =>
+    replayBlockSet?.has(item) === true;
+  const attachPendingReplayBlocks = (aiMessage: AIMessage): void => {
+    if (replayBlockSet == null) {
+      return;
+    }
+    /** One walk splits the replayed blocks from the rest. */
+    const moved: MessageContentComplex[] = [];
+    const kept: MessageContentComplex[] = [];
+    for (const item of currentContent) {
+      (isReplayBlock(item) ? moved : kept).push(item);
+    }
+    if (moved.length === 0) {
+      return;
+    }
+    currentContent = kept;
+    let existing: MessageContentComplex[] = [];
+    if (typeof aiMessage.content !== 'string') {
+      existing = aiMessage.content as MessageContentComplex[];
+    } else if (aiMessage.content !== '') {
+      existing = [{ type: ContentTypes.TEXT, text: aiMessage.content }];
+    }
+    aiMessage.content = toLangChainContent([...existing, ...moved]);
   };
 
   const flushPendingServerToolUse = (toolUseId: string): void => {
@@ -1831,13 +2083,17 @@ function formatAssistantMessage(
             currentContentProvenance = createProviderMessageProvenanceBuilder();
             continue;
           }
-          let content = currentContent.reduce((acc, curr) => {
-            if (curr.type === ContentTypes.TEXT) {
-              return `${acc}${getTextContent(curr)}\n`;
-            }
-            return acc;
-          }, '');
-          content = `${content}\n${getTextContent(part)}`.trim();
+          let content = preserveTextContent
+            ? currentContent.map(getTextContent).join('')
+            : currentContent.reduce((acc, curr) => {
+              if (curr.type === ContentTypes.TEXT) {
+                return `${acc}${getTextContent(curr)}\n`;
+              }
+              return acc;
+            }, '');
+          content = preserveTextContent
+            ? content + getTextContent(part)
+            : `${content}\n${getTextContent(part)}`.trim();
           appendCurrentContentProvenance(sourcePartIndices, 'model', true);
           lastAIMessage = appendAIMessage(content, currentContentProvenance);
           currentContent = [];
@@ -1865,7 +2121,13 @@ function formatAssistantMessage(
 
         // Note: `tool_calls` list is defined when constructed by `AIMessage` class, and outputs should be excluded from it
         const {
+          ref,
+          unresolved_refs,
+          resolved_args: _resolvedArgs,
           output,
+          outputFormat,
+          roundId,
+          providerItems,
           args: _args,
           ..._tool_call
         } = part.tool_call as ToolCallPart;
@@ -1924,7 +2186,21 @@ function formatAssistantMessage(
           continue;
         }
 
-        if (!lastAIMessage) {
+        const startsRound =
+          lastAIMessage == null ||
+          (roundId == null
+            ? currentContent.length > 0
+            : lastRoundMessage === lastAIMessage && lastRoundId !== roundId);
+        if (startsRound && currentContent.length > 0) {
+          appendCurrentContentProvenance(sourcePartIndices, 'model');
+          lastAIMessage = appendAIMessage(
+            joinTextParts(currentContent, preserveTextContent === true) ??
+              toLangChainContent(currentContent),
+            currentContentProvenance
+          );
+          currentContent = [];
+          currentContentProvenance = createProviderMessageProvenanceBuilder();
+        } else if (startsRound || lastAIMessage == null) {
           // "Heal" the payload by creating an AIMessage to precede the tool call
           lastAIMessage = appendAIMessage(
             '',
@@ -1933,11 +2209,15 @@ function formatAssistantMessage(
         } else {
           attachPendingReasoningContent(lastAIMessage);
           appendSourcePartIndices(lastAIMessage, 'model', sourcePartIndices);
+          if (currentContent.length === 0 || !foldRoundText(lastAIMessage)) {
+            attachPendingReplayBlocks(lastAIMessage);
+          }
         }
 
         const tool_call: ToolCallPart = _tool_call;
         // TODO: investigate; args as dictionary may need to be providers-or-tool-specific
         let args: any = _args;
+        let argsParsed = true;
         try {
           if (typeof _args === 'string') {
             args = JSON.parse(_args);
@@ -1945,10 +2225,28 @@ function formatAssistantMessage(
         } catch {
           if (typeof _args === 'string') {
             args = { input: _args };
+            argsParsed = false;
           }
         }
 
         tool_call.args = args;
+        lastRoundMessage = lastAIMessage;
+        lastRoundId = roundId;
+        if (providerItems != null) {
+          providerRoundItems ??= new Map();
+          let roundItems = providerRoundItems.get(lastAIMessage);
+          if (roundItems == null) {
+            roundItems = [];
+            providerRoundItems.set(lastAIMessage, roundItems);
+          }
+          roundItems.push(
+            alignProviderItemsWithCall(providerItems, {
+              id: tool_call.id ?? '',
+              name: tool_call.name ?? '',
+              args: argsParsed ? args : undefined,
+            })
+          );
+        }
         if (
           compactionSemanticIndex != null &&
           semanticSourceMessageId != null &&
@@ -1988,8 +2286,16 @@ function formatAssistantMessage(
           withMessageRole(
             new ToolMessage({
               tool_call_id: tool_call.id ?? '',
+              ...((ref != null || unresolved_refs != null) && {
+                additional_kwargs: {
+                  ...(ref != null && { _refKey: ref }),
+                  ...(unresolved_refs != null && {
+                    _unresolvedRefs: unresolved_refs,
+                  }),
+                },
+              }),
               name: tool_call.name,
-              content: formatToolCallOutput(output),
+              content: formatToolCallOutput(output, outputFormat),
             }),
             'tool'
           ),
@@ -2019,6 +2325,22 @@ function formatAssistantMessage(
           pendingReasoningSourcePartIndices,
           sourcePartIndices
         );
+        const replayTarget = options?.replayProviderReasoning;
+        const replayBlocks =
+          replayTarget != null &&
+          firstSourceIndex(sourcePartIndices) >
+            (options?.replayAfterSourceIndex ?? -1)
+            ? getReplayBlocks(part, replayTarget)
+            : undefined;
+        if (replayBlocks != null && replayBlocks.length > 0) {
+          replayBlockSet ??= new WeakSet<object>();
+          for (const block of replayBlocks) {
+            replayBlockSet.add(block);
+          }
+          currentContent.push(...replayBlocks);
+          appendCurrentContentProvenance(sourcePartIndices, 'model', true);
+          options?.onReplayBlocks?.();
+        }
         continue;
       } else if (part.type === ContentTypes.STEER) {
         /*
@@ -2043,9 +2365,11 @@ function formatAssistantMessage(
               currentContentProvenance
             );
           } else {
-            const flushed = currentContent
-              .reduce((acc, curr) => `${acc}${getTextContent(curr)}\n`, '')
-              .trim();
+            const flushed = preserveTextContent
+              ? currentContent.map(getTextContent).join('')
+              : currentContent
+                .reduce((acc, curr) => `${acc}${getTextContent(curr)}\n`, '')
+                .trim();
             if (flushed.length > 0) {
               appendAIMessage(flushed, currentContentProvenance);
             }
@@ -2095,7 +2419,7 @@ function formatAssistantMessage(
       ) {
         continue;
       } else {
-        if (part.type === ContentTypes.TEXT && !getTextContent(part).trim()) {
+        if (part.type === ContentTypes.TEXT && !preserveTextContent && !getTextContent(part).trim()) {
           continue;
         }
         currentContent.push(part);
@@ -2122,18 +2446,20 @@ function formatAssistantMessage(
         );
         return finalizeFormattedMessages();
       }
-      content += `${getTextContent(part)}\n`;
+      content += getTextContent(part) + (preserveTextContent ? '' : '\n');
     }
-    content = content.trim();
+    if (!preserveTextContent) content = content.trim();
 
-    if (content) {
+    if (content !== '' || preserveTextContent) {
       appendAIMessage(content, currentContentProvenance);
     }
   } else if (currentContent.length > 0) {
-    appendAIMessage(
-      toLangChainContent(currentContent),
-      currentContentProvenance
-    );
+    const content = preserveTextContent && currentContent.every((part) => part.type === ContentTypes.TEXT)
+      ? currentContent.map(getTextContent).join('')
+      : toLangChainContent(currentContent);
+    appendAIMessage(content, currentContentProvenance);
+  } else if (preserveTextContent && shouldPreserveReasoningContent && pendingReasoningContent !== '') {
+    appendAIMessage('', currentContentProvenance);
   }
 
   return finalizeFormattedMessages();
@@ -2534,6 +2860,9 @@ type SummaryBoundary =
   | {
       mode: 'coverage';
       messageIndex: number;
+      /** Message and part that carry the summary. */
+      carrierIndex: number;
+      carrierContentIndex: number;
       text: string;
       tokenCount: number;
     }
@@ -2635,6 +2964,8 @@ function scanSummaryBlocks(payload: TPayload): SummaryScan {
           ? {
             mode: 'coverage',
             messageIndex: retainedIndex,
+            carrierIndex: i,
+            carrierContentIndex: j,
             text: summaryText,
             tokenCount,
           }
@@ -2787,6 +3118,51 @@ function isSdkManagedToolName(name: unknown): name is string {
   );
 }
 
+/** Where signed reasoning may be replayed from: a payload index, and in that
+ *  message only the parts after `afterContentIndex` (-1 admits every part). */
+interface ReplayStart {
+  messageIndex: number;
+  afterContentIndex: number;
+}
+
+/**
+ * First payload position whose signed reasoning may be replayed. A thinking
+ * block is bound to everything before it, so an assistant message whose
+ * reasoning cannot be replayed (not stored, edited away, another model)
+ * invalidates every later block: replay starts after the last such message.
+ * A summary replaced the content before it, so the chain starts again after
+ * the part that carries it.
+ */
+function findReplayStart(
+  payload: TPayload,
+  target: ReplayProviderReasoning,
+  summaryBoundary: SummaryBoundary | undefined
+): ReplayStart {
+  const [carrierIndex, carrierContentIndex] =
+    summaryBoundary?.mode === 'coverage'
+      ? [summaryBoundary.carrierIndex, summaryBoundary.carrierContentIndex]
+      : [summaryBoundary?.messageIndex ?? 0, summaryBoundary?.contentIndex ?? -1];
+  /** Walked from the end: the last unreplayable message ends the walk. */
+  for (let i = payload.length - 1; i >= carrierIndex; i--) {
+    const message = payload[i];
+    if (message.role !== 'assistant' || !Array.isArray(message.content)) {
+      continue;
+    }
+    const after = i === carrierIndex ? carrierContentIndex : -1;
+    const content = message.content;
+    for (let index = after + 1; index < content.length; index++) {
+      const part = content[index];
+      if (
+        part.type === ContentTypes.THINK &&
+        !canReplayReasoning(part, target)
+      ) {
+        return { messageIndex: i + 1, afterContentIndex: -1 };
+      }
+    }
+  }
+  return { messageIndex: carrierIndex, afterContentIndex: carrierContentIndex };
+}
+
 /**
  * Formats an array of messages for LangChain, handling tool calls and creating ToolMessage instances.
  *
@@ -2889,7 +3265,17 @@ export const formatAgentMessages = (
   let boundaryTokenAdjustment: SummaryTokenAdjustment | undefined;
   // Keep track of the mapping from original payload indices to result indices
   const indexMapping: Record<number, number[] | undefined> = {};
+  let invalidatedReplayTokenCounts: Set<number> | undefined;
+  /** Counts the replayed reasoning parts `formatAssistantMessage` restored. */
+  const replayed = { parts: 0 };
+  const markReplayed = (): void => {
+    replayed.parts++;
+  };
   const { boundary: summaryBoundary } = scanSummaryBlocks(payload);
+  const replayStart =
+    options?.replayProviderReasoning != null
+      ? findReplayStart(payload, options.replayProviderReasoning, summaryBoundary)
+      : { messageIndex: 0, afterContentIndex: -1 };
 
   // Summary metadata is returned to the caller so it can be forwarded to the
   // agent run and included in the single system message via AgentContext.
@@ -3113,10 +3499,11 @@ export const formatAgentMessages = (
       }
     }
 
-    const formattedMessages = formatAssistantMessage(processedMessage, {
+    const assistantFormatOptions: FormatAssistantMessageOptions = {
       compactionSemanticIndex: compactionSemanticIndexCollector,
       intentToolNames: options?.compactionSemanticIndex?.intentToolNames,
       preserveUnpairedServerToolUses: i === payload.length - 1,
+      preserveTextContent: options?.preserveTextContent,
       preserveReasoningContent:
         options?.preserveReasoningContent ??
         options?.provider === Providers.DEEPSEEK,
@@ -3128,7 +3515,24 @@ export const formatAgentMessages = (
       sourceContentPartOffset,
       sourceContentPartIndices: processedSourceContentPartIndices,
       toolSourceContentPartIndices: processedToolSourceContentPartIndices,
-    });
+      replayProviderReasoning:
+        i >= replayStart.messageIndex
+          ? options?.replayProviderReasoning
+          : undefined,
+      replayAfterSourceIndex:
+        i === replayStart.messageIndex
+          ? replayStart.afterContentIndex
+          : undefined,
+      onReplayBlocks: markReplayed,
+    };
+    const replayedBefore = replayed.parts;
+    const formattedMessages = formatAssistantMessage(
+      processedMessage,
+      assistantFormatOptions
+    );
+    if (replayed.parts !== replayedBefore) {
+      (invalidatedReplayTokenCounts ??= new Set<number>()).add(i);
+    }
     /**
      * A steer that ends an assistant message leaves the replay on a
      * `HumanMessage`. The next payload message is itself a user turn, so the
@@ -3220,7 +3624,10 @@ export const formatAgentMessages = (
       const resultIndices = indexMapping[originalIndex] || [];
       let tokenCount = indexTokenCountMap[originalIndex];
 
-      if (tokenCount === undefined) {
+      if (
+        tokenCount === undefined ||
+        invalidatedReplayTokenCounts?.has(originalIndex) === true
+      ) {
         continue;
       }
 

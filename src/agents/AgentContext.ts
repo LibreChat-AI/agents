@@ -1,6 +1,7 @@
 /* eslint-disable no-console */
 import { RunnableLambda } from '@langchain/core/runnables';
 import {
+  ToolMessage,
   HumanMessage,
   SystemMessage,
   coerceMessageLikeToMessage,
@@ -10,10 +11,13 @@ import type {
   BaseMessage,
   BaseMessageFields,
   BaseMessageLike,
+  MessageContentComplex,
 } from '@langchain/core/messages';
 import type { RunnableConfig, Runnable } from '@langchain/core/runnables';
 import type { ExactTokenCountCache } from '@/llm/contextPressureMeter';
 import type * as t from '@/types';
+import type { BedrockTailCacheOptions,
+  PromptCacheTtl } from '@/messages/cache';
 import {
   type CallerCapabilityProjection,
   allowsToolCaller,
@@ -26,14 +30,19 @@ import {
 } from '@/tools/CallerCapabilities';
 import {
   addTailCacheControl,
+  isSyntheticMetaMessage,
+  addBedrockTailCacheControl,
+  isNovaModelId,
+  stripBedrockCacheControl,
   stripAnthropicCacheControl,
   addCacheControlToStablePrefixMessages,
   buildAnthropicCacheControl,
   buildBedrockCachePoint,
   resolvePromptCacheTtl,
   resolveBedrockPromptCacheTtl,
+  supportsBedrockToolCache,
   cloneMessage,
-  type PromptCacheTtl,
+  getCacheControl,
 } from '@/messages/cache';
 import {
   isProgrammaticRunnerAutoBound,
@@ -47,6 +56,9 @@ import {
   ORIGINAL_CONTENT_MAX_CHARS,
   clampCalibrationRatio,
   createPruneMessages,
+  findLastIndex,
+  getProviderMessageProvenance,
+  isSyntheticProviderContextMessage,
   syncBudgetDerivedFields,
 } from '@/messages';
 import {
@@ -56,9 +68,17 @@ import {
   Constants,
   Providers,
 } from '@/common';
+import {
+  hasComputerCallOutputMarker,
+  cloneToolMessageWithContent,
+} from '@/utils/toolContent';
 import { isTokenCounterCacheCompatible } from '@/llm/tokenCounterCacheCompatibility';
+import { normalizeToBashIdentifier } from '@/tools/BashProgrammaticToolCalling';
 import { snapshotCompactionSemanticIndex } from '@/summarization/semanticIndex';
+import { flattenLegacyContent, isLegacyConvertible } from '@/messages/content';
+import { normalizeToPythonIdentifier } from '@/tools/ProgrammaticToolCalling';
 import { createExactTokenCountCache } from '@/llm/contextPressureMeter';
+import { omitImageBlocks, omitArtifactImages } from '@/messages/vision';
 import { markProviderTextInput } from '@/protection/providerTextInput';
 import { buildSummaryCarrierText } from '@/summarization/shared';
 import { createSchemaOnlyTools } from '@/tools/schema';
@@ -78,9 +98,144 @@ type AgentSystemContentBlock =
 
 type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;
 
+/** Anthropic's limit of cache_control blocks per request. */
+const MAX_PROMPT_CACHE_BREAKPOINTS = 4;
+
+/** The last messages the Bedrock tail marker can land on or be stripped from. */
+const BEDROCK_TAIL_WINDOW = 8;
+
+function hasMarkerBefore(
+  messages: readonly BaseMessage[],
+  end: number
+): boolean {
+  for (let i = 0; i < end; i++) {
+    const content = messages[i].content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    for (const block of content) {
+      if (
+        typeof block === 'object' &&
+        ('cachePoint' in block || 'cache_control' in block)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * The messages before `end` without their cache points, in one read of their blocks: only a marked
+ * message is cloned, and a system message keeps its checkpoint, as the full pass keeps it.
+ * `undefined` at an Anthropic marker, which only the full pass removes.
+ */
+function stripOlderCachePoints(
+  messages: readonly BaseMessage[],
+  end: number
+): BaseMessage[] | undefined {
+  const result = messages.slice(0, end);
+  for (let i = 0; i < end; i++) {
+    const content = result[i].content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    let marked = false;
+    for (const block of content) {
+      if (typeof block !== 'object') {
+        continue;
+      }
+      if ('cache_control' in block) {
+        return undefined;
+      }
+      marked ||= 'cachePoint' in block;
+    }
+    if (marked && result[i].getType() !== 'system') {
+      result[i] = stripBedrockCacheControl([result[i]])[0];
+    }
+  }
+  return result;
+}
+
+/**
+ * `addBedrockTailCacheControl` over the history's last messages only. It walks every content block
+ * of every message it visits, so the older messages are kept as they are, apart from dropping
+ * their cache points: the Graph's pass leaves a second one on an earlier human message, often
+ * outside the window. Falls back to the whole history for an Anthropic marker, or when no message
+ * in the window can hold the marker, so the result is the same.
+ */
+function addBedrockTailWithinWindow(
+  messages: BaseMessage[],
+  ttl: PromptCacheTtl | undefined,
+  options: BedrockTailCacheOptions
+): BaseMessage[] {
+  const start = messages.length - BEDROCK_TAIL_WINDOW;
+  const older = start > 0 ? stripOlderCachePoints(messages, start) : undefined;
+  if (older == null) {
+    return addBedrockTailCacheControl(messages, ttl, options);
+  }
+  const window = addBedrockTailCacheControl(
+    messages.slice(start),
+    ttl,
+    options
+  );
+  if (!hasMarkerBefore(window, window.length)) {
+    return addBedrockTailCacheControl(messages, ttl, options);
+  }
+  for (const message of window) {
+    older.push(message);
+  }
+  return older;
+}
+
+/**
+ * Drops the earliest message cache points until the request fits Bedrock's limit. The tail ones
+ * stay: they write what the next call reads. A system message's checkpoints stay too.
+ */
+function dropEarliestCachePoints(
+  body: BaseMessage[],
+  excess: number
+): BaseMessage[] {
+  const result = [...body];
+  let left = excess;
+  for (let i = 0; i < result.length && left > 0; i++) {
+    const message = result[i];
+    if (message.getType() === 'system') {
+      continue;
+    }
+    const points = countMarkedBlocks([message], 'cachePoint');
+    if (points === 0) {
+      continue;
+    }
+    result[i] = stripBedrockCacheControl([message])[0];
+    left -= points;
+  }
+  return result;
+}
+
+/** Cache markers already in the body; runs on every cached request, so it counts without copying. */
+function countMarkedBlocks(
+  messages: BaseMessage[],
+  marker: 'cache_control' | 'cachePoint'
+): number {
+  let count = 0;
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (typeof block === 'object' && marker in block) {
+        count++;
+      }
+    }
+  }
+  return count;
+}
+
 type ProgrammaticToolInstructionTarget = {
   name: string;
   codeGuidance: string;
+  runtimes: Array<'Bash' | 'Python'>;
   executesDirectly: boolean;
 };
 
@@ -91,6 +246,41 @@ type ProgrammaticToolInstructionTarget = {
  * bounds spend as much as it bounds the compaction loop.
  */
 const MAX_SUMMARIZATION_FAILURES = 3;
+
+/**
+ * User-role context the SDK builds, such as tool history folded for an agent
+ * without tools or the payload `projectArtifactPayload` appends for a tool's
+ * images. Provenance survives the copies legacy formatting makes: a fold's
+ * starts with a synthetic part, and a tool payload's names no user part.
+ */
+function isProviderContextMessage(message: BaseMessage): boolean {
+  if (isSyntheticProviderContextMessage(message)) {
+    return true;
+  }
+  const parts = getProviderMessageProvenance(message)?.parts ?? [];
+  return (
+    parts.length > 0 &&
+    (parts.some((part) => part.attribution === 'synthetic') ||
+      !parts.some((part) => part.attribution === 'user'))
+  );
+}
+
+/** The user's own message: not a cue, a skill prime or context the SDK built. */
+function isUserMessage(message: BaseMessage): boolean {
+  return (
+    message.getType() === 'human' &&
+    !isSyntheticMetaMessage(message) &&
+    !isProviderContextMessage(message)
+  );
+}
+
+/** Whether a message carries a cache breakpoint. */
+function hasCacheMarker(message: BaseMessage): boolean {
+  return (
+    Array.isArray(message.content) &&
+    message.content.some((block) => getCacheControl(block) != null)
+  );
+}
 
 /**
  * Encapsulates agent-specific state that can vary between agents in a multi-agent system
@@ -120,10 +310,13 @@ export class AgentContext {
       toolDefinitions,
       instructions,
       additional_instructions,
+      conversation_instructions,
       streamBuffer,
       maxContextTokens,
       reasoningKey,
+      providerReasoningReplay,
       useLegacyContent,
+      vision,
       discoveredTools,
       summarizationEnabled,
       summarizeOnly,
@@ -155,11 +348,13 @@ export class AgentContext {
       toolDefinitions,
       instructions,
       additionalInstructions: additional_instructions,
+      conversationInstructions: conversation_instructions,
       reasoningKey,
       toolEnd,
       instructionTokens: 0,
       tokenCounter,
       useLegacyContent,
+      vision,
       discoveredTools,
       summarizationEnabled,
       summarizeOnly,
@@ -189,6 +384,20 @@ export class AgentContext {
           | t.GenericTool[]
           | undefined) ?? []),
       ] as t.GraphTools;
+    }
+    if (providerReasoningReplay === true) {
+      agentContext.providerReasoningReplay = true;
+      if (provider === Providers.ANTHROPIC) {
+        agentContext.clientOptions = {
+          ...clientOptions,
+          dropMismatchedThinkingBlocks: true,
+        } as t.ClientOptions;
+      } else if (provider === Providers.BEDROCK) {
+        agentContext.clientOptions = {
+          ...clientOptions,
+          retryWithoutReasoningOnRejection: true,
+        } as t.ClientOptions;
+      }
     }
 
     if (initialSummary?.text != null && initialSummary.text !== '') {
@@ -320,6 +529,8 @@ export class AgentContext {
   private providerProjectedMessages?: BaseMessage[];
   /** Canonical object identities corresponding to the projected slots. */
   private providerProjectionSources?: BaseMessage[];
+  /** Without image input, the image-free history the pruner rewrites the projection from. */
+  private providerProjectionCanonical?: BaseMessage[];
   /** Canonical messages by ID, used to distinguish identity replay from replacement. */
   private providerProjectionSourcesById?: Map<string, BaseMessage>;
   /** Conservative counts retained by canonical identity across a rebuild. */
@@ -341,10 +552,12 @@ export class AgentContext {
     }
   }
 
-  /** Total instruction overhead: system message + tool schemas + pending summary. */
+  /** Total instruction overhead: system message + tool schemas + summary carried as a message. */
   get instructionTokens(): number {
     const summaryOverhead =
-      this._summaryLocation === 'user_message' ? this.summaryTokenCount : 0;
+      this._summaryLocation === 'user_message' || this.summaryAsMessage
+        ? this.summaryTokenCount
+        : 0;
     return (
       this.systemMessageTokens +
       this.dynamicInstructionTokens +
@@ -386,6 +599,8 @@ export class AgentContext {
   instructions?: string;
   /** Additional instructions for this agent */
   additionalInstructions?: string;
+  /** Per-conversation instructions kept at a fixed position after `instructions` */
+  conversationInstructions?: string;
   /** Reasoning key for this agent */
   reasoningKey: 'reasoning_content' | 'reasoning' = 'reasoning_content';
   /** Last token for reasoning detection */
@@ -394,6 +609,8 @@ export class AgentContext {
   tokenTypeSwitch?: 'reasoning' | 'content';
   /** Tracks how many reasoning→text transitions have occurred (ensures unique post-reasoning step keys) */
   reasoningTransitionCount = 0;
+  /** Streamed reasoning carries signed provider blocks (`provider_replay`). */
+  providerReasoningReplay = false;
   /** Current token type being processed */
   currentTokenType: ContentTypes.TEXT | ContentTypes.THINK | 'think_and_text' =
     ContentTypes.TEXT;
@@ -411,6 +628,8 @@ export class AgentContext {
   tokenCalculationPromise?: Promise<void>;
   /** Format content blocks as strings (for legacy compatibility) */
   useLegacyContent: boolean = false;
+  /** `false` when this agent's model cannot read images (see `AgentInputs.vision`) */
+  vision?: boolean;
   /** Enables graph-level summarization for this agent */
   summarizationEnabled?: boolean;
   /** Summarize-only run: request a summary on the first model step and end after it */
@@ -430,6 +649,8 @@ export class AgentContext {
    * - `'system_prompt'`: cross-run summary, included in the dynamic system tail
    * - `'user_message'`: mid-run compaction, injected as HumanMessage on clean slate
    * - `'none'`: no summary present
+   * With `conversation_instructions` both kinds are injected as the same
+   * message right after the system message (see `summaryAsMessage`).
    */
   private _summaryLocation: 'system_prompt' | 'user_message' | 'none' = 'none';
   /** Whether a mid-run summary must appear before every retained message. */
@@ -473,6 +694,21 @@ export class AgentContext {
    */
   private _preOverflowMaxContextTokens?: number;
   /**
+   * Provider-space headroom the pruner leaves for wire formatting it cannot
+   * see. Grown only by a local pre-invoke overflow and cleared with the rest
+   * of the run's overflow state.
+   */
+  private _formattingReserveTokens: number = 0;
+  private correctedContextBudgetMode?: t.ContextBudgetMode;
+
+  get summarizationBudgetMode(): t.ContextBudgetMode {
+    return (
+      this.correctedContextBudgetMode ??
+      this.summarizationConfig?.contextBudgetMode ??
+      'input'
+    );
+  }
+  /**
    * Prompt size, normalized into the local counter's uncalibrated units, at
    * the last overflow correction. Keeping both measurements in the same units
    * lets a later overflow prove whether compaction changed anything even when
@@ -508,10 +744,12 @@ export class AgentContext {
     toolDefinitions,
     instructions,
     additionalInstructions,
+    conversationInstructions,
     reasoningKey,
     toolEnd,
     instructionTokens,
     useLegacyContent,
+    vision,
     discoveredTools,
     summarizationEnabled,
     summarizeOnly,
@@ -537,10 +775,12 @@ export class AgentContext {
     toolDefinitions?: t.LCTool[];
     instructions?: string;
     additionalInstructions?: string;
+    conversationInstructions?: string;
     reasoningKey?: 'reasoning_content' | 'reasoning';
     toolEnd?: boolean;
     instructionTokens?: number;
     useLegacyContent?: boolean;
+    vision?: boolean;
     discoveredTools?: string[];
     summarizationEnabled?: boolean;
     summarizeOnly?: boolean;
@@ -576,6 +816,7 @@ export class AgentContext {
     ) as t.LCTool[] | undefined;
     this.instructions = instructions;
     this.additionalInstructions = additionalInstructions;
+    this.conversationInstructions = conversationInstructions;
     if (reasoningKey) {
       this.reasoningKey = reasoningKey;
     }
@@ -587,6 +828,7 @@ export class AgentContext {
     }
 
     this.useLegacyContent = useLegacyContent ?? false;
+    this.vision = vision;
     this.summarizationEnabled = summarizationEnabled;
     this.summarizeOnly = summarizeOnly;
     this.summarizationConfig = summarizationConfig;
@@ -675,12 +917,73 @@ export class AgentContext {
           .map((name) => `\`${name}\``)
           .join(
             ', '
-          )}. Every ${programmaticRunnerNames} call must include a \`tool_manifest\` containing the exact registered names used by its code; the manifest is validated before execution starts.`
+          )}. Every ${programmaticRunnerNames} call must include a \`tool_manifest\` containing the registered names or sandbox names used by its code; the manifest is validated before execution starts.`
         : '';
+    const runtimes = new Set(
+      programmaticTools.flatMap((tool) => tool.runtimes)
+    );
+    const identifierOwners = new Map<string, string | null>();
+    for (const runtime of runtimes) {
+      const normalizeIdentifier =
+        runtime === 'Bash'
+          ? normalizeToBashIdentifier
+          : normalizeToPythonIdentifier;
+      for (const toolDefs of [
+        capabilities.codeExecutionTools,
+        capabilities.directOnlyTools,
+      ]) {
+        for (const toolDef of toolDefs) {
+          const key = `${runtime}:${normalizeIdentifier(toolDef.name)}`;
+          const owner = identifierOwners.get(key);
+          identifierOwners.set(
+            key,
+            owner === undefined || owner === toolDef.name ? toolDef.name : null
+          );
+        }
+      }
+    }
+    const sandboxNames: string[] = [];
+    const collidingNames: string[] = [];
+    for (const toolDef of capabilities.codeExecutionTools) {
+      const names: string[] = [];
+      const collisions: string[] = [];
+      for (const runtime of runtimes) {
+        const identifier =
+          runtime === 'Bash'
+            ? normalizeToBashIdentifier(toolDef.name)
+            : normalizeToPythonIdentifier(toolDef.name);
+        if (identifier === toolDef.name) {
+          continue;
+        }
+        if (identifierOwners.get(`${runtime}:${identifier}`) !== toolDef.name) {
+          collisions.push(`${runtime} code \`${identifier}\``);
+        } else {
+          names.push(`${runtime} \`${identifier}\``);
+        }
+      }
+      if (names.length > 0) {
+        sandboxNames.push(`- \`${toolDef.name}\`: ${names.join('; ')}`);
+      }
+      if (collisions.length > 0) {
+        collidingNames.push(`- \`${toolDef.name}\`: ${collisions.join('; ')}`);
+      }
+    }
+    const sandboxNameGuidance =
+      sandboxNames.length === 0
+        ? ''
+        : '\n\nUse sandbox names in both code and `tool_manifest` for the tools below; registered names are also accepted in `tool_manifest`:\n' +
+          sandboxNames.join('\n');
+    const collidingNameGuidance =
+      collidingNames.length === 0
+        ? ''
+        : '\n\nFor colliding sandbox names, use registered names in `tool_manifest` and sandbox names in code. Select only one tool per sandbox name:\n' +
+          collidingNames.join('\n');
     const boundary =
       '\n\n' +
       `Only these tools may be invoked inside ${programmaticRunnerNames}: ${quotedProgrammaticNames}.` +
-      directOnlyBoundary;
+      directOnlyBoundary +
+      sandboxNameGuidance +
+      collidingNameGuidance;
 
     if (programmaticOnlyTools.length === 0) {
       return boundary;
@@ -725,6 +1028,7 @@ export class AgentContext {
       targets.push({
         name: Constants.BASH_PROGRAMMATIC_TOOL_CALLING,
         codeGuidance: 'Bash code',
+        runtimes: ['Bash'],
         executesDirectly: this.isProgrammaticRunnerDirectlyBound(
           Constants.BASH_PROGRAMMATIC_TOOL_CALLING
         ),
@@ -746,6 +1050,7 @@ export class AgentContext {
         codeGuidance: localDefault
           ? 'Bash code by default, or set `lang: "py"` to use Python code'
           : 'Python code',
+        runtimes: localDefault ? ['Bash', 'Python'] : ['Python'],
         executesDirectly: this.isProgrammaticRunnerDirectlyBound(
           Constants.PROGRAMMATIC_TOOL_CALLING
         ),
@@ -839,6 +1144,7 @@ export class AgentContext {
 
     this.cachedSystemRunnable = this.buildSystemRunnable({
       stableInstructions: this.buildStableInstructionsString(),
+      conversationInstructions: this.conversationInstructions ?? '',
       dynamicInstructions: this.buildDynamicInstructionsString(),
     });
     this.systemRunnableStale = false;
@@ -853,6 +1159,7 @@ export class AgentContext {
     if (this.systemRunnableStale || this.cachedSystemRunnable === undefined) {
       this.cachedSystemRunnable = this.buildSystemRunnable({
         stableInstructions: this.buildStableInstructionsString(),
+        conversationInstructions: this.conversationInstructions ?? '',
         dynamicInstructions: this.buildDynamicInstructionsString(),
       });
       this.systemRunnableStale = false;
@@ -884,6 +1191,17 @@ export class AgentContext {
   }
 
   /**
+   * With `conversation_instructions` the summary is its own message right
+   * after the system message, rendered the same way whether it came from a
+   * compaction in this run or from `initialSummary`, so the requests after a
+   * compaction and the next run share their prefix. Hosts that do not pass
+   * the field keep the earlier placement.
+   */
+  private get summaryAsMessage(): boolean {
+    return this.conversationInstructions != null;
+  }
+
+  /**
    * Builds the dynamic system-tail string (without creating SystemMessage).
    * Keep this out of prompt-cache-marked content so volatile context does not
    * invalidate the stable prefix.
@@ -903,6 +1221,7 @@ export class AgentContext {
     // summaries are injected as a HumanMessage on the post-compaction clean
     // slate instead (see buildSystemRunnable).
     if (
+      !this.summaryAsMessage &&
       this._summaryLocation === 'system_prompt' &&
       this.summaryText != null &&
       this.summaryText !== ''
@@ -947,9 +1266,11 @@ export class AgentContext {
    */
   private buildSystemRunnable({
     stableInstructions,
+    conversationInstructions,
     dynamicInstructions,
   }: {
     stableInstructions: string;
+    conversationInstructions: string;
     dynamicInstructions: string;
   }):
     | Runnable<
@@ -959,27 +1280,43 @@ export class AgentContext {
       >
     | undefined {
     const hasMidRunSummary =
-      this._summaryLocation === 'user_message' &&
-      this.summaryText != null &&
-      this.summaryText !== '';
+      (this.summaryAsMessage || this._summaryLocation === 'user_message') &&
+      this.hasSummary();
 
-    if (!stableInstructions && !dynamicInstructions && !hasMidRunSummary) {
+    if (
+      !stableInstructions &&
+      !conversationInstructions &&
+      !dynamicInstructions &&
+      !hasMidRunSummary
+    ) {
       this.systemMessageTokens = 0;
       this.dynamicInstructionTokens = 0;
       return undefined;
     }
 
     const promptCacheProvider = this.getPromptCacheProvider();
+    const anchorsOnUser = this.anchorsPromptCacheOnUser(promptCacheProvider);
+    /**
+     * Bedrock reads `tools`, `system` and `messages` in that order, so text after the
+     * last system checkpoint sits in front of the whole history and a changing tail
+     * there misses every message checkpoint. With prompt caching the tail moves behind
+     * the history, as for Anthropic, even without stable instructions: per-turn text
+     * left in the system message would invalidate the cached prefix on every turn.
+     */
+    const bedrockCache = this.hasBedrockPromptCache();
     const shouldMoveDynamicInstructions =
-      promptCacheProvider != null &&
-      stableInstructions !== '' &&
-      dynamicInstructions !== '';
-    const systemMessage = this.buildSystemMessage({
-      stableInstructions,
-      dynamicInstructions,
-      promptCacheProvider,
-      shouldMoveDynamicInstructions,
-    });
+      (promptCacheProvider != null || bedrockCache) && dynamicInstructions !== '';
+    const movedBedrockTail = bedrockCache && shouldMoveDynamicInstructions;
+    const buildSystem = (markConversation: boolean): SystemMessage | undefined =>
+      this.buildSystemMessage({
+        stableInstructions,
+        conversationInstructions,
+        dynamicInstructions,
+        promptCacheProvider,
+        shouldMoveDynamicInstructions,
+        markConversation,
+      });
+    const systemMessage = buildSystem(true);
 
     if (this.tokenCounter) {
       this.systemMessageTokens = systemMessage
@@ -990,45 +1327,97 @@ export class AgentContext {
         : 0;
     }
 
-    return markProviderTextInput(RunnableLambda.from((messages: BaseMessage[]) => {
-      const prefix: BaseMessage[] = systemMessage ? [systemMessage] : [];
+    return markProviderTextInput(
+      RunnableLambda.from((messages: BaseMessage[]) => {
+        // Build the non-system portion (summary + conversation), then apply
+        // cache markers separately so addCacheControl doesn't strip the
+        // SystemMessage's own cache_control breakpoint set above.
+        const summaryMessageFirst = this.summaryAsMessage && this.hasSummary();
+        const hasSummaryBody =
+          !this.summaryAsMessage &&
+          this._summaryLocation === 'user_message' &&
+          this.hasSummary();
 
-      // Build the non-system portion (summary + conversation), then apply
-      // cache markers separately so addCacheControl doesn't strip the
-      // SystemMessage's own cache_control breakpoint set above.
-      const hasSummaryBody =
-        this._summaryLocation === 'user_message' &&
-        this.summaryText != null &&
-        this.summaryText !== '';
+        if (anchorsOnUser) {
+          return [
+            ...(systemMessage ? [systemMessage] : []),
+            ...(summaryMessageFirst
+              ? [this.buildSummaryHumanMessage(undefined)]
+              : []),
+            ...this.buildUserAnchoredPromptCacheBody({
+              messages,
+              dynamicInstructions: shouldMoveDynamicInstructions
+                ? dynamicInstructions
+                : '',
+              hasSummaryBody,
+              ttl: this.getPromptCacheTtl(promptCacheProvider),
+            }),
+          ];
+        }
 
-      const bodyWithSummary =
-        hasSummaryBody && promptCacheProvider == null
-          ? [this.buildSummaryHumanMessage(promptCacheProvider), ...messages]
-          : messages;
-      const dynamicTail = this.buildPromptCacheDynamicTail({
-        dynamicInstructions,
-        hasSummaryBody,
-        promptCacheProvider,
-        shouldMoveDynamicInstructions,
-      });
-      let body = this.buildBodyWithPromptCacheDynamicTail(
-        bodyWithSummary,
-        dynamicTail,
-        promptCacheProvider
-      );
-
-      if (
-        promptCacheProvider != null &&
-        dynamicTail.length === 0 &&
-        body.length >= 2
-      ) {
-        body = addTailCacheControl(
-          body,
-          this.getPromptCacheTtl(promptCacheProvider)
+        const bodyWithSummary =
+          hasSummaryBody && promptCacheProvider == null && !movedBedrockTail
+            ? [this.buildSummaryHumanMessage(promptCacheProvider), ...messages]
+            : messages;
+        const dynamicTail = this.buildPromptCacheDynamicTail({
+          dynamicInstructions,
+          hasSummaryBody,
+          promptCacheProvider:
+            promptCacheProvider ??
+            (movedBedrockTail ? Providers.BEDROCK : undefined),
+          shouldMoveDynamicInstructions,
+        });
+        let body = this.buildBodyWithPromptCacheDynamicTail(
+          bodyWithSummary,
+          dynamicTail,
+          promptCacheProvider
         );
-      }
-      return [...prefix, ...body];
-    })).withConfig({ runName: 'prompt' });
+
+        if (
+          promptCacheProvider != null &&
+          dynamicTail.length === 0 &&
+          body.length >= 2
+        ) {
+          body = addTailCacheControl(
+            body,
+            this.getPromptCacheTtl(promptCacheProvider)
+          );
+        }
+
+        if (summaryMessageFirst) {
+          body = [this.buildSummaryHumanMessage(undefined), ...body];
+        }
+        // The conversation block gets a breakpoint only while one is left after
+        // tools, the stable block and the markers already in the body.
+        const toolPoints = bedrockCache
+          ? Number(
+            supportsBedrockToolCache(
+              (this.clientOptions as { model?: string } | undefined)?.model
+            )
+          )
+          : 1;
+        const stablePoints = stableInstructions !== '' ? 1 : 0;
+        const markers = countMarkedBlocks(
+          body,
+          bedrockCache ? 'cachePoint' : 'cache_control'
+        );
+        const room =
+          MAX_PROMPT_CACHE_BREAKPOINTS - toolPoints - stablePoints - markers;
+        const system = room >= 1 ? systemMessage : buildSystem(false);
+        /**
+         * A system message in the history can carry its own checkpoint beside the Graph's two. The
+         * tools' point gives way to the stable one before a message point does (`yieldToolCachePoint`):
+         * the stable point's prefix reads the tools back too.
+         */
+        const excess =
+          stablePoints + markers - MAX_PROMPT_CACHE_BREAKPOINTS +
+          (stablePoints > 0 ? 0 : toolPoints);
+        if (bedrockCache && excess > 0) {
+          body = dropEarliestCachePoints(body, excess);
+        }
+        return system ? [system, ...body] : body;
+      })
+    ).withConfig({ runName: 'prompt' });
   }
 
   private buildSummaryHumanMessage(
@@ -1061,7 +1450,7 @@ export class AgentContext {
   }: {
     dynamicInstructions: string;
     hasSummaryBody: boolean;
-    promptCacheProvider: PromptCacheProvider | undefined;
+    promptCacheProvider: PromptCacheProvider | Providers.BEDROCK | undefined;
     shouldMoveDynamicInstructions: boolean;
   }): BaseMessage[] {
     if (promptCacheProvider == null) {
@@ -1094,6 +1483,44 @@ export class AgentContext {
         : this.getPromptCacheDynamicTailIndex(messages, promptCacheProvider);
     const stablePrefix = messages.slice(0, tailIndex);
     const trailingMessages = messages.slice(tailIndex);
+    if (this.hasBedrockPromptCache()) {
+      // The opening message is not an anchor, as for Anthropic.
+      const bedrockTtl = this.getBedrockPromptCacheTtl();
+      /** Nova rejects a cache point on a tool result or a tool call. */
+      const options = { excludeToolTurns: isNovaModelId(this.getBedrockModel()) };
+      /**
+       * The previous turn's moved tail sat before its question, so the prefix it cached ends
+       * where its history ended. Marking that point again reads it back exactly: Nova has no
+       * lookback, and Claude's reaches only 20 blocks behind the newer point.
+       */
+      const split = this.getPromptCacheDynamicTailIndex(stablePrefix, undefined);
+      const anchored = split > 1 && split < stablePrefix.length;
+      const body = [...stripBedrockCacheControl(stablePrefix.slice(0, 1))];
+      const append = (messages: BaseMessage[]): void => {
+        for (const message of messages) {
+          body.push(message);
+        }
+      };
+      append(
+        addBedrockTailWithinWindow(
+          stablePrefix.slice(1, anchored ? split : undefined),
+          bedrockTtl,
+          options
+        )
+      );
+      if (anchored) {
+        append(
+          addBedrockTailCacheControl(
+            stablePrefix.slice(split),
+            bedrockTtl,
+            options
+          )
+        );
+      }
+      append(tail);
+      append(addBedrockTailCacheControl(trailingMessages, bedrockTtl, options));
+      return body;
+    }
     const ttl = this.getPromptCacheTtl(promptCacheProvider);
     const cacheablePrefix = this.addStablePromptCacheMarkers(stablePrefix, ttl);
     // Mark only the conversation suffix: marking the assembled body would strip
@@ -1104,6 +1531,84 @@ export class AgentContext {
     );
 
     return [...cacheablePrefix, ...tail, ...cacheableTrailingMessages];
+  }
+
+  /**
+   * OpenAI models behind OpenRouter read a cached prefix back only from a
+   * system, user or tool breakpoint (observed in live probes; an assistant
+   * breakpoint gives nothing to read), so their volatile context follows the
+   * latest user message, which carries the conversation breakpoint.
+   */
+  private anchorsPromptCacheOnUser(
+    promptCacheProvider: PromptCacheProvider | undefined
+  ): boolean {
+    if (promptCacheProvider !== Providers.OPENROUTER) {
+      return false;
+    }
+    const model = (this.clientOptions as { model?: string } | undefined)?.model;
+    return (
+      typeof model === 'string' && model.toLowerCase().startsWith('openai/')
+    );
+  }
+
+  private buildUserAnchoredPromptCacheBody({
+    messages,
+    dynamicInstructions,
+    hasSummaryBody,
+    ttl,
+  }: {
+    messages: BaseMessage[];
+    dynamicInstructions: string;
+    hasSummaryBody: boolean;
+    ttl?: PromptCacheTtl;
+  }): BaseMessage[] {
+    const summary = hasSummaryBody
+      ? [this.buildSummaryHumanMessage(undefined)]
+      : [];
+    const dynamic =
+      dynamicInstructions !== '' ? [new HumanMessage(dynamicInstructions)] : [];
+    const anchorIndex = findLastIndex(messages, isUserMessage);
+
+    if (anchorIndex < 0) {
+      return [...summary, ...this.markPromptCacheTail(messages, ttl), ...dynamic];
+    }
+
+    const summaryFirst = this.summaryPrecedesMessages;
+    return [
+      ...(summaryFirst ? summary : []),
+      ...stripAnthropicCacheControl(messages.slice(0, anchorIndex)),
+      ...(!summaryFirst ? summary : []),
+      ...addTailCacheControl([messages[anchorIndex]], ttl),
+      ...dynamic,
+      ...this.markPromptCacheTail(messages.slice(anchorIndex + 1), ttl),
+    ];
+  }
+
+  /**
+   * Marks the last message these models can read a cached prefix back from.
+   * Assistant breakpoints give them nothing to read, so the marker passes
+   * over assistant messages, such as a predecessor agent's reply before a
+   * handoff cue, and a tail with nothing else to mark carries none.
+   */
+  private markPromptCacheTail(
+    messages: BaseMessage[],
+    ttl?: PromptCacheTtl
+  ): BaseMessage[] {
+    const stripped = stripAnthropicCacheControl(messages);
+    for (let index = stripped.length - 1; index >= 0; index--) {
+      if (stripped[index].getType() === 'ai') {
+        continue;
+      }
+      const [marked] = addTailCacheControl([stripped[index]], ttl);
+      if (hasCacheMarker(marked)) {
+        return [
+          ...stripped.slice(0, index),
+          marked,
+          ...stripped.slice(index + 1),
+        ];
+      }
+    }
+    return stripped;
   }
 
   private getPromptCacheDynamicTailIndex(
@@ -1207,73 +1712,92 @@ export class AgentContext {
       | undefined;
     return resolveBedrockPromptCacheTtl(
       bedrockOptions?.promptCacheTtl,
-      (bedrockOptions as { model?: string } | undefined)?.model
+      this.getBedrockModel()
     );
+  }
+
+  private getBedrockModel(): string | undefined {
+    return (this.clientOptions as { model?: string } | undefined)?.model;
   }
 
   private buildSystemMessage({
     stableInstructions,
+    conversationInstructions,
     dynamicInstructions,
     promptCacheProvider,
     shouldMoveDynamicInstructions,
+    markConversation,
   }: {
     stableInstructions: string;
+    conversationInstructions: string;
     dynamicInstructions: string;
     promptCacheProvider: PromptCacheProvider | undefined;
     shouldMoveDynamicInstructions: boolean;
+    markConversation: boolean;
   }): SystemMessage | undefined {
-    if (!stableInstructions && !dynamicInstructions) {
+    if (
+      !stableInstructions &&
+      !conversationInstructions &&
+      (!dynamicInstructions || shouldMoveDynamicInstructions)
+    ) {
       return undefined;
     }
 
-    if (promptCacheProvider === Providers.ANTHROPIC) {
+    const systemDynamic = shouldMoveDynamicInstructions
+      ? ''
+      : dynamicInstructions;
+
+    if (promptCacheProvider != null) {
+      const cacheControl = buildAnthropicCacheControl(
+        this.getPromptCacheTtl(promptCacheProvider)
+      );
       const content: AgentSystemContentBlock[] = [];
       if (stableInstructions) {
         content.push({
           type: 'text',
           text: stableInstructions,
-          cache_control: buildAnthropicCacheControl(
-            this.getPromptCacheTtl(promptCacheProvider)
-          ),
+          cache_control: cacheControl,
         });
       }
-      if (dynamicInstructions && !shouldMoveDynamicInstructions) {
-        content.push({ type: 'text', text: dynamicInstructions });
+      if (conversationInstructions) {
+        content.push({
+          type: 'text',
+          text: conversationInstructions,
+          ...(markConversation && { cache_control: cacheControl }),
+        });
+      }
+      if (systemDynamic) {
+        content.push({ type: 'text', text: systemDynamic });
       }
       return new SystemMessage({ content } as BaseMessageFields);
     }
 
-    if (promptCacheProvider === Providers.OPENROUTER && !stableInstructions) {
-      return new SystemMessage(dynamicInstructions);
-    }
-
-    if (promptCacheProvider === Providers.OPENROUTER) {
-      return new SystemMessage({
-        content: [
-          {
-            type: 'text',
-            text: stableInstructions,
-            cache_control: buildAnthropicCacheControl(
-              this.getPromptCacheTtl(promptCacheProvider)
-            ),
-          },
-        ],
-      } as BaseMessageFields);
-    }
-
-    if (this.hasBedrockPromptCache() && stableInstructions) {
-      const content: AgentSystemContentBlock[] = [
-        { type: 'text', text: stableInstructions },
-        { cachePoint: buildBedrockCachePoint(this.getBedrockPromptCacheTtl()) },
-      ];
-      if (dynamicInstructions) {
-        content.push({ type: 'text', text: dynamicInstructions });
+    if (
+      this.hasBedrockPromptCache() &&
+      (stableInstructions || conversationInstructions)
+    ) {
+      const ttl = this.getBedrockPromptCacheTtl();
+      const content: AgentSystemContentBlock[] = [];
+      if (stableInstructions) {
+        content.push(
+          { type: 'text', text: stableInstructions },
+          { cachePoint: buildBedrockCachePoint(ttl) }
+        );
+      }
+      if (conversationInstructions) {
+        content.push({ type: 'text', text: conversationInstructions });
+        if (markConversation) {
+          content.push({ cachePoint: buildBedrockCachePoint(ttl) });
+        }
+      }
+      if (systemDynamic) {
+        content.push({ type: 'text', text: systemDynamic });
       }
       return new SystemMessage({ content } as BaseMessageFields);
     }
 
     return new SystemMessage(
-      [stableInstructions, dynamicInstructions]
+      [stableInstructions, conversationInstructions, dynamicInstructions]
         .filter((part) => part !== '')
         .join('\n\n')
     );
@@ -1576,7 +2100,8 @@ export class AgentContext {
     this.summaryText = text;
     this.summaryTokenCount = tokenCount;
     this._summaryLocation = 'user_message';
-    this.summaryPrecedesMessages = options?.precedesMessages === true;
+    this.summaryPrecedesMessages =
+      !this.summaryAsMessage && options?.precedesMessages === true;
     this._durableSummaryText = text;
     this._durableSummaryTokenCount = tokenCount;
     this.durableSummaryPrecedesMessages = this.summaryPrecedesMessages;
@@ -1704,6 +2229,22 @@ export class AgentContext {
     return this._overflowRecoveryAttempts;
   }
 
+  get formattingReserveTokens(): number {
+    return this._formattingReserveTokens;
+  }
+
+  /** Whether an overflow correction of this run moved the budget itself. */
+  get contextBudgetCorrected(): boolean {
+    return this.correctedContextBudgetMode != null;
+  }
+
+  /** Sets the formatting headroom the next pruner leaves; never shrinks it within a run. */
+  reserveFormattingTokens(tokens: number): void {
+    if (Number.isFinite(tokens) && tokens > this._formattingReserveTokens) {
+      this._formattingReserveTokens = Math.ceil(tokens);
+    }
+  }
+
   shouldSummarizeOverflow(): boolean {
     return (
       this.summarizationEnabled === true &&
@@ -1772,6 +2313,7 @@ export class AgentContext {
     }
     if (budgetTokens != null) {
       this.maxContextTokens = budgetTokens;
+      this.correctedContextBudgetMode = 'input';
     }
     this.pruneMessages = undefined;
     this.clearProviderProjection(true);
@@ -1809,31 +2351,50 @@ export class AgentContext {
         this.pendingOriginalToolContent = undefined;
         this.prepareProviderProjectionRecount(sources);
       }
-      projection = messages.map((message) =>
-        Array.isArray(message.content)
-          ? cloneMessage(message, [...message.content])
-          : message
-      );
-      this.providerProjectedMessages = projection;
-      this.providerProjectionSources = [...messages];
-      this.providerProjectionSourcesById = new Map(
-        messages.flatMap((message) =>
-          message.id == null ? [] : [[message.id, message] as const]
-        )
-      );
-      if (this.providerProjectionRequiresRecount && this.tokenCounter != null) {
-        const recounted: Record<string, number> = {};
-        for (let i = 0; i < messages.length; i++) {
-          const localCount = this.tokenCounter(messages[i]);
-          const conservativeFloor = this.providerProjectionRecountFloors?.get(
-            messages[i]
-          );
-          recounted[i] =
+      const counter = this.tokenCounter;
+      const recount = this.providerProjectionRequiresRecount && counter != null;
+      const floors = this.providerProjectionRecountFloors;
+      const hostCounts = this.indexTokenCountMap;
+      /** A rewrite recounts every message; otherwise host counts stand, and the first replaced image copies them so other agents' maps stay intact. */
+      let counts: Record<string, number | undefined> = recount
+        ? {}
+        : hostCounts;
+      const canonical: BaseMessage[] | undefined =
+        this.vision === false ? [] : undefined;
+      const nextSources: BaseMessage[] = [];
+      const sourcesById = new Map<string, BaseMessage>();
+      projection = messages.map((message, index) => {
+        nextSources.push(message);
+        if (message.id != null) {
+          sourcesById.set(message.id, message);
+        }
+        const projected = this.projectMessage(message);
+        canonical?.push(projected.canonical);
+        if (counter == null) {
+          return projected.message;
+        }
+        if (projected.omittedImages) {
+          if (counts === hostCounts) {
+            counts = { ...hostCounts };
+          }
+          /** Priced as the marker its request sends, never as the image a host count or floor remembers. */
+          counts[index] = counter(projected.message);
+        } else if (recount) {
+          const localCount = counter(message);
+          const conservativeFloor = floors?.get(message);
+          counts[index] =
             conservativeFloor == null
               ? localCount
               : Math.max(localCount, conservativeFloor);
         }
-        this.indexTokenCountMap = recounted;
+        return projected.message;
+      });
+      this.providerProjectedMessages = projection;
+      this.providerProjectionCanonical = canonical;
+      this.providerProjectionSources = nextSources;
+      this.providerProjectionSourcesById = sourcesById;
+      this.indexTokenCountMap = counts;
+      if (recount) {
         this.providerProjectionRequiresRecount = false;
         this.providerProjectionRecountFloors = undefined;
       }
@@ -1846,13 +2407,73 @@ export class AgentContext {
       if (message.id != null) {
         this.providerProjectionSourcesById?.set(message.id, message);
       }
-      projection.push(
-        Array.isArray(message.content)
-          ? cloneMessage(message, [...message.content])
-          : message
-      );
+      const projected = this.projectMessage(message);
+      projection.push(projected.message);
+      this.providerProjectionCanonical?.push(projected.canonical);
     }
     return projection;
+  }
+
+  /**
+   * The canonical history the pruner rewrites the projection from: for a model
+   * without image input, the messages last given to
+   * `getProviderProjectedMessages` with each image as its marker, so fading,
+   * masking and input caps never bring an image back; otherwise `messages`.
+   */
+  getProviderCanonicalMessages(messages: BaseMessage[]): BaseMessage[] {
+    return this.providerProjectionCanonical ?? messages;
+  }
+
+  /**
+   * The projection's copy of `message` and the canonical message it is
+   * rewritten from; without image input, both read each image as its marker,
+   * also in a tool artifact the request expands later. `omittedImages` marks a
+   * content change that needs a new count.
+   */
+  private projectMessage(message: BaseMessage): {
+    message: BaseMessage;
+    canonical: BaseMessage;
+    omittedImages: boolean;
+  } {
+    const content = Array.isArray(message.content)
+      ? (message.content as MessageContentComplex[])
+      : undefined;
+    const omits =
+      this.vision === false && !hasComputerCallOutputMarker(message);
+    const omitted =
+      omits && content != null ? omitImageBlocks(content) : undefined;
+    const artifact =
+      omits && message instanceof ToolMessage
+        ? omitArtifactImages(message.artifact)
+        : undefined;
+    if (omitted == null && artifact == null) {
+      return {
+        message:
+          content == null ? message : cloneMessage(message, [...content]),
+        canonical: message,
+        omittedImages: false,
+      };
+    }
+    let readable = message.content as string | MessageContentComplex[];
+    if (omitted != null) {
+      readable =
+        this.useLegacyContent && isLegacyConvertible(message, omitted)
+          ? flattenLegacyContent(omitted)
+          : omitted;
+    }
+    const copy = (value: string | MessageContentComplex[]): BaseMessage =>
+      artifact == null
+        ? cloneMessage(message, value)
+        : cloneToolMessageWithContent(
+            message as ToolMessage,
+            value as BaseMessage['content'],
+            artifact
+        );
+    return {
+      message: copy(typeof readable === 'string' ? readable : [...readable]),
+      canonical: copy(readable),
+      omittedImages: omitted != null,
+    };
   }
 
   /**
@@ -1906,6 +2527,7 @@ export class AgentContext {
     this.providerProjectedMessages = undefined;
     this.providerProjectionSources = undefined;
     this.providerProjectionSourcesById = undefined;
+    this.providerProjectionCanonical = undefined;
   }
 
   private prepareProviderProjectionRecount(
@@ -1981,8 +2603,10 @@ export class AgentContext {
     }
     this.maxContextTokens = this._preOverflowMaxContextTokens;
     this._preOverflowMaxContextTokens = undefined;
+    this.correctedContextBudgetMode = undefined;
     this._lastOverflowPromptTokens = undefined;
     this._overflowRecoveryAttempts = 0;
+    this._formattingReserveTokens = 0;
   }
 
   clearSummary(): void {
@@ -2116,19 +2740,26 @@ export class AgentContext {
     /** Refresh stale system overhead (handoff/summary changes) so instruction
      *  tokens match the prompt a real call would send. */
     this.initializeSystemRunnable();
-    /** Clone array-content messages: the pruner unshifts reasoning blocks into
-     *  AI content arrays in place, which would otherwise corrupt the caller's
-     *  history. (Slot replacements land on the mapped array, not the caller's.) */
-    const projected = messages.map((message) =>
-      Array.isArray(message.content)
-        ? cloneMessage(message, [...message.content])
-        : message
-    );
-    let indexTokenCountMap = opts?.indexTokenCountMap;
-    if (indexTokenCountMap == null) {
-      indexTokenCountMap = {};
-      for (let i = 0; i < messages.length; i++) {
-        indexTokenCountMap[String(i)] = tokenCounter(messages[i]);
+    /** The projection's copies: the pruner unshifts reasoning blocks into AI
+     *  content arrays in place, which would otherwise corrupt the caller's
+     *  history, and a model without image input reads each image as its
+     *  marker. (Slot replacements land on the mapped array, not the caller's.) */
+    const supplied = opts?.indexTokenCountMap;
+    let indexTokenCountMap: Record<string, number | undefined> = supplied ?? {};
+    const projected: BaseMessage[] = [];
+    for (let i = 0; i < messages.length; i++) {
+      const { message, omittedImages } = this.projectMessage(messages[i]);
+      projected.push(message);
+      if (supplied == null) {
+        indexTokenCountMap[String(i)] = tokenCounter(
+          omittedImages ? message : messages[i]
+        );
+      } else if (omittedImages) {
+        /** A supplied count priced the image the marker replaces; the copy keeps the caller's map intact. */
+        if (indexTokenCountMap === supplied) {
+          indexTokenCountMap = { ...supplied };
+        }
+        indexTokenCountMap[String(i)] = tokenCounter(message);
       }
     }
     const prune = createPruneMessages({

@@ -9,13 +9,13 @@ import {
 } from '@langchain/core/messages';
 import type { ContentBlock as LangChainContentBlock } from '@langchain/core/messages';
 import type { ToolCall, ToolCallChunk } from '@langchain/core/messages/tool';
-import type { ProviderMessageProvenancePart } from './provenance';
-import type * as t from '@/types';
 import type {
   ResponsesReplayPosition,
   ToolHistoryPreparation,
   OrderedToolHistoryProjection,
 } from './toolHistoryProjection';
+import type { ProviderMessageProvenancePart } from './provenance';
+import type * as t from '@/types';
 import {
   cloneToolMessageWithContent,
   compactToolContent,
@@ -23,22 +23,11 @@ import {
   getBoundedCacheControlledTextToolContent,
   getBoundedSingleTextToolContent,
   getComputerCallOutputScreenshot,
+  getToolContentImageUrl,
   hasComputerCallOutputMarker,
   isComputerCallOutputMessage,
   serializeToolContentBounded,
 } from '@/utils/toolContent';
-import {
-  getProviderMessageProvenance,
-  getProviderSourceMessageIds,
-  hasBijectiveProviderContentPartMapping,
-  setProviderMessageProvenance,
-  stampSyntheticProviderMessage,
-} from './provenance';
-import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
-import { stripAnthropicCacheControl } from './cache';
-import { isReasoningContentBlock } from './reasoningTypes';
-import { ContentTypes, Providers } from '@/common';
-import { toLangChainContent } from './langchain';
 import {
   OPENAI_RESPONSES_REPLAY_POSITIONS_KEY,
   createToolHistoryPreparation,
@@ -46,6 +35,22 @@ import {
   getResponsesHistorySource,
   isResponsesReplayPosition,
 } from './toolHistoryProjection';
+import {
+  getProviderMessageProvenance,
+  getProviderSourceMessageIds,
+  hasBijectiveProviderContentPartMapping,
+  setProviderMessageProvenance,
+  stampSyntheticProviderMessage,
+} from './provenance';
+import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
+import {
+  HARD_MAX_TOOL_RESULT_CHARS,
+  HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
+} from '@/utils/truncation';
+import { isReasoningContentBlock } from './reasoningTypes';
+import { stripAnthropicCacheControl } from './cache';
+import { ContentTypes, Providers } from '@/common';
+import { toLangChainContent } from './langchain';
 
 type ReasoningSummary = { summary?: Array<{ text?: string }> };
 type ReasoningDetail = { type?: string; text?: string };
@@ -91,7 +96,7 @@ const allowedTypesByProvider: Record<string, string[]> = {
     'thinking',
     'redacted_thinking',
     'server_tool_use',
-    'web_search_tool_result',
+    ...ANTHROPIC_SERVER_TOOL_RESULT_TYPES,
     'web_search_result',
   ],
   [Providers.BEDROCK]: [..._allowedTypes, 'reasoning_content'],
@@ -529,6 +534,10 @@ interface BoundedContentAccumulator {
   readonly blocks: t.MessageContentComplex[];
   hasContent: boolean;
   remainingChars: number;
+  /** Image URL characters, budgeted apart from `remainingChars`: an image's
+   * context cost follows its pixel size, which the serving payload measure
+   * estimates, not the length of its base64 encoding. */
+  remainingImageChars: number;
 }
 
 function createBoundedContentAccumulator(
@@ -540,7 +549,23 @@ function createBoundedContentAccumulator(
     remainingChars: Number.isFinite(maxChars)
       ? Math.max(0, Math.floor(maxChars))
       : Number.MAX_SAFE_INTEGER,
+    remainingImageChars: HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
   };
+}
+
+/** Appends a well-formed `image_url` block against the image budget. */
+function appendBoundedImageBlock(
+  accumulator: BoundedContentAccumulator,
+  block: unknown
+): boolean {
+  const url = getToolContentImageUrl(block);
+  if (url == null || url.length > accumulator.remainingImageChars) {
+    return false;
+  }
+  accumulator.blocks.push(block as t.MessageContentComplex);
+  accumulator.hasContent = true;
+  accumulator.remainingImageChars -= url.length;
+  return true;
 }
 
 /** Appends a segment only when at least one of its provider-visible bytes fits.
@@ -591,7 +616,18 @@ function appendBoundedContentContribution(
   }
   const retainedContentPartIndices = new Set<number>();
   let complete = true;
+  /** Once text cannot fit, later text is dropped, but images still have their
+   *  own budget, so the scan goes on for them instead of stopping. */
+  let textExhausted = false;
   for (let index = 0; index < next.length; index++) {
+    if (appendBoundedImageBlock(accumulator, next[index])) {
+      retainedContentPartIndices.add(index);
+      continue;
+    }
+    if (textExhausted) {
+      complete = false;
+      continue;
+    }
     const projection = appendBoundedContentSegment(accumulator, [next[index]]);
     if (!projection.complete) {
       complete = false;
@@ -599,10 +635,7 @@ function appendBoundedContentContribution(
     if (!projection.contributed) {
       const separatorChars = accumulator.hasContent ? 1 : 0;
       if (accumulator.remainingChars <= separatorChars) {
-        if (index < next.length - 1) {
-          complete = false;
-        }
-        break;
+        textExhausted = true;
       }
       continue;
     }
@@ -2087,7 +2120,8 @@ function projectOpenAIToolMessageContentInternal(
   messages: BaseMessage[],
   maxChars: number,
   nativeResponsesProjection: boolean,
-  cacheControlledTextProjection: CacheControlledTextProjection
+  cacheControlledTextProjection: CacheControlledTextProjection,
+  projectAssistant?: (message: AIMessage) => AIMessage
 ): BaseMessage[] {
   const pendingComputerCallIds: string[] = [];
   const seenComputerCallIds = new Set<string>();
@@ -2109,6 +2143,12 @@ function projectOpenAIToolMessageContentInternal(
           projected ??= [...messages];
           projected[i] = replaySafeMessage;
           assistantMessage = replaySafeMessage;
+        }
+        const extraProjected = projectAssistant?.(assistantMessage);
+        if (extraProjected != null && extraProjected !== assistantMessage) {
+          projected ??= [...messages];
+          projected[i] = extraProjected;
+          assistantMessage = extraProjected;
         }
       }
       const parsedComputerCallIds = new Set<string>();
@@ -2295,16 +2335,22 @@ export function projectOpenRouterToolMessageContent(
   );
 }
 
-/** Projects Responses tool content and collapses parsed/raw computer-call mirrors. */
+/**
+ * Projects Responses tool content and collapses parsed/raw computer-call
+ * mirrors. `projectAssistant` rewrites each assistant message in the same
+ * pass, so a caller's own per-message projection costs no second walk.
+ */
 export function projectOpenAIResponsesToolMessageContent(
   messages: BaseMessage[],
-  maxChars = HARD_MAX_TOOL_RESULT_CHARS
+  maxChars = HARD_MAX_TOOL_RESULT_CHARS,
+  projectAssistant?: (message: AIMessage) => AIMessage
 ): BaseMessage[] {
   return projectOpenAIToolMessageContentInternal(
     messages,
     maxChars,
     true,
-    'text'
+    'text',
+    projectAssistant
   );
 }
 

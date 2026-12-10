@@ -9,11 +9,18 @@ import {
   AIMessage,
   ToolMessage,
 } from '@langchain/core/messages';
-import type { BaseMessage } from '@langchain/core/messages';
+import type {
+  MessageContentImageUrl,
+  MessageContentComplex,
+  BaseMessage,
+} from '@langchain/core/messages';
 import type * as t from '@/types';
 import { OVERFLOW_SIGNATURES } from '@/utils/__tests__/fixtures/contextOverflowSignatures';
-import { ContentTypes, GraphEvents, Providers } from '@/common';
+import { screenshotDataUrl } from '@/utils/__tests__/fixtures/screenshot';
 import { getProviderSourceMessageIds } from '@/messages/provenance';
+import { ContentTypes, GraphEvents, Providers } from '@/common';
+import { OMITTED_IMAGE_TEXT } from '@/messages/vision';
+import { createTokenCounter } from '@/utils/tokens';
 import * as init from '@/llm/init';
 import { Run } from '@/run';
 
@@ -160,7 +167,11 @@ const streamConfig = {
 async function captureFallback(
   messages: BaseMessage[],
   fallbackConfig: t.FallbackConfig,
-  options: Partial<Parameters<typeof createRun>[0]> & { legacy?: boolean } = {}
+  options: Partial<Parameters<typeof createRun>[0]> & {
+    legacy?: boolean;
+    replay?: boolean;
+    textOnly?: boolean;
+  } = {}
 ): Promise<BaseMessage[]> {
   const run = await createRun({
     runId: 'fallback-serving-pipeline',
@@ -176,6 +187,12 @@ async function captureFallback(
   const context = run.Graph.agentContexts.get('default');
   if (context != null && options.legacy === true) {
     context.useLegacyContent = true;
+  }
+  if (context != null && options.replay === true) {
+    context.providerReasoningReplay = true;
+  }
+  if (context != null && options.textOnly === true) {
+    context.vision = false;
   }
   const primary = new OverflowThenSucceedModel({ message: '503 unavailable' });
   const fallback = new OverflowThenSucceedModel({}, 0);
@@ -243,6 +260,25 @@ describe('context overflow recovery', () => {
       true
     );
     expect(result[0].content).toContain('legacy question');
+  });
+
+  it('@scenario:text-only-fallback gives a text-only fallback the marker in legacy string content', async () => {
+    const result = await captureFallback(
+      [
+        new HumanMessage({
+          content: [
+            { type: 'text', text: 'legacy question' },
+            {
+              type: 'image_url',
+              image_url: { url: 'data:image/png;base64,aW1hZ2U=' },
+            },
+          ],
+        }),
+      ],
+      { provider: Providers.OPENAI, maxContextTokens: 1_000_000 },
+      { legacy: true, textOnly: true }
+    );
+    expect(result[0].content).toBe(`legacy question\n${OMITTED_IMAGE_TEXT}`);
   });
 
   it('omits optional artifact expansion when the fallback budget cannot fit it', async () => {
@@ -318,6 +354,33 @@ describe('context overflow recovery', () => {
       }
     );
     expect(result.some((message) => message.getType() === 'tool')).toBe(false);
+  });
+
+  it('sends restored signed reasoning only to a fallback with the primary model', async () => {
+    const sent = async (fallbackModel: string, replay = true): Promise<boolean> =>
+      JSON.stringify(
+        await captureFallback(
+          [
+            new HumanMessage('Earlier question'),
+            new AIMessage({
+              content: [
+                { type: 'thinking', thinking: 'plan', signature: 'sig-1' },
+                { type: 'text', text: 'Earlier answer' },
+              ],
+            }),
+            new HumanMessage('Latest'),
+          ],
+          {
+            provider: Providers.ANTHROPIC,
+            clientOptions: { model: fallbackModel },
+          },
+          { model: 'claude-sonnet-5', replay }
+        )
+      ).includes('sig-1');
+
+    expect(await sent('claude-sonnet-5')).toBe(true);
+    expect(await sent('claude-haiku-5')).toBe(false);
+    expect(await sent('claude-haiku-5', false)).toBe(true);
   });
 
   it('compacts only synthetic fallback context to fit a smaller window', async () => {
@@ -1220,6 +1283,80 @@ describe('context overflow recovery', () => {
     expect(toolMessage.content).toBe('rendered');
     expect(toolMessage.artifact.content[0].text).toContain(artifactSentinel);
   });
+
+  it.each([
+    [Providers.ANTHROPIC, 'claude-sonnet-4-5', 'claude'],
+    [Providers.OPENAI, 'gpt-4o', 'o200k_base'],
+  ] as const)(
+    'delivers a screenshot larger than the tool-result budget to %s',
+    async (provider, model, encoding) => {
+      const toolCallId = 'tc-screenshot';
+      const screenshot = screenshotDataUrl(1_250_000);
+      const messages: BaseMessage[] = [
+        new HumanMessage('take a screenshot'),
+        new AIMessageChunk({
+          content: '',
+          tool_calls: [
+            {
+              id: toolCallId,
+              name: 'browser_take_screenshot',
+              args: {},
+              type: 'tool_call',
+            },
+          ],
+        }),
+        new ToolMessage({
+          content: 'Took the viewport screenshot.',
+          tool_call_id: toolCallId,
+          name: 'browser_take_screenshot',
+          artifact: {
+            content: [
+              { type: ContentTypes.IMAGE_URL, image_url: { url: screenshot } },
+            ],
+          },
+        }),
+      ];
+      const realTokenCounter = await createTokenCounter(encoding);
+      const run = await createRun({
+        runId: `screenshot-${provider}`,
+        maxContextTokens: 200_000,
+        provider,
+        model,
+        tokenCounter: realTokenCounter,
+        indexTokenCountMap: Object.fromEntries(
+          messages.map((message, index) => [index, realTokenCounter(message)])
+        ),
+        tools: [
+          tool(async () => 'unused', {
+            name: 'browser_take_screenshot',
+            description: 'Takes a screenshot',
+            schema: z.object({}),
+          }),
+        ],
+      });
+      if (!run.Graph) {
+        throw new Error('Expected graph to be initialized');
+      }
+      const capture = new OverflowThenSucceedModel({}, 0);
+      run.Graph.overrideModel = capture;
+
+      await run.processStream({ messages }, streamConfig);
+
+      expect(capture.calls).toHaveLength(1);
+      const imageUrlLengths = capture.calls[0].flatMap((message) =>
+        Array.isArray(message.content)
+          ? (message.content as MessageContentComplex[])
+            .filter((block) => block.type === ContentTypes.IMAGE_URL)
+            .map((block) => {
+              const imageUrl = (block as MessageContentImageUrl).image_url;
+              return (typeof imageUrl === 'string' ? imageUrl : imageUrl.url)
+                .length;
+            })
+          : []
+      );
+      expect(imageUrlLengths).toEqual([screenshot.length]);
+    }
+  );
 
   it('rechecks artifact expansion after provider message transforms', async () => {
     const toolCallId = 'tc-artifact-final-transform';

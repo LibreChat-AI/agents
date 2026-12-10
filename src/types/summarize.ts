@@ -1,5 +1,6 @@
+import type { UsageMetadata, BaseMessage } from '@langchain/core/messages';
+import type { ProviderName, ContextBudgetMode } from '@/types/llm';
 import type { SummaryContentBlock } from '@/types/stream';
-import type { ProviderName } from '@/types/llm';
 
 export type SummarizationTrigger = {
   type:
@@ -97,6 +98,8 @@ export type SummarizationConfig = {
   updatePrompt?: string;
   trigger?: SummarizationTrigger;
   maxSummaryTokens?: number;
+  /** maxContextTokens is an input ceiling by default; use window for a full model window. */
+  contextBudgetMode?: ContextBudgetMode;
   /** Fraction of the token budget reserved as headroom (0–1). Defaults to 0.05. */
   reserveRatio?: number;
   /**
@@ -115,9 +118,19 @@ export interface SummarizeResult {
   provider?: string;
 }
 
+/** Atomically consumes a host request. `terminal` is the last safe boundary of a graph segment. */
+export type ClaimQueuedCompaction = (
+  boundary: 'model' | 'terminal',
+  signal?: AbortSignal
+) => boolean | Promise<boolean>;
+
 export interface SummarizationNodeInput {
   remainingContextTokens: number;
   agentId: string;
+  /** Pruned, masked provider history from the turn requesting compaction. */
+  windowMessages?: BaseMessage[];
+  /** Preflighted recency cut for a queued request. */
+  queuedTailStartIndex?: number;
   /**
    * Why the detour was requested.
    *
@@ -128,10 +141,10 @@ export interface SummarizationNodeInput {
    *   variant performs no model call — the corrected budget alone is what the
    *   retry needs.
    * - `manual`: the host asked for a summary outright (a summarize-only run).
-   *   The recency window is not applied unless the host configured
-   *   `retainRecent` explicitly, so the summary replaces the whole history.
+   * - `queued`: the host requested compaction without ending the active run.
+   *   Always retains a recent tail, even when configured to retain zero turns.
    */
-  reason?: 'trigger' | 'overflow' | 'manual';
+  reason?: 'trigger' | 'overflow' | 'manual' | 'queued';
   /**
    * Whether an overflow recovery may spend a summarization model call.
    *
@@ -160,9 +173,30 @@ export interface SummarizeStartEvent {
 
 export interface SummarizeDeltaEvent {
   id: string;
+  /**
+   * Discard what this step has streamed so far, then apply `delta`. Deltas go
+   * out while the provider is still responding, so an attempt that is then
+   * abandoned (a retry, a smaller window, a fallback provider, a response with
+   * no summary in it) has already published text. The first delta of the next
+   * attempt carries this, or a delta with no content when no attempt follows.
+   */
+  reset?: boolean;
   delta: {
     summary: SummaryContentBlock;
   };
+}
+
+export type SummarizationErrorCode =
+  | 'provider_overloaded'
+  | 'rate_limited'
+  | 'context_exceeded'
+  | 'timeout'
+  | 'unknown';
+
+export interface SummarizationAttemptUsage {
+  provider: ProviderName;
+  model?: string;
+  usage: Partial<UsageMetadata>;
 }
 
 export interface SummarizeCompleteEvent {
@@ -170,4 +204,6 @@ export interface SummarizeCompleteEvent {
   agentId: string;
   summary?: SummaryContentBlock;
   error?: string;
+  errorCode?: SummarizationErrorCode;
+  attemptUsage?: readonly SummarizationAttemptUsage[];
 }

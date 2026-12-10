@@ -1,6 +1,9 @@
 /** Host context preparation and trusted subagent execution identity are supported. */
 export const SUBAGENT_CONTEXT_VERSION = 1;
 
+/** Foreground graph-subagent approval and durable resume support. */
+export const GRAPH_SUBAGENT_HITL_VERSION = 1;
+
 /**
  * Anthropic direct API tool schema overhead multiplier.
  * Empirically calibrated against real MCP tool sets (29 tools).
@@ -79,3 +82,11 @@ export const COMPACTION_SEMANTIC_INDEX_LIMITS = Object.freeze({
   maxIdentityChars: 512,
   maxSourceContentIndex: 4_095,
 } as const);
+
+/**
+ * Whether this build enforces `LangfuseConfig.privacy` (content redaction
+ * and media suppression on exported traces). Hosts gate on it to fail
+ * closed: with an older runtime that ignores the field, a privacy mode must
+ * disable export rather than silently send unmasked content.
+ */
+export const LANGFUSE_PRIVACY_ENFORCEMENT_SUPPORTED = true;

@@ -1,8 +1,129 @@
+import {
+  sliceResponsesToolRound,
+  alignProviderItemsWithCall,
+  OPENAI_RESPONSES_ORIGIN_KEY,
+  createResponsesOutputGate,
+} from './responsesToolRounds';
 import { HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
 import type { TPayload } from '@/types';
 import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
+import { annotateMessagesForLLM, ToolOutputReferenceRegistry } from '@/tools/toolOutputReferences';
 import { formatAgentMessages } from './format';
-import { Constants, ContentTypes } from '@/common';
+import { createContentAggregator } from '@/stream';
+import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
+
+describe('formatAgentMessages tool output reference labels', () => {
+  it('restores the stored key and unresolved refs, labelled as live', () => {
+    const payload: TPayload = [
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: ContentTypes.TOOL_CALL,
+            tool_call: {
+              id: 'c1',
+              name: 'echo',
+              args: '{}',
+              output: 'bad',
+              ref: 'tool1turn3',
+              unresolved_refs: ['tool0turn0'],
+            },
+          },
+        ],
+      },
+    ];
+
+    const { messages } = formatAgentMessages(payload);
+    const restored = messages.find((m) => m instanceof ToolMessage)!;
+    const [wire] = annotateMessagesForLLM(
+      [restored],
+      new ToolOutputReferenceRegistry()
+    );
+
+    expect(restored.additional_kwargs).toMatchObject({
+      _refKey: 'tool1turn3',
+      _unresolvedRefs: ['tool0turn0'],
+    });
+    expect(wire.content).toBe(
+      '[ref: tool1turn3]\nbad\n[unresolved refs: tool0turn0]'
+    );
+    const call = (messages.find((m) => m instanceof AIMessage) as AIMessage)
+      .tool_calls?.[0];
+    expect(call).not.toHaveProperty('ref');
+  });
+
+  it('replays the template args and never sends resolved_args (#618)', () => {
+    const payload: TPayload = [
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: ContentTypes.TOOL_CALL,
+            tool_call: {
+              id: 'c1',
+              name: 'bash_tool',
+              args: '{"command":"gzip < {{tool2turn0}}"}',
+              resolved_args: `{"command":"gzip < ${'x'.repeat(5000)}"}`,
+              output: 'done',
+              ref: 'tool0turn1',
+            },
+          },
+        ],
+      },
+    ];
+
+    const { messages } = formatAgentMessages(payload);
+    const call = (messages.find((m) => m instanceof AIMessage) as AIMessage)
+      .tool_calls?.[0];
+
+    expect(call?.args).toEqual({ command: 'gzip < {{tool2turn0}}' });
+    expect(call).not.toHaveProperty('resolved_args');
+    expect(JSON.stringify(messages)).not.toContain('x'.repeat(100));
+  });
+
+  it('keeps the labels the content aggregator stored with the result', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: {
+        id: 'step_1',
+        stepIndex: 0,
+        index: 0,
+        type: 'tool_calls',
+        stepDetails: {
+          type: 'tool_calls',
+          tool_calls: [{ id: 'c1', name: 'echo', args: '{}' }],
+        },
+        usage: null,
+      } as never,
+    });
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_COMPLETED,
+      data: {
+        result: {
+          id: 'step_1',
+          index: 0,
+          type: 'tool_call',
+          tool_call: {
+            id: 'c1',
+            name: 'echo',
+            args: '{}',
+            output: 'out',
+            progress: 1,
+            ref: 'tool0turn2',
+            unresolved_refs: ['tool0turn9'],
+          },
+        },
+      } as never,
+    });
+
+    expect(contentParts[0]).toMatchObject({
+      tool_call: { ref: 'tool0turn2', unresolved_refs: ['tool0turn9'] },
+    });
+  });
+});
 
 describe('formatAgentMessages with tools parameter', () => {
   it('should process messages normally when tools is not provided', () => {
@@ -540,5 +661,491 @@ describe('formatAgentMessages with tools parameter', () => {
     expect((result.messages[4] as AIMessage).tool_calls?.[0].name).toBe(
       'calculator'
     );
+  });
+
+  describe('restored tool rounds match the live request', () => {
+    const toolCall = (id: string, extra: Record<string, unknown> = {}) => ({
+      type: ContentTypes.TOOL_CALL,
+      tool_call: { id, name: 'lookup', args: '{}', output: 'ok', ...extra },
+    });
+
+    it('keeps sequential rounds as separate assistant messages', () => {
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a', { roundId: 'r1' }),
+            toolCall('b', { roundId: 'r1' }),
+            toolCall('c', { roundId: 'r2' }),
+          ],
+        },
+      ];
+
+      const { messages } = formatAgentMessages(payload);
+      const rounds = messages.filter(
+        (m) => m instanceof AIMessage
+      ) as AIMessage[];
+
+      expect(rounds.map((m) => m.tool_calls?.map((c) => c.id))).toEqual([
+        ['a', 'b'],
+        ['c'],
+      ]);
+    });
+
+    it('keeps the exact text before a call when preserveTextContent is on', () => {
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            { type: ContentTypes.TEXT, text: 'Checking ' },
+            { type: ContentTypes.TEXT, text: 'now. ' },
+            toolCall('a'),
+          ],
+        },
+      ];
+
+      const { messages } = formatAgentMessages(
+        payload,
+        undefined,
+        undefined,
+        undefined,
+        { preserveTextContent: true }
+      );
+      const [message] = messages.filter(
+        (m) => m instanceof AIMessage
+      ) as AIMessage[];
+
+      expect(message.content).toBe('Checking now. ');
+      expect(message.tool_calls?.map((c) => c.id)).toEqual(['a']);
+    });
+
+    it('puts stored Responses items back on the assistant message', () => {
+      const items = [
+        { id: 'rs_1', type: 'reasoning', summary: [] },
+        {
+          id: 'fc_1',
+          type: 'function_call',
+          status: 'completed',
+          arguments: '{}',
+          call_id: 'a',
+          name: 'lookup',
+        },
+      ];
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a', {
+              providerItems: { origin: 'o', created_at: 1, items },
+            }),
+          ],
+        },
+      ];
+
+      const { messages } = formatAgentMessages(payload);
+      const round = messages.find((m) => m instanceof AIMessage) as AIMessage;
+
+      expect(round.response_metadata.output).toEqual(items);
+      expect(round.tool_calls).toHaveLength(1);
+    });
+
+    it('sends text written after the last call once, as its stored text part', () => {
+      const trailing = {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'Done.', annotations: [] }],
+      };
+      const output = [
+        { id: 'rs_1', type: 'reasoning', summary: [] },
+        {
+          id: 'fc_1',
+          type: 'function_call',
+          status: 'completed',
+          arguments: '{}',
+          call_id: 'a',
+          name: 'lookup',
+        },
+        trailing,
+      ];
+      const slices = sliceResponsesToolRound(
+        new AIMessage({
+          content: '',
+          tool_calls: [{ id: 'a', name: 'lookup', args: {} }],
+          response_metadata: {
+            output,
+            created_at: 1,
+            [OPENAI_RESPONSES_ORIGIN_KEY]: 'o',
+          },
+        })
+      );
+      expect(slices?.map((slice) => slice.providerItems.items)).toEqual([
+        output.slice(0, 2),
+      ]);
+
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a', { providerItems: slices?.[0].providerItems }),
+            { type: ContentTypes.TEXT, text: 'Done.' },
+          ],
+        },
+      ];
+      const { messages } = formatAgentMessages(payload);
+      const serialized = JSON.stringify(
+        messages.map((m) => [m.content, m.response_metadata])
+      );
+
+      expect(serialized.split('Done.')).toHaveLength(2);
+    });
+
+    it('sends text written between two calls of one response once, in its place', () => {
+      const message = (id: string, text: string) => ({
+        id,
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text, annotations: [] }],
+      });
+      const call = (id: string) => ({
+        id: `fc_${id}`,
+        type: 'function_call',
+        status: 'completed',
+        arguments: '{}',
+        call_id: id,
+        name: 'lookup',
+      });
+      const output = [
+        message('msg_1', 'Looking.'),
+        call('a'),
+        message('msg_2', 'Checking.'),
+        call('b'),
+      ];
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            { type: ContentTypes.TEXT, text: 'Looking.' },
+            toolCall('a', {
+              roundId: 'r1',
+              providerItems: { origin: 'o', items: output.slice(0, 2) },
+            }),
+            { type: ContentTypes.TEXT, text: 'Checking.' },
+            toolCall('b', {
+              roundId: 'r1',
+              providerItems: { origin: 'o', items: output.slice(2) },
+            }),
+            { type: ContentTypes.TEXT, text: 'Done.' },
+          ],
+        },
+      ];
+
+      const { messages } = formatAgentMessages(payload);
+      const ais = messages.filter((m) => m instanceof AIMessage) as AIMessage[];
+
+      expect(ais).toHaveLength(2);
+      expect(ais[0].response_metadata.output).toEqual(output);
+      expect(ais[0].tool_calls?.map((c) => c.id)).toEqual(['a', 'b']);
+      /** The round's output carries "Checking." to the provider; nothing after the results repeats it. */
+      expect(JSON.stringify(ais[1].content)).toContain('Done.');
+      expect(JSON.stringify(ais[1].content)).not.toContain('Checking.');
+    });
+
+    it('keeps text between two calls of one response before the second call', () => {
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            { type: ContentTypes.TEXT, text: 'Looking.' },
+            toolCall('a', { roundId: 'r1' }),
+            { type: ContentTypes.TEXT, text: 'Checking.' },
+            toolCall('b', { roundId: 'r1' }),
+          ],
+        },
+      ];
+
+      const anthropic = formatAgentMessages(payload, undefined, undefined, undefined, {
+        provider: Providers.ANTHROPIC,
+      }).messages.filter((m) => m instanceof AIMessage) as AIMessage[];
+      const generic = formatAgentMessages(payload).messages.filter(
+        (m) => m instanceof AIMessage
+      ) as AIMessage[];
+
+      expect(anthropic).toHaveLength(1);
+      expect(JSON.stringify(anthropic[0].content)).toMatch(/Looking\..*Checking\./);
+      expect(anthropic[0].tool_calls?.map((c) => c.id)).toEqual(['a', 'b']);
+      expect(generic).toHaveLength(1);
+      expect(generic[0].content).toBe('Looking.\nChecking.');
+      expect(generic[0].tool_calls?.map((c) => c.id)).toEqual(['a', 'b']);
+    });
+
+    it('aligns a stored call in one walk and keeps unchanged items as they are', () => {
+      const reasoning = { id: 'rs_1', type: 'reasoning', summary: [] };
+      const call = {
+        id: 'fc_1',
+        type: 'function_call',
+        status: 'completed',
+        arguments: '{}',
+        call_id: 'a',
+        name: 'lookup',
+      };
+      const providerItems = { origin: 'o', items: [reasoning, call] };
+
+      expect(
+        alignProviderItemsWithCall(providerItems as never, {
+          id: 'a',
+          name: 'lookup',
+          args: {},
+        })
+      ).toBe(providerItems);
+
+      const aligned = alignProviderItemsWithCall(providerItems as never, {
+        id: 'a',
+        name: 'renamed',
+        args: { q: 1 },
+      });
+      expect(aligned?.items[0]).toBe(reasoning);
+      expect(aligned?.items[1]).toEqual({
+        ...call,
+        name: 'renamed',
+        arguments: '{"q":1}',
+      });
+      expect(providerItems.items[1]).toBe(call);
+    });
+
+    it('replays a stored call in the form its part carries', () => {
+      const call = (name: string, args: string) => ({
+        id: 'fc_1',
+        type: 'function_call',
+        status: 'completed',
+        arguments: args,
+        call_id: 'a',
+        name,
+      });
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a', {
+              name: 'wrapper',
+              args: '{"name":"lookup"}',
+              providerItems: {
+                origin: 'o',
+                created_at: 1,
+                items: [call('lookup', '{}')],
+              },
+            }),
+          ],
+        },
+      ];
+
+      const { messages } = formatAgentMessages(payload);
+      const round = messages.find((m) => m instanceof AIMessage) as AIMessage;
+
+      expect(round.response_metadata.output).toEqual([
+        call('wrapper', '{"name":"lookup"}'),
+      ]);
+    });
+
+    it('keeps the stored call when the part args did not survive storage', () => {
+      const item = {
+        id: 'fc_1',
+        type: 'function_call',
+        status: 'completed',
+        arguments: '{}',
+        call_id: 'a',
+        name: 'lookup',
+      };
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a', {
+              name: 'wrapper',
+              args: '{"name":"look',
+              providerItems: { origin: 'o', created_at: 1, items: [item] },
+            }),
+          ],
+        },
+      ];
+
+      const { messages } = formatAgentMessages(payload);
+      const round = messages.find((m) => m instanceof AIMessage) as AIMessage;
+
+      expect(round.response_metadata.output).toEqual([item]);
+    });
+
+    it('restores no items when one call carries more than the size cap', () => {
+      const item = (callId: string, reasoning: string) => [
+        {
+          id: `rs_${callId}`,
+          type: 'reasoning',
+          summary: [],
+          encrypted_content: reasoning,
+        },
+        {
+          id: `fc_${callId}`,
+          type: 'function_call',
+          status: 'completed',
+          arguments: '{}',
+          call_id: callId,
+          name: 'lookup',
+        },
+      ];
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a', {
+              roundId: 'r1',
+              providerItems: { origin: 'o', items: item('a', 'ENC') },
+            }),
+            toolCall('b', {
+              roundId: 'r1',
+              providerItems: {
+                origin: 'o',
+                items: item('b', 'x'.repeat(512_000)),
+              },
+            }),
+          ],
+        },
+      ];
+
+      const { messages } = formatAgentMessages(payload);
+      const round = messages.find((m) => m instanceof AIMessage) as AIMessage;
+
+      expect(round.tool_calls).toHaveLength(2);
+      expect(round.response_metadata.output).toBeUndefined();
+    });
+
+    it('restores no items when the stored calls do not match the message calls one to one', () => {
+      const fc = (callId: string) => ({
+        id: `fc_${callId}`,
+        type: 'function_call',
+        status: 'completed',
+        arguments: '{}',
+        call_id: callId,
+        name: 'lookup',
+      });
+      const restore = (items: unknown[]) => {
+        const payload: TPayload = [
+          { role: 'user', content: 'go' },
+          {
+            role: 'assistant',
+            content: [toolCall('a', { providerItems: { origin: 'o', items } })],
+          },
+        ];
+        const { messages } = formatAgentMessages(payload);
+        return messages.find((m) => m instanceof AIMessage) as AIMessage;
+      };
+
+      for (const items of [
+        [fc('a'), fc('extra')],
+        [{ id: 'rs_1', type: 'reasoning', summary: [] }],
+      ]) {
+        const round = restore(items);
+        expect(round.tool_calls).toHaveLength(1);
+        expect(round.response_metadata.output).toBeUndefined();
+      }
+    });
+
+    it('parses stored content blocks back into blocks', () => {
+      const blocks = [{ type: 'text', text: 'one' }];
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a', {
+              output: JSON.stringify(blocks),
+              outputFormat: 'blocks',
+            }),
+          ],
+        },
+      ];
+
+      const { messages } = formatAgentMessages(payload);
+      const result = messages.find((m) => m instanceof ToolMessage);
+
+      expect(result?.content).toEqual(blocks);
+    });
+  });
+
+  describe('Responses replay gate', () => {
+    const now = 1_000 + 31 * 24 * 60 * 60;
+    const output = [
+      { id: 'rs_ref', type: 'reasoning', summary: [] },
+      { id: 'rs_enc', type: 'reasoning', summary: [], encrypted_content: 'E' },
+      {
+        id: 'fc_1',
+        type: 'function_call',
+        status: 'completed',
+        arguments: '{}',
+        call_id: 'call_1',
+        name: 'lookup',
+      },
+    ];
+    const toolRound = (createdAt: number): AIMessage =>
+      new AIMessage({
+        content: '',
+        tool_calls: [{ id: 'call_1', name: 'lookup', args: {} }],
+        response_metadata: {
+          output,
+          created_at: createdAt,
+          [OPENAI_RESPONSES_ORIGIN_KEY]: 'origin-a',
+        },
+      });
+    const gate = (
+      message: AIMessage,
+      options: { origin?: string; zdr?: boolean; at?: number } = {}
+    ): AIMessage =>
+      createResponsesOutputGate(
+        options.origin ?? 'origin-a',
+        options.zdr ?? false,
+        options.at ?? now
+      )(message);
+    const outputIds = (message: AIMessage): unknown =>
+      (message.response_metadata.output as Array<{ id: string }> | undefined)?.map(
+        (item) => item.id
+      );
+
+    it('keeps the output for its origin and drops it for another origin or under ZDR', () => {
+      const own = toolRound(now);
+      expect(gate(own)).toBe(own);
+
+      for (const gated of [
+        gate(toolRound(now), { origin: 'origin-b' }),
+        gate(toolRound(now), { zdr: true }),
+      ]) {
+        expect(gated.response_metadata.output).toBeUndefined();
+        expect(
+          gated.response_metadata[OPENAI_RESPONSES_ORIGIN_KEY]
+        ).toBeUndefined();
+        expect(gated.tool_calls).toHaveLength(1);
+        expect(gated.content).toEqual([]);
+      }
+    });
+
+    it('drops reasoning references older than 29 days and keeps encrypted ones', () => {
+      const limit = 29 * 24 * 60 * 60;
+
+      expect(outputIds(gate(toolRound(1_000), { at: 1_000 + limit }))).toEqual(
+        ['rs_ref', 'rs_enc', 'fc_1']
+      );
+      expect(
+        outputIds(gate(toolRound(1_000), { at: 1_000 + limit + 1 }))
+      ).toEqual(['rs_enc', 'fc_1']);
+    });
   });
 });
