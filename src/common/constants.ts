@@ -90,3 +90,11 @@ export const COMPACTION_SEMANTIC_INDEX_LIMITS = Object.freeze({
  * disable export rather than silently send unmasked content.
  */
 export const LANGFUSE_PRIVACY_ENFORCEMENT_SUPPORTED = true;
+
+/**
+ * Whether this build applies `LangfuseConfig.privacy.mode: 'masked'` and
+ * `LangfuseConfig.ignoreSuppression`. An older runtime treats `masked` as
+ * `metricsOnly` and records nothing under a suppressed context, so a host
+ * that needs masked content checks this before it asks for either.
+ */
+export const LANGFUSE_MASKED_PRIVACY_SUPPORTED = true;

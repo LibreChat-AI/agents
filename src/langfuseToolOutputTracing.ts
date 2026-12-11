@@ -18,15 +18,20 @@ import {
   resolveLangfuseContentRedactionText,
   resolveLangfusePrivacyConfig,
   suppressesLangfuseContent,
+  resolveLangfuseMask,
 } from '@/langfuseConfig';
 import {
   getObservationMetadataAttribute,
   shapeLangfuseSpan,
   shouldDropLangfuseSpan,
 } from '@/langfuseTraceShaping';
-import { resolveToolOutputTracingConfigForSpan } from '@/langfuseRuntimeScope';
+import {
+  resolveToolOutputTracingConfigForSpan,
+  resolveLangfuseConfigForSpan,
+} from '@/langfuseRuntimeScope';
 import { LANGFUSE_OPERATION_METADATA_KEY } from '@/langfuseOperation';
 import { DECISION_PROMPT_PREFIX } from '@/decisions/traceMarker';
+import { maskLangfuseSpan } from '@/langfuseMask';
 
 export { LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT, resolveLangfuseConfig };
 
@@ -1099,6 +1104,15 @@ export function prepareLangfuseSpanForExport(
   }
 }
 
+/** What a span is masked with: the policy of the run that started it. */
+type Masking = {
+  /** Absent when the run supplied none: the span then exports no content. */
+  mask?: () => t.LangfuseTextMask;
+  kept: ReadonlySet<string>;
+};
+
+const NO_MASK: Masking = { kept: new Set() };
+
 class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
   private readonly processor: LangfuseSpanProcessor;
   private readonly fallbackConfig?: ResolvedLangfuseToolOutputTracingConfig;
@@ -1107,6 +1121,8 @@ class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
     object,
     ResolvedLangfuseToolOutputTracingConfig
   >();
+  private readonly masks = new WeakMap<object, Masking>();
+  private readonly masking = new Set<Promise<void>>();
 
   constructor(
     params?: LangfuseSpanProcessorParams,
@@ -1128,7 +1144,24 @@ class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
     if (config != null) {
       this.spanConfigs.set(span, config);
     }
+    this.rememberMask(span, parentContext);
     this.processor.onStart(span, parentContext);
+  }
+
+  /**
+   * One processor serves every run that shares its destination and mode, and
+   * each run brings its own patterns, so the mask is the span's, not the
+   * processor's. A span whose run supplies none exports no content.
+   */
+  private rememberMask(span: Span, parentContext: Context): void {
+    if (this.privacy?.mode !== 'masked') {
+      return;
+    }
+    const langfuse = resolveLangfuseConfigForSpan(parentContext);
+    this.masks.set(span, {
+      mask: resolveLangfuseMask(langfuse?.privacy),
+      kept: new Set(Object.keys(langfuse?.librechatTraceAttributes ?? {})),
+    });
   }
 
   onEnd(span: ReadableSpan): void {
@@ -1136,16 +1169,49 @@ class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
       return;
     }
     const config = this.spanConfigs.get(span) ?? this.fallbackConfig;
-    prepareLangfuseSpanForExport(span, config, this.privacy);
+    if (this.privacy?.mode !== 'masked') {
+      prepareLangfuseSpanForExport(span, config, this.privacy);
+      this.processor.onEnd(span);
+      return;
+    }
+    prepareLangfuseSpanForExport(span, config);
+    const task = this.exportMasked(span, this.masks.get(span) ?? NO_MASK)
+      .catch(() => undefined)
+      .finally(() => this.masking.delete(task));
+    this.masking.add(task);
+  }
+
+  /**
+   * The span reaches the Langfuse processor only once it has been masked. One
+   * that could not be is not exported at all.
+   */
+  private async exportMasked(
+    span: ReadableSpan,
+    masking: Masking
+  ): Promise<void> {
+    await maskLangfuseSpan(
+      span,
+      masking.mask,
+      resolveLangfuseContentRedactionText(this.privacy),
+      masking.kept
+    );
     this.processor.onEnd(span);
   }
 
-  forceFlush(): Promise<void> {
-    return this.processor.forceFlush();
+  private async settle(): Promise<void> {
+    while (this.masking.size > 0) {
+      await Promise.all(this.masking);
+    }
   }
 
-  shutdown(): Promise<void> {
-    return this.processor.shutdown();
+  async forceFlush(): Promise<void> {
+    await this.settle();
+    await this.processor.forceFlush();
+  }
+
+  async shutdown(): Promise<void> {
+    await this.settle();
+    await this.processor.shutdown();
   }
 }
 
