@@ -60,11 +60,6 @@ import {
   setProviderMessageProvenance,
 } from './provenance';
 import {
-  snapshotCompactionSemanticIndex,
-  getCompactionSemanticIndexProvidedEntryCount,
-  setCompactionSemanticIndexProvidedEntryCount,
-} from '@/summarization/semanticIndex';
-import {
   compactToolContent,
   compactToolMessageContent,
   getToolContentCharLength,
@@ -72,6 +67,11 @@ import {
   projectFoldedFileBlock,
   serializeStructuredValueBounded,
 } from '@/utils/toolContent';
+import {
+  snapshotCompactionSemanticIndex,
+  getCompactionSemanticIndexProvidedEntryCount,
+  setCompactionSemanticIndexProvidedEntryCount,
+} from '@/summarization/semanticIndex';
 import {
   createToolHistoryPreparation,
   isToolHistoryCallMirror,
@@ -83,12 +83,12 @@ import {
   Constants,
   COMPACTION_SEMANTIC_INDEX_LIMITS,
 } from '@/common';
-import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
-import { toLangChainContent, toLangChainMessageFields } from './langchain';
 import {
   restoreResponsesToolRound,
   alignProviderItemsWithCall,
 } from './responsesToolRounds';
+import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
+import { toLangChainContent, toLangChainMessageFields } from './langchain';
 import { flattenLegacyContent, isLegacyConvertible } from './content';
 import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 import { isReasoningContentBlock } from './reasoningTypes';
@@ -1683,6 +1683,9 @@ function formatAssistantMessage(
   | RoleBearingMessage<ToolMessage>
   | RoleBearingMessage<HumanMessage>
 > {
+  const orderedAnthropicTurn =
+    options?.preserveToolTurnOrder === true &&
+    options.provider === Providers.ANTHROPIC;
   const formattedMessages: Array<
     | RoleBearingMessage<AIMessage>
     | RoleBearingMessage<ToolMessage>
@@ -2073,6 +2076,14 @@ function formatAssistantMessage(
         }
       }
       if (part.type === ContentTypes.TEXT && part.tool_call_ids) {
+        if (orderedAnthropicTurn) {
+          currentContent.push({
+            type: ContentTypes.TEXT,
+            text: getTextContent(part),
+          });
+          appendCurrentContentProvenance(sourcePartIndices, 'model', true);
+          continue;
+        }
         /*
         If there's pending content, it needs to be aggregated as a single string to prepare for tool calls.
         For Anthropic models, the "tool_calls" field on a message is only respected if content is a string.
@@ -2203,8 +2214,7 @@ function formatAssistantMessage(
         if (startsRound && currentContent.length > 0) {
           appendCurrentContentProvenance(sourcePartIndices, 'model');
           lastAIMessage = appendAIMessage(
-            options?.preserveToolTurnOrder === true &&
-              options.provider === Providers.ANTHROPIC
+            orderedAnthropicTurn
               ? toLangChainContent(currentContent)
               : (joinTextParts(currentContent, preserveTextContent === true) ??
                   toLangChainContent(currentContent)),
@@ -2215,10 +2225,7 @@ function formatAssistantMessage(
         } else if (startsRound || lastAIMessage == null) {
           // "Heal" the payload by creating an AIMessage to precede the tool call
           lastAIMessage = appendAIMessage(
-            options?.preserveToolTurnOrder === true &&
-              options.provider === Providers.ANTHROPIC
-              ? []
-              : '',
+            orderedAnthropicTurn ? [] : '',
             createSourceProvenanceBuilder(sourcePartIndices, 'model')
           );
         } else {

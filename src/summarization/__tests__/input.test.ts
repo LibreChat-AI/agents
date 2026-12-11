@@ -16,6 +16,32 @@ describe('boundSummarizationInput', () => {
     );
   });
 
+  it('keeps the tool exchange when an inline file must be omitted entirely', () => {
+    const call = new AIMessage({
+      content: '',
+      tool_calls: [{ id: 'a', name: 'read', args: {} }],
+    });
+    const result = new ToolMessage({
+      tool_call_id: 'a',
+      content: [
+        {
+          type: 'input_file',
+          filename: 'a.pdf',
+          file_data: 'data:application/pdf;base64,JVBERg==',
+        },
+      ],
+    });
+    const messages = boundSummarizationInput({
+      provider: Providers.OPENAI,
+      messages: [call, result],
+      budget: 2,
+      tokenCounter: (message) =>
+        message === call || message.content === '' ? 1 : 100,
+    });
+    expect(messages[0]).toBe(call);
+    expect(messages[1]).toMatchObject({ tool_call_id: 'a', content: '' });
+  });
+
   it('never removes half of a parallel tool exchange', () => {
     const messages = [
       new HumanMessage('old'),

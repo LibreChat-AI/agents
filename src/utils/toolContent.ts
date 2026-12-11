@@ -2280,7 +2280,7 @@ const BASE64_ALPHABET =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 /** Validate every character, including the final partial sextet, within the structured-work limit. */
-function isResponsesFileBase64(
+function isFileBase64(
   value: unknown,
   start = 0,
   remainingFileChars?: AtomicValidationWork
@@ -2314,8 +2314,7 @@ function isResponsesFileDataUrl(
   if (typeof value !== 'string') return false;
   const prefix = /^data:[\w.+-]+\/[\w.+-]+;base64,/i.exec(value.slice(0, 160));
   return (
-    prefix !== null &&
-    isResponsesFileBase64(value, prefix[0].length, remainingFileChars)
+    prefix !== null && isFileBase64(value, prefix[0].length, remainingFileChars)
   );
 }
 
@@ -2387,7 +2386,7 @@ export function projectFoldedFileBlock(
         hasOnlyEnumerableKeys(source, DOCUMENT_SOURCE_KEYS) &&
         ((sourceType === 'base64' &&
           mime === 'application/pdf' &&
-          isResponsesFileBase64(data)) ||
+          isFileBase64(data)) ||
           (sourceType === 'text' &&
             mime === 'text/plain' &&
             typeof data === 'string'))
@@ -2406,9 +2405,7 @@ export function projectFoldedFileBlock(
           'base64' &&
         readOwnEnumerableDataProperty(block, 'mime_type').value ===
           'application/pdf' &&
-        isResponsesFileBase64(
-          readOwnEnumerableDataProperty(block, 'data').value
-        ) &&
+        isFileBase64(readOwnEnumerableDataProperty(block, 'data').value) &&
         (name == null || typeof name === 'string') &&
         (filename == null || typeof filename === 'string') &&
         (meta == null || (isRecord(meta) && hasValidDocumentOptions(meta)))
@@ -2468,23 +2465,37 @@ export function compactToolMessageContent(
   if (compacted.originalChars <= maxChars) {
     return { content, changed: false, originalChars: compacted.originalChars };
   }
-  // Preserve a safe omission for an oversized valid result. Validate the
-  // original inline parts before compaction can remove their declarations.
-  if (!Array.isArray(compacted.content)) throw invalidResponsesFile();
+  // Original declarations must be safe to omit before the serving provider
+  // is known. Only that provider's projection requires its wire-specific fields.
   const validation = createToolBlockClassificationContext();
-  let inlineFile = false;
-  for (const block of content) {
-    if (classifyToolContentBlock(block, validation) === TOOL_BLOCK_OPAQUE)
+  for (let i = 0; i < content.length; i++) {
+    const { value } = readSafeArrayItem(content, content.length, i);
+    if (
+      !isRecord(value) ||
+      classifyToolContentBlock(value, validation) === TOOL_BLOCK_OPAQUE
+    )
       throw invalidResponsesFile();
-    if (block.type === 'input_file') inlineFile = true;
-    if (block.type === 'file' && block.source_type === 'base64') {
-      const mime = block.mime_type;
-      if (typeof mime !== 'string' || !mime.startsWith('image/'))
-        inlineFile = true;
+    if (
+      readOwnEnumerableDataProperty(value, 'type').value === 'file' &&
+      readOwnEnumerableDataProperty(value, 'source_type').value === 'base64'
+    ) {
+      const mime = readOwnEnumerableDataProperty(value, 'mime_type').value;
+      if (
+        !(typeof mime === 'string' && mime.startsWith('image/')) &&
+        !isFileBase64(
+          readOwnEnumerableDataProperty(value, 'data').value,
+          0,
+          validation.remainingFileChars
+        )
+      )
+        throw invalidResponsesFile();
     }
   }
-  if (inlineFile) getResponsesFileToolContent(content, maxChars);
-  return compacted;
+  // A zero-character summarization budget uses an empty string. A serializer's
+  // short text fallback cannot carry a preview of file bytes into model text.
+  return typeof compacted.content === 'string'
+    ? { ...compacted, content: '' }
+    : compacted;
 }
 
 /** Projects a file-bearing result atomically so a failed conversion cannot expose bytes as text. */
@@ -2516,7 +2527,7 @@ export function getResponsesFileToolContent(
           'base64' ||
         readOwnEnumerableDataProperty(value, 'mime_type').value !==
           'application/pdf' ||
-        !isResponsesFileBase64(data, 0, remainingFileChars) ||
+        !isFileBase64(data, 0, remainingFileChars) ||
         typeof filename !== 'string' ||
         filename.length === 0
       ) {
@@ -2536,8 +2547,7 @@ export function getResponsesFileToolContent(
     }
   }
   const compacted = compactToolContent(projected, maxChars).content;
-  if (typeof compacted === 'string') throw invalidResponsesFile();
-  return compacted;
+  return typeof compacted === 'string' ? '' : compacted;
 }
 
 export type ComputerCallOutputScreenshot =

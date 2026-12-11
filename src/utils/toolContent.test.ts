@@ -174,6 +174,39 @@ describe('toolContent', () => {
     expect(getter).not.toHaveBeenCalled();
   });
 
+  it('honors a zero Responses budget after validating the original file', () => {
+    const file = {
+      type: 'input_file',
+      filename: 'a.pdf',
+      file_data: 'data:application/pdf;base64,QQ==',
+    };
+    expect(getResponsesFileToolContent([file], 0)).toBe('');
+    expect(() =>
+      getResponsesFileToolContent([{ ...file, file_data: 'invalid' }], 0)
+    ).toThrow(/invalid.*file/i);
+  });
+
+  it.each([0, 64])(
+    'omits a valid unnamed shared PDF at a %i-character history budget',
+    (budget) => {
+      const file = {
+        type: 'file',
+        source_type: 'base64',
+        mime_type: 'application/pdf',
+        data: 'QUJD'.repeat(100),
+      };
+      expect(compactToolMessageContent([file], budget)).toEqual(
+        compactToolContent([file], budget)
+      );
+      expect(() => getResponsesFileToolContent([file], 1000)).toThrow(
+        /invalid.*file/i
+      );
+      expect(() =>
+        compactToolMessageContent([{ ...file, data: file.data + '!' }], budget)
+      ).toThrow(/invalid.*file/i);
+    }
+  );
+
   it('keeps a bounded file declaration visible across tool-result compaction', () => {
     const malformed = [
       { type: 'input_file', filename: 'note.pdf', file_data: 'invalid' },

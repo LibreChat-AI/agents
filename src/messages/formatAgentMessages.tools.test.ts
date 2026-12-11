@@ -1,16 +1,17 @@
+import { HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
+import type { TPayload } from '@/types';
 import {
   sliceResponsesToolRound,
   alignProviderItemsWithCall,
   OPENAI_RESPONSES_ORIGIN_KEY,
   createResponsesOutputGate,
 } from './responsesToolRounds';
-import { HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
-import type { TPayload } from '@/types';
-import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 import { annotateMessagesForLLM, ToolOutputReferenceRegistry } from '@/tools/toolOutputReferences';
-import { formatAgentMessages } from './format';
-import { createContentAggregator } from '@/stream';
+import { _convertMessagesToAnthropicPayload } from '@/llm/anthropic/utils/message_inputs';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
+import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
+import { createContentAggregator } from '@/stream';
+import { formatAgentMessages } from './format';
 
 describe('formatAgentMessages tool output reference labels', () => {
   it('restores the stored key and unresolved refs, labelled as live', () => {
@@ -734,6 +735,49 @@ describe('formatAgentMessages with tools parameter', () => {
         { type: 'text', text: 'between' },
         { type: 'tool_use', id: 'b', name: 'lookup' },
         { type: 'text', text: 'after' },
+      ]);
+    });
+
+    it('preserves annotated text and repeated caller tools in submitted Anthropic wire order', () => {
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            { type: ContentTypes.TEXT, text: 'before', tool_call_ids: ['a'] },
+            toolCall('a'),
+            { type: ContentTypes.TEXT, text: 'between', tool_call_ids: ['b'] },
+            toolCall('b'),
+            { type: ContentTypes.TEXT, text: 'after' },
+          ],
+        },
+      ];
+      const { messages } = formatAgentMessages(
+        payload,
+        {},
+        new Set(['lookup']),
+        undefined,
+        {
+          provider: Providers.ANTHROPIC,
+          preserveToolTurnOrder: true,
+        }
+      );
+      const wire = _convertMessagesToAnthropicPayload(messages);
+      expect(wire.messages.map((message) => message.role)).toEqual([
+        'user',
+        'assistant',
+        'user',
+      ]);
+      expect(wire.messages[1].content).toEqual([
+        { type: 'text', text: 'before' },
+        { type: 'tool_use', id: 'a', name: 'lookup', input: {} },
+        { type: 'text', text: 'between' },
+        { type: 'tool_use', id: 'b', name: 'lookup', input: {} },
+        { type: 'text', text: 'after' },
+      ]);
+      expect(wire.messages[2].content).toMatchObject([
+        { type: 'tool_result', tool_use_id: 'a' },
+        { type: 'tool_result', tool_use_id: 'b' },
       ]);
     });
 
