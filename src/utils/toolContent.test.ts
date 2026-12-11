@@ -36,12 +36,12 @@ describe('toolContent', () => {
         100
       )
     ).toBeUndefined();
-    expect(
+    expect(() =>
       getResponsesFileToolContent(
         [{ type: 'input_file', file_data: 'invalid', filename: 'x' }],
         100
       )
-    ).toBeUndefined();
+    ).toThrow(/invalid.*file/i);
     expect(isAtomicToolContentBlock({ ...file, extra: 'untrusted' })).toBe(
       false
     );
@@ -100,8 +100,12 @@ describe('toolContent', () => {
         data,
         metadata: { filename: 'a.pdf' },
       };
-      expect(getResponsesFileToolContent([native], 20000)).toBeUndefined();
-      expect(getResponsesFileToolContent([shared], 20000)).toBeUndefined();
+      expect(() => getResponsesFileToolContent([native], 20000)).toThrow(
+        /invalid.*file/i
+      );
+      expect(() => getResponsesFileToolContent([shared], 20000)).toThrow(
+        /invalid.*file/i
+      );
     }
   );
 
@@ -131,12 +135,42 @@ describe('toolContent', () => {
       data,
       metadata: { filename: 'b.pdf' },
     };
-    expect(
-      getResponsesFileToolContent([native, shared], 400000)
-    ).toBeUndefined();
-    expect(
-      getResponsesFileToolContent([shared, native], 400000)
-    ).toBeUndefined();
+    expect(() => getResponsesFileToolContent([native, shared], 400000)).toThrow(
+      /invalid.*file/i
+    );
+    expect(() => getResponsesFileToolContent([shared, native], 400000)).toThrow(
+      /invalid.*file/i
+    );
+  });
+
+  it('rejects mixed file outputs in either order and leaves file-free data to the serializer', () => {
+    const file = {
+      type: 'input_file',
+      filename: 'a.pdf',
+      file_data: 'data:application/pdf;base64,QQ==',
+    };
+    const row = { type: 'json', rows: [1] };
+    for (const content of [
+      [row, file],
+      [file, row],
+    ]) {
+      expect(() => getResponsesFileToolContent(content, 1000)).toThrow(
+        /invalid.*file/i
+      );
+    }
+    expect(getResponsesFileToolContent([row], 1000)).toBeUndefined();
+  });
+
+  it('rejects a declared file even alongside an accessor without running the getter', () => {
+    const getter = jest.fn(() => 'private');
+    const file = Object.defineProperty({ type: 'file' }, 'data', {
+      get: getter,
+      enumerable: true,
+    });
+    expect(() => getResponsesFileToolContent([file], 1000)).toThrow(
+      /invalid.*file/i
+    );
+    expect(getter).not.toHaveBeenCalled();
   });
 
   it('normalizes a small opaque array to provider-neutral text', () => {

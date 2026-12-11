@@ -2425,70 +2425,87 @@ export function projectFoldedFileBlock(
   );
 }
 
-/**
- * LangChain accepts a typed Responses tool output when every part uses the native
- * vocabulary. Restrict the exception to validated documents and keep the ordinary
- * tool budget: oversized binary data must never be serialized into model text.
- */
+/** Only the absence of a top-level file declaration permits generic text projection. */
+function declaresResponsesFile(block: unknown): boolean {
+  if (!isRecord(block) || isProxy(block)) return false;
+  const type = readOwnEnumerableDataProperty(block, 'type').value;
+  return type === 'input_file' || type === 'file';
+}
+
+function invalidResponsesFile(): Error {
+  return new Error('Invalid or unsupported file in Responses tool output.');
+}
+
+/** Projects a file-bearing result atomically so a failed conversion cannot expose bytes as text. */
 export function getResponsesFileToolContent(
   content: unknown,
   maxChars: number
 ): ToolContent | undefined {
-  if (
-    !isArray(content) ||
-    isProxy(content) ||
-    hasUnsafeCallableToJSON(content) ||
-    content.length > MAX_STRUCTURED_SERIALIZATION_WORK
-  ) {
+  if (!isArray(content) || isProxy(content)) {
+    if (declaresResponsesFile(content)) throw invalidResponsesFile();
     return undefined;
   }
+  if (content.length > MAX_STRUCTURED_SERIALIZATION_WORK) {
+    throw new Error(
+      'Responses tool output exceeds the block inspection limit.'
+    );
+  }
+  // Read only own data descriptors. Unknown neighbors may precede the file,
+  // and accessors or custom serialization must never run while locating it.
   let hasFile = false;
+  for (let i = 0; i < content.length; i++) {
+    const item = Object.getOwnPropertyDescriptor(content, String(i));
+    if (declaresResponsesFile(item?.value)) {
+      hasFile = true;
+      break;
+    }
+  }
+  if (!hasFile) return undefined;
+  if (hasUnsafeCallableToJSON(content)) throw invalidResponsesFile();
+
   const remainingFileChars = { value: MAX_STRUCTURED_CHARACTER_WORK };
   const projected: ToolContentBlock[] = [];
   for (let i = 0; i < content.length; i++) {
     const { value } = readSafeArrayItem(content, content.length, i);
-    if (!isRecord(value) || isProxy(value)) return undefined;
+    if (!isRecord(value) || isProxy(value)) throw invalidResponsesFile();
     const type = readOwnEnumerableDataProperty(value, 'type').value;
-    if (
-      type === 'input_file' &&
-      isAtomicToolContentBlockUnchecked(value, remainingFileChars)
-    ) {
-      hasFile = true;
+    if (type === 'input_file') {
+      if (!isAtomicToolContentBlockUnchecked(value, remainingFileChars))
+        throw invalidResponsesFile();
       projected.push(value as ToolContentBlock);
-    } else if (
-      type === 'file' &&
-      isAtomicToolContentBlockUnchecked(value, remainingFileChars)
-    ) {
+    } else if (type === 'file') {
       const data = readOwnEnumerableDataProperty(value, 'data').value;
-      const mime = readOwnEnumerableDataProperty(value, 'mime_type').value;
       const meta = readOwnEnumerableDataProperty(value, 'metadata').value;
+      const filename = isRecord(meta)
+        ? readOwnEnumerableDataProperty(meta, 'filename').value
+        : undefined;
       if (
         readOwnEnumerableDataProperty(value, 'source_type').value !==
           'base64' ||
-        mime !== 'application/pdf' ||
+        readOwnEnumerableDataProperty(value, 'mime_type').value !==
+          'application/pdf' ||
         !isResponsesFileBase64(data, 0, remainingFileChars) ||
-        !isRecord(meta) ||
-        isProxy(meta)
+        typeof filename !== 'string' ||
+        filename.length === 0
       ) {
-        return undefined;
+        throw invalidResponsesFile();
       }
-      const filename = readOwnEnumerableDataProperty(meta, 'filename').value;
-      if (typeof filename !== 'string' || !filename.length) return undefined;
       projected.push({
         type: 'input_file',
         filename,
         file_data: 'data:application/pdf;base64,' + data,
       });
-      hasFile = true;
     } else if (isTextBlockUnchecked(value)) {
       projected.push({ type: 'input_text', text: value.text });
     } else {
       const image = getComputerCallOutputScreenshot([value]);
-      if (!image || image.type !== 'input_image') return undefined;
+      if (!image || image.type !== 'input_image') throw invalidResponsesFile();
       projected.push(image);
     }
   }
-  return hasFile ? compactToolContent(projected, maxChars).content : undefined;
+  const compacted = compactToolContent(projected, maxChars).content;
+  if (typeof compacted === 'string') throw invalidResponsesFile();
+  return compacted;
 }
 
 export type ComputerCallOutputScreenshot =
