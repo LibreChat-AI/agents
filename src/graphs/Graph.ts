@@ -4140,7 +4140,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
               provider,
               callConfig,
               this.startIndex,
-              history
+              history,
+              usesNativeOpenAIResponses(servingModel, provider, callConfig)
             )
           );
         }
@@ -4157,7 +4158,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
               before,
               callConfig,
               usesNativeOpenAIResponses(servingModel, provider, callConfig),
-              history
+              history,
+              provider
             )
           );
           if (agentContext.useLegacyContent) {

@@ -2319,6 +2319,112 @@ function isResponsesFileDataUrl(
   );
 }
 
+export type FoldedFileDestination = 'anthropic' | 'responses' | 'standard';
+
+const DOCUMENT_KEYS = new Set([
+  'type',
+  'source',
+  'context',
+  'title',
+  'citations',
+  'cache_control',
+]);
+const DOCUMENT_SOURCE_KEYS = new Set(['type', 'media_type', 'data']);
+const CITATIONS_KEYS = new Set(['enabled']);
+
+function hasValidDocumentOptions(block: Record<string, unknown>): boolean {
+  const context = readOwnEnumerableDataProperty(block, 'context').value;
+  const title = readOwnEnumerableDataProperty(block, 'title').value;
+  const citations = readOwnEnumerableDataProperty(block, 'citations').value;
+  const cache = readOwnEnumerableDataProperty(block, 'cache_control').value;
+  const ttl = isRecord(cache)
+    ? readOwnEnumerableDataProperty(cache, 'ttl').value
+    : undefined;
+  return (
+    (context == null || typeof context === 'string') &&
+    (title == null || typeof title === 'string') &&
+    (citations == null ||
+      (isRecord(citations) &&
+        hasOnlyEnumerableKeys(citations, CITATIONS_KEYS) &&
+        typeof readOwnEnumerableDataProperty(citations, 'enabled').value ===
+          'boolean')) &&
+    (cache == null ||
+      (isRecord(cache) &&
+        hasOnlyEnumerableKeys(cache, CACHE_CONTROL_KEYS) &&
+        readOwnEnumerableDataProperty(cache, 'type').value === 'ephemeral' &&
+        (ttl === undefined || ttl === '5m' || ttl === '1h')))
+  );
+}
+
+/** A tool result moved into a user turn must use that destination's user-file vocabulary. */
+export function projectFoldedFileBlock(
+  block: unknown,
+  destination?: FoldedFileDestination
+): ToolContentBlock {
+  if (
+    destination != null &&
+    isRecord(block) &&
+    !hasUnsafeCallableToJSON(block)
+  ) {
+    const type = readOwnEnumerableDataProperty(block, 'type').value;
+    if (destination === 'responses') {
+      const output = getResponsesFileToolContent(
+        [block],
+        Number.MAX_SAFE_INTEGER
+      );
+      if (Array.isArray(output) && output[0]?.type === 'input_file')
+        return output[0];
+    } else if (type === 'document' && destination === 'anthropic') {
+      const source = readOwnEnumerableDataProperty(block, 'source').value;
+      if (!isRecord(source))
+        throw new Error('Invalid document source in folded tool history.');
+      const sourceType = readOwnEnumerableDataProperty(source, 'type').value;
+      const mime = readOwnEnumerableDataProperty(source, 'media_type').value;
+      const data = readOwnEnumerableDataProperty(source, 'data').value;
+      if (
+        hasOnlyEnumerableKeys(block, DOCUMENT_KEYS) &&
+        hasValidDocumentOptions(block) &&
+        hasOnlyEnumerableKeys(source, DOCUMENT_SOURCE_KEYS) &&
+        ((sourceType === 'base64' &&
+          mime === 'application/pdf' &&
+          isResponsesFileBase64(data)) ||
+          (sourceType === 'text' &&
+            mime === 'text/plain' &&
+            typeof data === 'string'))
+      )
+        return { ...block, type: 'document' };
+    } else if (type === 'file') {
+      const meta = readOwnEnumerableDataProperty(block, 'metadata').value;
+      const name = isRecord(meta)
+        ? readOwnEnumerableDataProperty(meta, 'name').value
+        : undefined;
+      const filename = isRecord(meta)
+        ? readOwnEnumerableDataProperty(meta, 'filename').value
+        : undefined;
+      if (
+        readOwnEnumerableDataProperty(block, 'source_type').value ===
+          'base64' &&
+        readOwnEnumerableDataProperty(block, 'mime_type').value ===
+          'application/pdf' &&
+        isResponsesFileBase64(
+          readOwnEnumerableDataProperty(block, 'data').value
+        ) &&
+        (name == null || typeof name === 'string') &&
+        (filename == null || typeof filename === 'string') &&
+        (meta == null || (isRecord(meta) && hasValidDocumentOptions(meta)))
+      )
+        return {
+          ...block,
+          type: 'file',
+          ...(isRecord(meta) && { metadata: { ...meta } }),
+        };
+    }
+  }
+  throw new Error(
+    'Invalid or unsupported document in folded tool history for the destination provider.'
+  );
+}
+
 /**
  * LangChain accepts a typed Responses tool output when every part uses the native
  * vocabulary. Restrict the exception to validated documents and keep the ordinary
