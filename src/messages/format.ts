@@ -1933,6 +1933,17 @@ function formatAssistantMessage(
     return true;
   };
 
+  const flushOrderedRoundText = (): void => {
+    if (
+      options?.preserveToolTurnOrder === true &&
+      lastRoundMessage != null &&
+      lastRoundMessage === lastAIMessage &&
+      currentContent.length > 0
+    ) {
+      foldRoundText(lastRoundMessage);
+    }
+  };
+
   const attachPendingReasoningContent = (aiMessage: AIMessage): void => {
     const reasoning = takePendingReasoningContent();
     if (reasoning.content == null) {
@@ -2394,6 +2405,7 @@ function formatAssistantMessage(
         ToolMessage after the HumanMessage while the call itself sat before
         it, an invalid provider ordering.
         */
+        flushOrderedRoundText();
         if (currentContent.length > 0) {
           if (
             currentContent.some((content) => content.type !== ContentTypes.TEXT)
@@ -2444,6 +2456,8 @@ function formatAssistantMessage(
           sourcePartIndices
         );
         lastAIMessage = null;
+        lastRoundMessage = undefined;
+        lastRoundId = undefined;
         /** The steer splits the assistant message: the post-steer segment
          *  starts with fresh reasoning state (pre-steer reasoning was either
          *  flushed above or intentionally dropped when not preserving). */
@@ -2474,13 +2488,7 @@ function formatAssistantMessage(
     }
   }
 
-  if (
-    options?.preserveToolTurnOrder === true &&
-    lastRoundMessage &&
-    currentContent.length > 0
-  ) {
-    foldRoundText(lastRoundMessage);
-  }
+  flushOrderedRoundText();
 
   if (hasReasoning && currentContent.length > 0) {
     let content = '';
