@@ -74,11 +74,13 @@ const MEDIA_KEYS = new Set([
 
 /**
  * Encoded bytes, which a pattern cannot read: a data URI, or a run this long
- * with no space or punctuation in it, which prose never has.
+ * with no space or punctuation in it, which prose never has. A data URI is
+ * taken to the last character a URI may hold, since its payload can be
+ * percent-encoded text with any of them in it.
  */
 const ENCODED = /[A-Za-z0-9+/_-]{128,}={0,2}/g;
 const DATA_URI =
-  /(?<![\w])data:[\w.+-]{0,128}(?:\/[\w.+-]{0,128})?(?:;[\w.+=-]{1,128})*,[A-Za-z0-9+/=%_.~-]*/gi;
+  /(?<![\w])data:[\w.+-]{0,128}(?:\/[\w.+-]{0,128})?(?:;[\w.+=-]{1,128})*,[\w\-.~:/?#[\]@!$&'()*+,;=%]*/gi;
 const CONTAINER = /^\s*[[{]/;
 
 const EXCEPTION = 'exception';

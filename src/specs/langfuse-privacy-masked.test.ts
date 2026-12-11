@@ -266,6 +266,32 @@ describe('Langfuse masked privacy', () => {
     });
   });
 
+  it('replaces a data URI to its end, whatever its payload is encoded as @scenario:masked-unscannable-replaced', async () => {
+    const encoded = [
+      'data:text/plain,contact:alice%40example.com;ref=a/b?c#d',
+      'data:,alice%40example.com',
+      'data:text/html;charset=utf-8,%3Cp%3E!$&\'()*+',
+      'data:application/json;base64,eyJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIn0=',
+    ];
+    const span = await exportSpan(
+      { mode: 'masked', mask: () => hide, redactionText: '[private]' },
+      {
+        [A.OBSERVATION_INPUT]: JSON.stringify(
+          encoded.map((uri) => `see ${uri} then read on`)
+        ),
+        [A.OBSERVATION_OUTPUT]: 'metadata: none, data: 12 rows',
+      }
+    );
+
+    expect(wire(span)).not.toContain('alice');
+    expect(JSON.parse(String(span.attributes[A.OBSERVATION_INPUT]))).toEqual(
+      encoded.map(() => 'see [private] then read on')
+    );
+    expect(span.attributes[A.OBSERVATION_OUTPUT]).toBe(
+      'metadata: none, data: 12 rows'
+    );
+  });
+
   it('removes an attribute it does not classify and keeps operational ones @scenario:masked-closed-world', async () => {
     const kept = [
       A.TRACE_USER_ID,
