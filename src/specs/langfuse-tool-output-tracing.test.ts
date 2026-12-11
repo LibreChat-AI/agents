@@ -1,6 +1,11 @@
 import { context } from '@opentelemetry/api';
 import { LangfuseOtelSpanAttributes } from '@langfuse/tracing';
-import { AIMessage, ToolMessage, HumanMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  ToolMessage,
+  HumanMessage,
+  SystemMessage,
+} from '@langchain/core/messages';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { Context } from '@opentelemetry/api';
@@ -29,6 +34,7 @@ import {
 } from '@/langfuseConfig';
 import { ensureOpenTelemetryContextManager } from '@/instrumentation';
 import { projectToolStreamContentForProvider } from '@/messages/core';
+import { buildTranscriptMessage } from '@/summarization/transcript';
 import { formatAgentMessages } from '@/messages/format';
 import { ContentTypes } from '@/common';
 
@@ -280,6 +286,50 @@ describe('Langfuse tool output tracing redaction', () => {
     ) as Array<{ role: string; content: string }>;
     expect(redacted[0].content).toBe('show tables');
     expect(redacted[1].content).toBe(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+  });
+
+  it('withholds summarization transcripts that embed tool output as text', () => {
+    const transcript = buildTranscriptMessage(
+      [
+        new AIMessage({
+          content: 'Running the query.',
+          tool_calls: [{ id: 'call_sql', name: 'private_sql', args: {} }],
+        }),
+        new ToolMessage({
+          tool_call_id: 'call_sql',
+          name: 'private_sql',
+          content: 'private query result',
+        }),
+      ],
+      'Summarize.'
+    );
+    const input = JSON.stringify(
+      [new SystemMessage('system'), transcript].map(serializeMessageForLangfuse)
+    );
+    const redactedSpan = createSpan('gpt-4o', {
+      [LangfuseOtelSpanAttributes.OBSERVATION_TYPE]: 'generation',
+      [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: input,
+    });
+    redactLangfuseSpanToolOutputs(
+      redactedSpan,
+      createConfig({ redactedToolNames: new Set(['private_sql']) })
+    );
+    const observed = String(
+      redactedSpan.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+    );
+    expect(observed).not.toContain('private query result');
+    expect(observed).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+
+    const visibleSpan = createSpan('gpt-4o', {
+      [LangfuseOtelSpanAttributes.OBSERVATION_TYPE]: 'generation',
+      [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: input,
+    });
+    redactLangfuseSpanToolOutputs(visibleSpan, createConfig());
+    expect(
+      String(
+        visibleSpan.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+      )
+    ).toContain('private query result');
   });
 
   it('drops marked decision model prompts under selective redaction, even with mixed public state', () => {

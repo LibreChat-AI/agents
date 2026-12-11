@@ -3,19 +3,10 @@ import type { BaseMessage, MessageContent } from '@langchain/core/messages';
 import { isReasoningContentBlock } from '@/messages/reasoningTypes';
 import { serializeStructuredValue } from '@/utils/toolContent';
 import { extractErrorMessage } from '@/utils/errors';
+import { TRANSCRIPT_PREFIX } from './traceMarker';
 
 const MAX_ERROR_DEPTH = 4;
-
-/** Content parts that only make sense next to the provider's tool definitions. */
-const TOOL_BLOCK_TYPES: ReadonlySet<string> = new Set([
-  'tool_use',
-  'tool_result',
-  'server_tool_use',
-  'function_call',
-  'function_call_output',
-  'toolUse',
-  'toolResult',
-]);
+const TRANSCRIPT_SUFFIX = TRANSCRIPT_PREFIX.replace('<', '</');
 
 /**
  * Provider texts for a request whose messages carry tool calls or results but
@@ -31,31 +22,34 @@ const ROLE_LABELS: Readonly<Record<string, string>> = {
   system: 'System',
 };
 
-type ToolCallLike = { name?: string; id?: string; args?: unknown };
-type ContentPart = { type?: unknown; text?: unknown };
+type Part = Record<string, unknown>;
+type ToolCall = { name?: string; id?: string; args?: unknown };
 
-function isContentPart(value: unknown): value is ContentPart {
+function isPart(value: unknown): value is Part {
   return value != null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function readToolCalls(message: BaseMessage): ToolCallLike[] {
-  if (message.getType() !== 'ai') return [];
-  const { tool_calls: calls, invalid_tool_calls: invalid } = message as {
-    tool_calls?: ToolCallLike[];
-    invalid_tool_calls?: ToolCallLike[];
-  };
-  return [
-    ...(Array.isArray(calls) ? calls : []),
-    ...(Array.isArray(invalid) ? invalid : []),
-  ];
+function readString(part: Part, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = part[key];
+    if (typeof value === 'string' && value !== '') return value;
+  }
+  return undefined;
 }
 
-function isToolBlock(part: unknown): boolean {
+/** Tool content blocks across providers: `tool_use`, `tool_result`,
+ *  `server_tool_use`, `web_search_tool_result`, `function_call`,
+ *  `function_call_output`, `toolUse`, `toolResult`, `tool_call`, … */
+function isToolPart(part: Part): boolean {
+  const type = part.type;
   return (
-    isContentPart(part) &&
-    typeof part.type === 'string' &&
-    TOOL_BLOCK_TYPES.has(part.type)
+    typeof type === 'string' &&
+    (/tool/i.test(type) || type.startsWith('function_call'))
   );
+}
+
+function isToolResultPart(part: Part): boolean {
+  return /(?:result|output)$/i.test(String(part.type));
 }
 
 /** Whether a provider rejected tool blocks because the request defined no tools. */
@@ -76,71 +70,161 @@ export function isToolDefinitionsRequiredError(
   ].some((nested) => isToolDefinitionsRequiredError(nested, depth + 1));
 }
 
-/** Readable text of a message's content, without reasoning or tool blocks. */
-function renderContent(content: MessageContent): string {
-  if (typeof content === 'string') return content;
-  const parts: string[] = [];
-  for (const part of content as unknown[]) {
-    if (typeof part === 'string') {
-      parts.push(part);
-      continue;
-    }
-    if (
-      !isContentPart(part) ||
-      isReasoningContentBlock(part) ||
-      isToolBlock(part)
-    )
-      continue;
-    if (typeof part.text === 'string') {
-      parts.push(part.text);
-    } else if (part.type === 'image_url' || part.type === 'image') {
-      parts.push('[image]');
-    } else if (typeof part.type === 'string' && part.type !== '') {
-      parts.push(`[${part.type}]`);
-    }
-  }
-  return parts.join('\n');
-}
-
 function label(name: string | undefined, id: string | undefined): string {
   return `${name ?? 'unknown'}${id != null && id !== '' ? ` (id: ${id})` : ''}`;
 }
 
-function renderMessage(message: BaseMessage): string {
+function stringify(value: unknown): string {
+  return typeof value === 'string' ? value : serializeStructuredValue(value);
+}
+
+/** Readable text of one content part; reasoning is left out, images become markers. */
+function renderPart(part: unknown): string {
+  if (typeof part === 'string') return part;
+  if (!isPart(part) || isReasoningContentBlock(part)) return '';
+  if (typeof part.text === 'string') return part.text;
+  if (part.type === 'image_url' || part.type === 'image') return '[image]';
+  return typeof part.type === 'string' && part.type !== ''
+    ? `[${part.type}]`
+    : '';
+}
+
+function renderOutput(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return stringify(content);
+  /** Structured result blocks (search hits, tool parts) keep their fields. */
+  return content
+    .map((part) =>
+      isPart(part) &&
+      typeof part.text !== 'string' &&
+      part.type !== 'image_url' &&
+      part.type !== 'image' &&
+      !isReasoningContentBlock(part)
+        ? stringify(part)
+        : renderPart(part)
+    )
+    .filter((text) => text !== '')
+    .join('\n');
+}
+
+function readToolCalls(message: BaseMessage): ToolCall[] {
+  if (message.getType() !== 'ai') return [];
+  const {
+    tool_calls: parsed = [],
+    invalid_tool_calls: invalid = [],
+    additional_kwargs: kwargs,
+  } = message as {
+    tool_calls?: ToolCall[];
+    invalid_tool_calls?: ToolCall[];
+    additional_kwargs?: { tool_calls?: unknown };
+  };
+  const calls = [...parsed, ...invalid];
+  if (calls.length > 0 || !Array.isArray(kwargs?.tool_calls)) return calls;
+  /** OpenAI keeps raw calls here when the parsed list is empty. */
+  return kwargs.tool_calls.filter(isPart).map((raw) => {
+    const fn = isPart(raw.function) ? raw.function : {};
+    return {
+      id: readString(raw, 'id'),
+      name: readString(fn, 'name'),
+      args: fn.arguments,
+    };
+  });
+}
+
+class TranscriptWriter {
+  private readonly lines: string[] = [];
+  private readonly names = new Map<string, string>();
+
+  line(text: string): void {
+    if (text.trim() !== '') this.lines.push(text);
+  }
+
+  gap(): void {
+    this.lines.push('');
+  }
+
+  call({ name, id, args }: ToolCall): void {
+    if (id != null && name != null) this.names.set(id, name);
+    this.line(`[Tool call] ${label(name, id)}\n${stringify(args ?? {})}`);
+  }
+
+  output(name: string | undefined, id: string | undefined, text: string): void {
+    const tool = name ?? (id != null ? this.names.get(id) : undefined);
+    this.line(`[Tool result] ${label(tool, id)}\n${text}`);
+  }
+
+  toString(): string {
+    return this.lines.join('\n');
+  }
+}
+
+function writeToolPart(
+  writer: TranscriptWriter,
+  part: Part,
+  rendered: ReadonlySet<string>
+): void {
+  const id = readString(part, 'id', 'tool_use_id', 'toolUseId', 'call_id');
+  const name = readString(part, 'name', 'tool_name', 'toolName');
+  if (isToolResultPart(part)) {
+    const body = part.content ?? part.output ?? part.result;
+    writer.output(
+      name,
+      id,
+      body == null ? stringify(part) : renderOutput(body)
+    );
+    return;
+  }
+  if (id != null && rendered.has(id)) return;
+  writer.call({
+    id,
+    name: name ?? String(part.type),
+    args: part.input ?? part.arguments ?? part.args,
+  });
+}
+
+function writeMessage(writer: TranscriptWriter, message: BaseMessage): void {
   const type = message.getType();
-  const text = renderContent(message.content);
   if (type === 'tool') {
     const { name, tool_call_id: id } = message as {
       name?: string;
       tool_call_id?: string;
     };
-    return `[Tool result] ${label(name, id)}\n${text}`;
+    writer.output(name, id, renderOutput(message.content));
+    return;
   }
-  const calls = readToolCalls(message).map(
-    (call) =>
-      `[Tool call] ${label(call.name, call.id)}\n${
-        typeof call.args === 'string'
-          ? call.args
-          : serializeStructuredValue(call.args ?? {})
-      }`
+  writer.line(`[${ROLE_LABELS[type] ?? 'User'}]`);
+  const calls = readToolCalls(message);
+  const rendered = new Set(
+    calls.map((call) => call.id).filter((id): id is string => id != null)
   );
-  const role = ROLE_LABELS[type] ?? 'User';
-  const body = [text, ...calls].filter((part) => part.trim() !== '');
-  return `[${role}]\n${body.join('\n')}`;
+  const content: MessageContent = message.content;
+  for (const part of typeof content === 'string' ? [content] : content) {
+    if (isPart(part) && isToolPart(part)) writeToolPart(writer, part, rendered);
+    else writer.line(renderPart(part));
+  }
+  for (const call of calls) writer.call(call);
 }
 
 /**
  * Renders a summarization window as one plain-text user message that ends
  * with the instruction. Tool calls keep their name, id and arguments, and tool
- * results keep their (already bounded) output, so the summary still records
- * what the tools did while the request needs no tool definitions.
+ * results (from tool messages or tool content blocks) keep their already
+ * bounded output, so the summary still records what the tools did while the
+ * request carries no tool blocks. The text opens with `TRANSCRIPT_PREFIX`,
+ * which trace export withholds whenever tool output redaction applies.
  */
 export function buildTranscriptMessage(
   messages: readonly BaseMessage[],
   instruction: string
 ): HumanMessage {
-  const transcript = messages.map(renderMessage).join('\n\n');
-  return new HumanMessage(
-    `<conversation>\n${transcript}\n</conversation>\n\n${instruction}`
-  );
+  const writer = new TranscriptWriter();
+  writer.line(TRANSCRIPT_PREFIX);
+  for (const message of messages) {
+    writeMessage(writer, message);
+    writer.gap();
+  }
+  writer.line(TRANSCRIPT_SUFFIX);
+  writer.gap();
+  writer.line(instruction);
+  return new HumanMessage(writer.toString());
 }

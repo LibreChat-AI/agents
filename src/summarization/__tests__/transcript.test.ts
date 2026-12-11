@@ -7,6 +7,7 @@ import {
   buildTranscriptMessage,
   isToolDefinitionsRequiredError,
 } from '@/summarization/transcript';
+import { TRANSCRIPT_PREFIX } from '@/summarization/traceMarker';
 import { createSummarizeNode } from '@/summarization/node';
 import { resolveStreamLimits } from '@/llm/streamLimits';
 import { AgentContext } from '@/agents/AgentContext';
@@ -230,6 +231,7 @@ describe('summaries without tool definitions', () => {
 
     expectNoToolBlocks(transcript);
     const text = userText(transcript);
+    expect(text.startsWith(TRANSCRIPT_PREFIX)).toBe(true);
     expect(text).toContain('[Tool call] list_files (id: call_1)');
     expect(text).toContain('{"path":"src"}');
     expect(text).toContain('[Tool result] list_files (id: call_1)');
@@ -374,16 +376,71 @@ describe('buildTranscriptMessage', () => {
 
     expect(text).toBe(
       [
-        '<conversation>',
+        TRANSCRIPT_PREFIX,
         '[User]\nWhat is in this picture?\n[image]',
         '',
         '[Assistant]\nChecking.\n[Tool call] inspect (id: tu_1)\n{}\n[Tool call] broken (id: tu_2)\n{"x":',
         '',
         '[Tool result] inspect (id: tu_1)\na cat',
-        '</conversation>',
+        '',
+        '</conversation-transcript>',
         '',
         'INSTRUCTION',
       ].join('\n')
     );
+  });
+
+  it('renders tool results carried as content blocks', () => {
+    const text = buildTranscriptMessage(
+      [
+        new AIMessage({
+          content: [
+            { type: 'tool_use', id: 'tu_1', name: 'lookup', input: { q: 'x' } },
+            {
+              type: 'server_tool_use',
+              id: 'srv_1',
+              name: 'web_search',
+              input: { query: 'docs' },
+            },
+            {
+              type: 'web_search_tool_result',
+              tool_use_id: 'srv_1',
+              content: [{ type: 'web_search_result', url: 'https://a.test' }],
+            },
+          ],
+        }),
+        new HumanMessage({
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'tu_1',
+              content: [{ type: 'text', text: 'LOOKUP_OUTPUT' }],
+            },
+          ],
+        }),
+        new AIMessage({
+          content: '',
+          additional_kwargs: {
+            tool_calls: [
+              {
+                id: 'raw_1',
+                type: 'function',
+                function: { name: 'raw_tool', arguments: '{"a":1}' },
+              },
+            ],
+          },
+        }),
+      ],
+      'INSTRUCTION'
+    ).content as string;
+
+    expect(text).toContain('[Tool call] lookup (id: tu_1)\n{"q":"x"}');
+    expect(text).toContain(
+      '[Tool call] web_search (id: srv_1)\n{"query":"docs"}'
+    );
+    expect(text).toContain('[Tool result] web_search (id: srv_1)\n');
+    expect(text).toContain('https://a.test');
+    expect(text).toContain('[Tool result] lookup (id: tu_1)\nLOOKUP_OUTPUT');
+    expect(text).toContain('[Tool call] raw_tool (id: raw_1)\n{"a":1}');
   });
 });

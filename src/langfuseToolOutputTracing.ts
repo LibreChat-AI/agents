@@ -27,6 +27,7 @@ import {
 import { resolveToolOutputTracingConfigForSpan } from '@/langfuseRuntimeScope';
 import { LANGFUSE_OPERATION_METADATA_KEY } from '@/langfuseOperation';
 import { DECISION_PROMPT_PREFIX } from '@/decisions/traceMarker';
+import { TRANSCRIPT_PREFIX } from '@/summarization/traceMarker';
 
 export { LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT, resolveLangfuseConfig };
 
@@ -585,6 +586,14 @@ function collectRedactionContext(
   }
 }
 
+/** Prompts that embed tool output as text: decision state and summarization transcripts. */
+function isWithheldPrompt(value: string): boolean {
+  return (
+    value.startsWith(DECISION_PROMPT_PREFIX) ||
+    value.startsWith(TRANSCRIPT_PREFIX)
+  );
+}
+
 function redactValue(
   value: unknown,
   config: ResolvedLangfuseToolOutputTracingConfig,
@@ -609,7 +618,7 @@ function redactValue(
     return changed ? { value: next, changed } : { value, changed };
   }
 
-  if (typeof value === 'string' && value.startsWith(DECISION_PROMPT_PREFIX)) {
+  if (typeof value === 'string' && isWithheldPrompt(value)) {
     return { value: config.redactionText, changed: true };
   }
 
@@ -696,7 +705,7 @@ function redactSerializedValue(
 
   const trimmed = value.trim();
   if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
-    return trimmed.startsWith(DECISION_PROMPT_PREFIX)
+    return isWithheldPrompt(trimmed)
       ? redactValue(trimmed, config, redactionContext)
       : { value, changed: false };
   }
