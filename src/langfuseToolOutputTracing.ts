@@ -1106,9 +1106,12 @@ export function prepareLangfuseSpanForExport(
 
 /** What a span is masked with: the policy of the run that started it. */
 type Masking = {
-  mask: () => t.LangfuseTextMask;
+  /** Absent when the run supplied none: the span then exports no content. */
+  mask?: () => t.LangfuseTextMask;
   kept: ReadonlySet<string>;
 };
+
+const NO_MASK: Masking = { kept: new Set() };
 
 class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
   private readonly processor: LangfuseSpanProcessor;
@@ -1148,19 +1151,15 @@ class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
   /**
    * One processor serves every run that shares its destination and mode, and
    * each run brings its own patterns, so the mask is the span's, not the
-   * processor's. A span whose run supplies none is redacted as `metricsOnly`.
+   * processor's. A span whose run supplies none exports no content.
    */
   private rememberMask(span: Span, parentContext: Context): void {
     if (this.privacy?.mode !== 'masked') {
       return;
     }
     const langfuse = resolveLangfuseConfigForSpan(parentContext);
-    const mask = resolveLangfuseMask(langfuse?.privacy);
-    if (mask == null) {
-      return;
-    }
     this.masks.set(span, {
-      mask,
+      mask: resolveLangfuseMask(langfuse?.privacy),
       kept: new Set(Object.keys(langfuse?.librechatTraceAttributes ?? {})),
     });
   }
@@ -1170,34 +1169,32 @@ class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
       return;
     }
     const config = this.spanConfigs.get(span) ?? this.fallbackConfig;
-    const masking = this.masks.get(span);
-    if (masking == null) {
+    if (this.privacy?.mode !== 'masked') {
       prepareLangfuseSpanForExport(span, config, this.privacy);
       this.processor.onEnd(span);
       return;
     }
     prepareLangfuseSpanForExport(span, config);
-    const task = this.exportMasked(span, masking)
+    const task = this.exportMasked(span, this.masks.get(span) ?? NO_MASK)
       .catch(() => undefined)
       .finally(() => this.masking.delete(task));
     this.masking.add(task);
   }
 
-  /** The span reaches the Langfuse processor only once it has been masked. */
+  /**
+   * The span reaches the Langfuse processor only once it has been masked. One
+   * that could not be is not exported at all.
+   */
   private async exportMasked(
     span: ReadableSpan,
     masking: Masking
   ): Promise<void> {
-    try {
-      await maskLangfuseSpan(
-        span,
-        masking.mask(),
-        resolveLangfuseContentRedactionText(this.privacy),
-        masking.kept
-      );
-    } catch {
-      redactLangfuseSpanContent(span, this.privacy);
-    }
+    await maskLangfuseSpan(
+      span,
+      masking.mask,
+      resolveLangfuseContentRedactionText(this.privacy),
+      masking.kept
+    );
     this.processor.onEnd(span);
   }
 

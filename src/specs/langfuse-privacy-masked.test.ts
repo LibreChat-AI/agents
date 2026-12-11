@@ -374,6 +374,45 @@ describe('Langfuse masked privacy', () => {
     }
   });
 
+  it('closes every scanned position when there is no mask to scan with @scenario:masked-fails-closed', async () => {
+    const attributes = {
+      [A.OBSERVATION_INPUT]: 'prompt with SECRET-input',
+      [A.OBSERVATION_PROMPT_NAME]: 'SECRET-prompt',
+      [A.TRACE_NAME]: 'SECRET-trace',
+      [`${A.OBSERVATION_METADATA}.SECRET-key`]: 'SECRET-flat',
+      [A.OBSERVATION_MODEL]: 'model-a',
+      'librechat.unknown': 'SECRET-unclassified',
+      'librechat.host': 'host-value',
+    };
+    const options: ExportOptions = {
+      name: 'tool SECRET-name',
+      events: ['SECRET-event-name'],
+      recordException: Object.assign(new Error('SECRET-message'), {
+        name: 'SECRET-type',
+      }),
+      statusMessage: 'SECRET-status',
+      traceAttributes: { 'librechat.host': 'host-value' },
+    };
+    const missing = await exportSpan({ mode: 'masked' }, attributes, options);
+    const throwing = await exportSpan(
+      {
+        mode: 'masked',
+        mask: () => {
+          throw new Error('no detector');
+        },
+      },
+      attributes,
+      options
+    );
+
+    for (const span of [missing, throwing]) {
+      expect(wire(span)).not.toContain('SECRET-');
+      expect(span.name).toBe('[CONTENT REDACTED]');
+      expect(span.attributes[A.OBSERVATION_MODEL]).toBe('model-a');
+      expect(span.attributes['librechat.host']).toBe('host-value');
+    }
+  });
+
   it('asks for one mask per span, parent and child, so a host can bound each @scenario:masked-per-span', async () => {
     const mask = jest.fn(() => hide);
     await exportSpan(

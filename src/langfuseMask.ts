@@ -355,20 +355,30 @@ function blank(span: MutableSpan, pending: string[], redaction: string): void {
  * or replaced whole (failure text, media, encoded bytes). An attribute in
  * none of them is removed, so one a later SDK adds cannot export unread.
  *
- * `mask` is called one value at a time, in order, and its result is the text
- * exported. A value it throws on, or a result that is not a string, becomes
- * `redaction`; if the walk itself fails the span exports no content.
+ * `mask` supplies the span's scan, which is called one value at a time, in
+ * order, and whose result is the text exported. A value it throws on, or a
+ * result that is not a string, becomes `redaction`. With no `mask`, one that
+ * cannot be created, or a walk that fails, the span exports no content: every
+ * scanned position, its name included, is replaced.
  */
 export async function maskLangfuseSpan(
   span: ReadableSpan,
-  mask: t.LangfuseTextMask,
+  mask: (() => t.LangfuseTextMask) | undefined,
   redaction: string,
   kept: ReadonlySet<string>
 ): Promise<void> {
   const mutable = span as MutableSpan;
   const pending = close(mutable, redaction, kept);
+  if (mask == null) {
+    blank(mutable, pending, redaction);
+    return;
+  }
   try {
-    await scanSpan(mutable, pending, { mask, redaction, seen: new Map() });
+    await scanSpan(mutable, pending, {
+      mask: mask(),
+      redaction,
+      seen: new Map(),
+    });
   } catch {
     blank(mutable, pending, redaction);
   }
