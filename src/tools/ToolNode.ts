@@ -109,6 +109,13 @@ import {
   stableStringify,
 } from '@/tools/eagerEventExecution';
 import {
+  snapshotResolvedArgs,
+  buildReferenceKey,
+  buildCompletionRefFields,
+  hasReferencePlaceholder,
+  ToolOutputReferenceRegistry,
+} from '@/tools/toolOutputReferences';
+import {
   INTENT_ARG,
   readOutcomeFields,
   resolveToolOutcome,
@@ -122,13 +129,6 @@ import {
   inspectToolText,
 } from '@/protection/toolResult';
 import {
-  snapshotResolvedArgs,
-  buildReferenceKey,
-  buildCompletionRefFields,
-  hasReferencePlaceholder,
-  ToolOutputReferenceRegistry,
-} from '@/tools/toolOutputReferences';
-import {
   resolveLangfuseRuntimeScope,
   withLangfuseRuntimeScope,
 } from '@/langfuseRuntimeScope';
@@ -140,19 +140,22 @@ import {
   StreamLimitExceededError,
   RUN_BREAKER_SCOPE_CONFIG_KEY,
 } from '@/llm/streamLimits';
-import { isPauseTurn } from '@/llm/truncation';
-import { isAnthropicServerToolResultType } from '@/messages/anthropicServerTools';
 import {
   resolveLocalToolRegistry,
   resolveLocalExecutionTools,
 } from '@/tools/local';
+import {
+  getToolErrorKind,
+  formatToolErrorContent,
+} from '@/tools/toolErrorContent';
+import { isAnthropicServerToolResultType } from '@/messages/anthropicServerTools';
 import { stripCodeSessionFileSummary } from '@/tools/CodeSessionFileSummary';
 import { Constants, GraphEvents, CODE_EXECUTION_TOOLS } from '@/common';
 import { ProviderTextProtectionError } from '@/protection/providerText';
-import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { attachRunStepResumeState } from '@/tools/runStepResume';
 import { isBackgroundDenyMode } from '@/types/hitl';
+import { isPauseTurn } from '@/llm/truncation';
 
 function stripToolApprovalReviewConfig(
   configurable: Record<string, unknown> | undefined
@@ -970,7 +973,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
    * substituted args object the completion reads. Completions persist the
    * template so a restored history does not resend the substituted outputs.
    */
-  private readonly argTemplates = new WeakMap<object, Record<string, unknown>>();
+  private readonly argTemplates = new WeakMap<
+    object,
+    Record<string, unknown>
+  >();
   /** Terminal direct results that must survive a LangGraph replay of the
    * containing ToolNode. Includes the sidecar data the fresh batch needs for
    * hook-context injection and completion-event deduplication. */
@@ -2404,7 +2410,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         e.message,
         this.maxToolResultChars,
         config.signal,
-        e
+        e,
+        getToolErrorKind(thrown)
       );
       return new ToolMessage({
         status: 'error',
@@ -3726,8 +3733,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       const tool_call: t.ProcessedToolCall = {
         ...(template != null && hasReferencePlaceholder(template)
           ? this.buildCompletionArgs(
-            template as Record<string, unknown>,
-            effectiveArgs as Record<string, unknown>
+              template as Record<string, unknown>,
+              effectiveArgs as Record<string, unknown>
           )
           : this.buildCompletionArgs(effectiveArgs as Record<string, unknown>)),
         name: call.name,
@@ -5015,7 +5022,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           contentString = formatToolErrorContent(
             result.errorMessage,
             this.maxToolResultChars,
-            config.signal
+            config.signal,
+            undefined,
+            result.errorKind
           );
           /** Error results are never registered under a reference key. */
           toolMessage = new ToolMessage({
@@ -5551,7 +5560,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         ? formatToolErrorContent(
           result.errorMessage,
           this.maxToolResultChars,
-          config.signal
+          config.signal,
+          undefined,
+          result.errorKind
         )
         : serializeToolOutputWithinLimits(
           result.content,

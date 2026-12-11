@@ -2219,17 +2219,22 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
         model: 'claude-primary',
         blocks: [{ type: ContentTypes.THINKING, thinking: 'thought' }],
       });
-      expect((await blocksOf({ type: ContentTypes.THINKING, signature: 'sig' }))?.blocks).toEqual([
-        { type: ContentTypes.THINKING, signature: 'sig' },
-      ]);
-      expect((await blocksOf({ type: 'redacted_thinking', data: 'opaque' }))?.blocks).toEqual([
-        { type: 'redacted_thinking', data: 'opaque' },
-      ]);
+      expect(
+        (await blocksOf({ type: ContentTypes.THINKING, signature: 'sig' }))
+          ?.blocks
+      ).toEqual([{ type: ContentTypes.THINKING, signature: 'sig' }]);
+      expect(
+        (await blocksOf({ type: 'redacted_thinking', data: 'opaque' }))?.blocks
+      ).toEqual([{ type: 'redacted_thinking', data: 'opaque' }]);
     });
 
     it('captures signed reasoning normalized by inherited stream events', async () => {
       const replay = await capture(optedIn, [
-        { type: ContentTypes.REASONING, reasoning: 'thought', signature: 'sig' },
+        {
+          type: ContentTypes.REASONING,
+          reasoning: 'thought',
+          signature: 'sig',
+        },
       ]);
       expect(replay?.anthropic?.blocks).toEqual([
         { type: ContentTypes.THINKING, thinking: 'thought', signature: 'sig' },
@@ -2237,7 +2242,10 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
     });
 
     it('captures Bedrock signed and redacted reasoning', async () => {
-      const bedrock = { providerReasoningReplay: true, provider: Providers.BEDROCK };
+      const bedrock = {
+        providerReasoningReplay: true,
+        provider: Providers.BEDROCK,
+      };
       const model = 'anthropic.claude-sonnet-5-v1:0';
       expect(
         (
@@ -2263,7 +2271,9 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
             { type: ContentTypes.REASONING_CONTENT, redactedContent: 'opaque' },
           ])
         )?.bedrock?.blocks
-      ).toEqual([{ type: ContentTypes.REASONING_CONTENT, redactedContent: 'opaque' }]);
+      ).toEqual([
+        { type: ContentTypes.REASONING_CONTENT, redactedContent: 'opaque' },
+      ]);
     });
 
     it('reads the model from the modelName alias', async () => {
@@ -3066,6 +3076,55 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
     const output = completedEvents[0]?.result.tool_call?.output;
     expect(output).toContain('STOP what you are doing');
     expect(output).not.toContain('Please fix your mistakes');
+  });
+
+  it('emits an eager environment failure without blaming the call', async () => {
+    const graph = createGraph();
+    const completedEvents: Array<{ result: t.ToolEndEvent }> = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completedEvents.push(data as { result: t.ToolEndEvent });
+          return;
+        }
+        if (event !== GraphEvents.ON_TOOL_EXECUTE) {
+          return;
+        }
+        (data as t.ToolExecuteBatchRequest).resolve([
+          {
+            toolCallId: 'call_weather',
+            status: 'error',
+            content: '',
+            errorMessage: 'The code environment is offline.',
+            errorKind: 'environment',
+          },
+        ]);
+      });
+
+    const handler = new ChatModelStreamHandler();
+    const metadata = { langgraph_node: 'agent' };
+    for (const [index, chunk] of [
+      { id: 'call_weather', name: 'weather', args: '{"city":"NYC"}' },
+      { id: 'call_stock', name: 'stock', args: '{"ticker":"C' },
+    ].entries()) {
+      await handler.handle(
+        GraphEvents.CHAT_MODEL_STREAM,
+        {
+          chunk: {
+            content: '',
+            tool_call_chunks: [{ ...chunk, index }],
+          } as unknown as t.StreamChunk,
+        },
+        metadata,
+        graph
+      );
+    }
+    await graph.eagerEventToolExecutions.get('call_weather')?.promise;
+
+    expect(completedEvents[0]?.result.tool_call?.output).toBe(
+      'Error: The code environment is offline.'
+    );
   });
 
   it('serializes bigint output before eager completion dispatch', async () => {

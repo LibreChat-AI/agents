@@ -33,7 +33,6 @@ import {
   CODE_EXECUTION_TOOLS,
   LOCAL_CODING_BUNDLE_NAMES,
 } from '@/common';
-import { resolveClientOptionsModel } from '@/llm/request';
 import {
   getMessageCreationContentMetadata,
   splitAssistantTextContentByPhase,
@@ -67,6 +66,7 @@ import { TOOL_OUTPUT_REF_PATTERN } from '@/tools/toolOutputReferences';
 import { getGoogleGroundingMetadata } from '@/tools/search/google';
 import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
+import { resolveClientOptionsModel } from '@/llm/request';
 import { applyTextEdits } from '@/tools/search/citations';
 import { isReasoningContentBlock } from '@/messages/core';
 import { composeAbortSignals } from '@/utils/misc';
@@ -473,9 +473,7 @@ function isGoogleServerSideToolContentPart(
   return contentPart.type === 'toolCall' || contentPart.type === 'toolResponse';
 }
 
-function isReasoningContentPart(
-  contentPart: t.MessageContentComplex
-): boolean {
+function isReasoningContentPart(contentPart: t.MessageContentComplex): boolean {
   return (
     (contentPart.type?.startsWith(ContentTypes.THINKING) ?? false) ||
     (contentPart.type?.startsWith(ContentTypes.REASONING) ?? false) ||
@@ -542,9 +540,16 @@ function getReasoningReplay(
       },
     };
   }
-  if (part.type === 'redacted_thinking' && part.data != null && part.data !== '') {
+  if (
+    part.type === 'redacted_thinking' &&
+    part.data != null &&
+    part.data !== ''
+  ) {
     return {
-      anthropic: { model, blocks: [{ type: 'redacted_thinking', data: part.data }] },
+      anthropic: {
+        model,
+        blocks: [{ type: 'redacted_thinking', data: part.data }],
+      },
     };
   }
   if (part.type !== ContentTypes.REASONING_CONTENT) {
@@ -1067,7 +1072,9 @@ async function dispatchEagerToolCompletions(args: {
       output = formatToolErrorContent(
         result.errorMessage,
         maxToolResultChars,
-        graph.config?.signal
+        graph.config?.signal,
+        undefined,
+        result.errorKind
       );
     } else if (typeof result.content === 'string') {
       output = truncateToolResultContent(result.content, maxToolResultChars);
@@ -2872,10 +2879,7 @@ export function createContentAggregator(): t.ContentAggregatorResult {
         t.PartMetadata &
         Pick<
           t.ToolCallPart,
-          | 'outcome'
-          | 'roundId'
-          | 'providerItems'
-          | 'outputFormat'
+          'outcome' | 'roundId' | 'providerItems' | 'outputFormat'
         > = {
           id,
           name,
