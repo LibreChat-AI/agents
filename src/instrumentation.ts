@@ -1,16 +1,27 @@
 import { randomBytes } from 'node:crypto';
 import { setLangfuseTracerProvider } from '@langfuse/tracing';
 import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
-import { context, ROOT_CONTEXT, createContextKey } from '@opentelemetry/api';
+import { isTracingSuppressed, unsuppressTracing } from '@opentelemetry/core';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import {
+  trace,
+  context,
+  ROOT_CONTEXT,
+  createContextKey,
+} from '@opentelemetry/api';
 import type {
   IdGenerator,
   ReadableSpan,
   Span,
   SpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
+import type {
+  Context,
+  SpanOptions,
+  Span as ApiSpan,
+  Tracer,
+} from '@opentelemetry/api';
 import type { LangfuseSpanProcessorParams } from '@langfuse/otel';
-import type { Context } from '@opentelemetry/api';
 import type * as t from '@/types';
 import {
   getLangfuseDestinationKey,
@@ -50,6 +61,86 @@ class SeededTraceIdGenerator implements IdGenerator {
 
   generateSpanId(): string {
     return randomBytes(8).toString('hex');
+  }
+}
+
+/**
+ * The context a Langfuse span starts in. A host that suppresses tracing on a
+ * run's context gets no span from any tracer, this one included, unless the
+ * run's config asks for its Langfuse observations anyway
+ * (`LangfuseConfig.ignoreSuppression`).
+ */
+function recordable(parent: Context): Context {
+  if (!isTracingSuppressed(parent)) {
+    return parent;
+  }
+  return resolveLangfuseConfigForSpan(parent)?.ignoreSuppression === true
+    ? unsuppressTracing(parent)
+    : parent;
+}
+
+/**
+ * Lifts a suppression for the span's creation alone. An active span's
+ * callback runs in the context it was given, still suppressed, so what the
+ * run does inside it stays invisible to every other tracer.
+ */
+class LangfuseTracer implements Tracer {
+  constructor(private readonly tracer: Tracer) {}
+
+  startSpan(
+    name: string,
+    options?: SpanOptions,
+    parent: Context = context.active()
+  ): ApiSpan {
+    return this.tracer.startSpan(name, options, recordable(parent));
+  }
+
+  startActiveSpan<F extends (span: ApiSpan) => ReturnType<F>>(
+    name: string,
+    fn: F
+  ): ReturnType<F>;
+  startActiveSpan<F extends (span: ApiSpan) => ReturnType<F>>(
+    name: string,
+    options: SpanOptions,
+    fn: F
+  ): ReturnType<F>;
+  startActiveSpan<F extends (span: ApiSpan) => ReturnType<F>>(
+    name: string,
+    options: SpanOptions,
+    parent: Context,
+    fn: F
+  ): ReturnType<F>;
+  startActiveSpan<F extends (span: ApiSpan) => ReturnType<F>>(
+    name: string,
+    ...rest: [F] | [SpanOptions, F] | [SpanOptions, Context, F]
+  ): ReturnType<F> {
+    if (rest.length === 1) {
+      return this.activate(name, undefined, context.active(), rest[0]);
+    }
+    if (rest.length === 2) {
+      return this.activate(name, rest[0], context.active(), rest[1]);
+    }
+    return this.activate(name, rest[0], rest[1], rest[2]);
+  }
+
+  private activate<F extends (span: ApiSpan) => ReturnType<F>>(
+    name: string,
+    options: SpanOptions | undefined,
+    parent: Context,
+    fn: F
+  ): ReturnType<F> {
+    const span = this.startSpan(name, options, parent);
+    return context.with(trace.setSpan(parent, span), fn, undefined, span);
+  }
+}
+
+class LangfuseTracerProvider extends BasicTracerProvider {
+  override getTracer(
+    name: string,
+    version?: string,
+    options?: { schemaUrl?: string }
+  ): Tracer {
+    return new LangfuseTracer(super.getTracer(name, version, options));
   }
 }
 
@@ -198,7 +289,7 @@ export function initializeLangfuseTracing(
   ensureOpenTelemetryContextManager();
   langfuseRoutingSpanProcessor = new RoutingLangfuseSpanProcessor();
   langfuseRoutingSpanProcessor.ensureProcessor(langfuse);
-  langfuseTracerProvider = new BasicTracerProvider({
+  langfuseTracerProvider = new LangfuseTracerProvider({
     spanProcessors: [langfuseRoutingSpanProcessor],
     idGenerator: new SeededTraceIdGenerator(),
   });

@@ -963,6 +963,9 @@ export type LangfuseToolNodeTracingConfig = {
   enabled?: boolean;
 };
 
+/** Rewrites one text value from a trace and returns the text to export. */
+export type LangfuseTextMask = (text: string) => string | Promise<string>;
+
 export type LangfusePrivacyConfig = {
   /**
    * `metricsOnly` replaces every exported trace and observation input,
@@ -971,15 +974,28 @@ export type LangfusePrivacyConfig = {
    * intact. The default `full` mode exports content unchanged; any other
    * value is treated as `metricsOnly`.
    *
+   * `masked` exports content after `mask` has rewritten it: every key,
+   * string and number in input, output, metadata, model parameters and names
+   * goes through it. Failure text, media and encoded bytes are replaced with
+   * `redactionText`, media upload is off, and an attribute the SDK does not
+   * classify is removed. Without `mask` the mode is `metricsOnly`.
+   *
    * The policy masks what runs produce. Run-correlation identity (message,
-   * parent message, agent id and name) is configuration identity and stays,
-   * and host-owned configuration (`tags`, `userId`, `librechatTraceAttributes`)
-   * is exported as configured under every mode, so a host keeps content out
-   * of it.
+   * parent message, agent id and name) is configuration identity and stays
+   * under `metricsOnly`, and host-owned configuration (`tags`, `userId`,
+   * `librechatTraceAttributes`) is exported as configured under every mode,
+   * so a host keeps content out of it.
    */
-  mode?: 'full' | 'metricsOnly';
+  mode?: 'full' | 'metricsOnly' | 'masked';
   /** Replacement text used for suppressed content. */
   redactionText?: string;
+  /**
+   * Called once for each span exported under `masked`. The function it
+   * returns receives that span's text values one at a time, in order, so a
+   * host can bound the work per span. A value it throws on, or a result that
+   * is not a string, is replaced with `redactionText`.
+   */
+  mask?: () => LangfuseTextMask;
 };
 
 export interface LangfuseConfig {
@@ -1043,6 +1059,14 @@ export interface LangfuseConfig {
    * sending content the host asked to suppress.
    */
   privacy?: LangfusePrivacyConfig;
+  /**
+   * Records this run's Langfuse observations when the host has suppressed
+   * OpenTelemetry tracing on the run's context (`suppressTracing`). Only the
+   * Langfuse tracer reads it: the context stays suppressed, so every other
+   * tracer still records nothing. Run-level only, like `privacy`: an agent
+   * overlay cannot lift a suppression the host set.
+   */
+  ignoreSuppression?: boolean;
   /**
    * When true, derive the run's root Langfuse trace id deterministically from
    * its `runId` (`sha256(runId)` → 32 hex chars, matching `@langfuse/tracing`

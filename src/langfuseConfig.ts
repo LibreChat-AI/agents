@@ -194,6 +194,19 @@ export function hasUnsupportedAgentPrivacy(
   );
 }
 
+/**
+ * The per-span mask factory of a `masked` policy. A `masked` policy without
+ * one has nothing to scan with, so it resolves to none and the caller
+ * redacts as `metricsOnly`.
+ */
+export function resolveLangfuseMask(
+  privacy?: t.LangfusePrivacyConfig
+): t.LangfusePrivacyConfig['mask'] {
+  return privacy?.mode === 'masked' && typeof privacy.mask === 'function'
+    ? privacy.mask
+    : undefined;
+}
+
 export function resolveLangfuseContentRedactionText(
   privacy?: t.LangfusePrivacyConfig
 ): string {
@@ -268,11 +281,17 @@ export function resolveLangfuseConfig(
     // privacy cannot be enforced either: strip it, failing closed when it
     // asked for metricsOnly.
     if (suppressesLangfuseContent(agentLangfuse?.privacy)) {
-      return { ...agentLangfuse, privacy: undefined, enabled: false };
+      return {
+        ...agentLangfuse,
+        privacy: undefined,
+        ignoreSuppression: undefined,
+        enabled: false,
+      };
     }
-    return agentLangfuse?.privacy == null
+    return agentLangfuse?.privacy == null &&
+      agentLangfuse?.ignoreSuppression == null
       ? agentLangfuse
-      : { ...agentLangfuse, privacy: undefined };
+      : { ...agentLangfuse, privacy: undefined, ignoreSuppression: undefined };
   }
   if (agentLangfuse == null) {
     return runLangfuse;
@@ -334,6 +353,8 @@ export function resolveLangfuseConfig(
     ...(runLangfuse.privacy != null
       ? { privacy: runLangfuse.privacy }
       : { privacy: undefined }),
+    // So is lifting a host suppression.
+    ignoreSuppression: runLangfuse.ignoreSuppression,
     ...(hasUnsupportedAgentPrivacy(runLangfuse, agentLangfuse)
       ? { enabled: false }
       : {}),

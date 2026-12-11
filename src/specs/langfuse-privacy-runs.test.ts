@@ -1,12 +1,22 @@
 import { z } from 'zod';
 import { tool } from '@langchain/core/tools';
+import { context } from '@opentelemetry/api';
+import { suppressTracing } from '@opentelemetry/core';
 import { HumanMessage } from '@langchain/core/messages';
 import { getLangfuseTracerProvider } from '@langfuse/tracing';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
+import {
+  BasicTracerProvider,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type { ExportResult } from '@opentelemetry/core';
 import type * as t from '@/types';
+import {
+  LANGFUSE_MASKED_PRIVACY_SUPPORTED,
+  LANGFUSE_PRIVACY_ENFORCEMENT_SUPPORTED,
+} from '@/index';
 import {
   Constants,
   ContentTypes,
@@ -15,7 +25,7 @@ import {
   TitleMethod,
 } from '@/common';
 import { LANGFUSE_OBSERVATION_METADATA_ARTIFACT_KEY } from '@/langfuseToolOutputTracing';
-import { LANGFUSE_PRIVACY_ENFORCEMENT_SUPPORTED } from '@/index';
+import { ensureOpenTelemetryContextManager } from '@/instrumentation';
 import * as providers from '@/llm/providers';
 import { Run } from '@/run';
 
@@ -123,6 +133,67 @@ function langfuseConfig(privacy: Privacy): t.LangfuseConfig {
   };
 }
 
+/** Stands in for a host's detector: it hides every marker and nothing else. */
+const hideMarkers: t.LangfuseTextMask = (text) =>
+  text.replace(/canary-[a-z-]+-9f3a/g, '[masked]');
+
+/**
+ * The host's own tracer, standing in for its HTTP and database
+ * instrumentation. A tool starts a span on it, the way a tool's outbound
+ * request would.
+ */
+const mockHostSpans: ReadableSpan[] = [];
+const hostProvider = new BasicTracerProvider({
+  spanProcessors: [
+    new SimpleSpanProcessor({
+      export: (spans, done) => {
+        mockHostSpans.push(...spans);
+        done({ code: 0 });
+      },
+      shutdown: () => Promise.resolve(),
+    }),
+  ],
+});
+
+const probeTool = tool(
+  async () => {
+    hostProvider.getTracer('host').startSpan('host-request').end();
+    return 'probed';
+  },
+  {
+    name: 'probe',
+    description: 'Starts a span on the host tracer.',
+    schema: z.object({}),
+  }
+);
+
+async function probeFlow(langfuse: t.LangfuseConfig): Promise<ReadableSpan[]> {
+  mockExported.length = 0;
+  mockHostSpans.length = 0;
+  const run = await Run.create<t.IState>({
+    runId: 'privacy-suppressed',
+    graphConfig: {
+      type: 'standard',
+      agents: [{ ...member('parent', 'Use the probe.'), tools: [probeTool] }],
+    },
+    langfuse,
+    returnContent: true,
+    skipCleanup: true,
+  });
+  run.Graph?.overrideTestModel(['Probing.', 'Probed.'], 1, [
+    toolCall('call_probe', 'probe', {}),
+  ]);
+  await run.processStream(
+    { messages: [new HumanMessage('Probe the host.')] },
+    callerConfig('thread-suppressed')
+  );
+  const provider = getLangfuseTracerProvider() as {
+    forceFlush?: () => Promise<void>;
+  };
+  await provider.forceFlush?.();
+  return [...mockExported];
+}
+
 function member(agentId: string, instructions: string): t.AgentInputs {
   return {
     agentId,
@@ -218,7 +289,10 @@ async function toolAndTitleFlow(privacy: Privacy): Promise<void> {
   });
   await run.generateActivityPhaseLabel({
     provider: Providers.OPENAI,
-    activities: [{ entries: [entry] }, { thinkingExcerpts: [CANARY.reasoning] }],
+    activities: [
+      { entries: [entry] },
+      { thinkingExcerpts: [CANARY.reasoning] },
+    ],
     assistantContext: [CANARY.assistant],
     sourceRunId: 'privacy-tools',
     responseId: 'response-privacy',
@@ -468,6 +542,7 @@ describe('Langfuse privacy across whole runs', () => {
 
   it('exports the capability hosts gate on from the package root @scenario:capability-export', () => {
     expect(LANGFUSE_PRIVACY_ENFORCEMENT_SUPPORTED).toBe(true);
+    expect(LANGFUSE_MASKED_PRIVACY_SUPPORTED).toBe(true);
   });
 
   it('exports the markers in full mode, so the harness can see content', async () => {
@@ -476,7 +551,9 @@ describe('Langfuse privacy across whole runs', () => {
     expect(spans.length).toBeGreaterThan(0);
     const exported = spans.map(serializeSpan).join('\n');
     const missing = Object.entries(CANARY)
-      .filter(([label, marker]) => !UNTRACED.has(label) && !exported.includes(marker))
+      .filter(
+        ([label, marker]) => !UNTRACED.has(label) && !exported.includes(marker)
+      )
       .map(([label]) => label);
     expect(missing).toEqual([]);
   });
@@ -486,5 +563,98 @@ describe('Langfuse privacy across whole runs', () => {
 
     expect(spans.length).toBeGreaterThan(0);
     expect(findLeaks(spans)).toEqual([]);
+  });
+
+  it('exports no marker under masked, and keeps the text around it @scenario:masked-exports-no-marker', async () => {
+    const full = await exportFlows(undefined);
+    const spans = await exportFlows({
+      mode: 'masked',
+      mask: () => hideMarkers,
+    });
+
+    expect(spans.length).toBe(full.length);
+    expect(findLeaks(spans)).toEqual([]);
+    const exported = spans.map(serializeSpan).join('\n');
+    expect(exported).toContain('[masked] final answer.');
+    expect(exported).toContain('[masked] provider response');
+  });
+
+  it('exports no marker when the mask fails on every value @scenario:masked-fails-closed', async () => {
+    const spans = await exportFlows({
+      mode: 'masked',
+      mask: () => () => {
+        throw new Error('detector down');
+      },
+    });
+
+    expect(spans.length).toBeGreaterThan(0);
+    expect(findLeaks(spans)).toEqual([]);
+  });
+
+  describe('under a context the host suppressed', () => {
+    const suppressed = <T>(action: () => Promise<T>): Promise<T> => {
+      ensureOpenTelemetryContextManager();
+      return context.with(suppressTracing(context.active()), action);
+    };
+
+    it('records the host span when nothing is suppressed, so the probe works', async () => {
+      const spans = await probeFlow(langfuseConfig(undefined));
+
+      expect(spans.length).toBeGreaterThan(0);
+      expect(mockHostSpans.map((span) => span.name)).toEqual(['host-request']);
+    });
+
+    it('records nothing by default @scenario:suppression-honored', async () => {
+      const spans = await suppressed(() =>
+        probeFlow(langfuseConfig(undefined))
+      );
+
+      expect(spans).toEqual([]);
+      expect(mockHostSpans).toEqual([]);
+    });
+
+    it('records Langfuse observations when the run asks, and nothing on the host tracer @scenario:suppression-lifted-for-langfuse-only', async () => {
+      const open = await probeFlow(langfuseConfig(undefined));
+      const spans = await suppressed(() =>
+        probeFlow({ ...langfuseConfig(undefined), ignoreSuppression: true })
+      );
+
+      expect(spans.map((span) => span.name).sort()).toEqual(
+        open.map((span) => span.name).sort()
+      );
+      expect(mockHostSpans).toEqual([]);
+    });
+
+    it('does not let an agent overlay lift the suppression @scenario:masked-run-level', async () => {
+      mockExported.length = 0;
+      const run = await Run.create<t.IState>({
+        runId: 'privacy-suppressed-overlay',
+        graphConfig: {
+          type: 'standard',
+          agents: [
+            {
+              ...member('parent', 'Answer.'),
+              langfuse: { ignoreSuppression: true },
+            },
+          ],
+        },
+        langfuse: langfuseConfig(undefined),
+        returnContent: true,
+        skipCleanup: true,
+      });
+      run.Graph?.overrideTestModel(['Answered.'], 1);
+      await suppressed(() =>
+        run.processStream(
+          { messages: [new HumanMessage('Hello.')] },
+          callerConfig('thread-suppressed-overlay')
+        )
+      );
+      const provider = getLangfuseTracerProvider() as {
+        forceFlush?: () => Promise<void>;
+      };
+      await provider.forceFlush?.();
+
+      expect(mockExported).toEqual([]);
+    });
   });
 });
