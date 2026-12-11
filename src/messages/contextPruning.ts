@@ -18,6 +18,7 @@ import type { ContextPruningSettings } from './contextPruningSettings';
 import type { ContextPruningConfig } from '@/types/graph';
 import type { TokenCounter } from '@/types/run';
 import {
+  cloneCompactedToolMessage,
   cloneToolMessageWithContent,
   compactToolMessageContent,
   getToolContentCharLength,
@@ -164,9 +165,9 @@ export function applyContextPruning(params: {
     ) {
       const compacted = compactToolMessageContent(content, settings.softTrim.maxChars);
       if (compacted.changed) {
-        const cloned = cloneToolMessageWithContent(
+        const cloned = cloneCompactedToolMessage(
           message as ToolMessage,
-          compacted.content
+          compacted
         );
         messages[i] = cloned;
         indexTokenCountMap[i] = tokenCounter(cloned);

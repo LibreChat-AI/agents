@@ -2042,6 +2042,7 @@ export type CompactToolContentResult = {
   content: ToolContent;
   changed: boolean;
   originalChars: number;
+  omittedResponsesIncompatibleFile?: true;
 };
 
 /** Whether `value` has a control or space character before index `end`. */
@@ -2454,6 +2455,29 @@ function hasDeclaredToolFile(content: unknown): content is ToolContentBlock[] {
   return false;
 }
 
+/** Compatibility of a shared file's headers, independent of its bounded data scan. */
+function getResponsesFileName(
+  block: Record<string, unknown>
+): string | undefined {
+  const meta = readOwnEnumerableDataProperty(block, 'metadata').value;
+  const filename = isRecord(meta)
+    ? readOwnEnumerableDataProperty(meta, 'filename').value
+    : undefined;
+  return readOwnEnumerableDataProperty(block, 'source_type').value ===
+    'base64' &&
+    readOwnEnumerableDataProperty(block, 'mime_type').value ===
+      'application/pdf' &&
+    typeof filename === 'string' &&
+    filename.length > 0
+    ? filename
+    : undefined;
+}
+
+export function assertOmittedFilesSupportResponses(message: ToolMessage): void {
+  if (message.metadata?.omittedResponsesIncompatibleFile === true)
+    throw invalidResponsesFile();
+}
+
 /** Retains file declarations until the serving adapter can validate their complete output. */
 export function compactToolMessageContent(
   content: unknown,
@@ -2468,6 +2492,8 @@ export function compactToolMessageContent(
   // Original declarations must be safe to omit before the serving provider
   // is known. Only that provider's projection requires its wire-specific fields.
   const validation = createToolBlockClassificationContext();
+  let inlineFile = false;
+  let compatible = true;
   for (let i = 0; i < content.length; i++) {
     const { value } = readSafeArrayItem(content, content.length, i);
     if (
@@ -2475,27 +2501,43 @@ export function compactToolMessageContent(
       classifyToolContentBlock(value, validation) === TOOL_BLOCK_OPAQUE
     )
       throw invalidResponsesFile();
-    if (
-      readOwnEnumerableDataProperty(value, 'type').value === 'file' &&
-      readOwnEnumerableDataProperty(value, 'source_type').value === 'base64'
-    ) {
+    const type = readOwnEnumerableDataProperty(value, 'type').value;
+    if (type === 'input_file') {
+      inlineFile = true;
+    } else if (type === 'file') {
+      const sourceType = readOwnEnumerableDataProperty(
+        value,
+        'source_type'
+      ).value;
       const mime = readOwnEnumerableDataProperty(value, 'mime_type').value;
       if (
-        !(typeof mime === 'string' && mime.startsWith('image/')) &&
-        !isFileBase64(
-          readOwnEnumerableDataProperty(value, 'data').value,
-          0,
-          validation.remainingFileChars
+        sourceType === 'base64' &&
+        !(typeof mime === 'string' && mime.startsWith('image/'))
+      ) {
+        inlineFile = true;
+        if (
+          !isFileBase64(
+            readOwnEnumerableDataProperty(value, 'data').value,
+            0,
+            validation.remainingFileChars
+          )
         )
-      )
-        throw invalidResponsesFile();
+          throw invalidResponsesFile();
+      }
+      compatible &&= getResponsesFileName(value) !== undefined;
+    } else if (compatible && !isTextBlockUnchecked(value)) {
+      compatible =
+        getComputerCallOutputScreenshot([value])?.type === 'input_image';
     }
   }
-  // A zero-character summarization budget uses an empty string. A serializer's
-  // short text fallback cannot carry a preview of file bytes into model text.
-  return typeof compacted.content === 'string'
-    ? { ...compacted, content: '' }
-    : compacted;
+  // Keep only the bounded omission and a deny-only classification. The actual
+  // serving adapter can change between the primary and a fallback.
+  return {
+    ...compacted,
+    content: typeof compacted.content === 'string' ? '' : compacted.content,
+    ...(inlineFile &&
+      !compatible && { omittedResponsesIncompatibleFile: true }),
+  };
 }
 
 /** Projects a file-bearing result atomically so a failed conversion cannot expose bytes as text. */
@@ -2518,21 +2560,9 @@ export function getResponsesFileToolContent(
       projected.push(value as ToolContentBlock);
     } else if (type === 'file') {
       const data = readOwnEnumerableDataProperty(value, 'data').value;
-      const meta = readOwnEnumerableDataProperty(value, 'metadata').value;
-      const filename = isRecord(meta)
-        ? readOwnEnumerableDataProperty(meta, 'filename').value
-        : undefined;
-      if (
-        readOwnEnumerableDataProperty(value, 'source_type').value !==
-          'base64' ||
-        readOwnEnumerableDataProperty(value, 'mime_type').value !==
-          'application/pdf' ||
-        !isFileBase64(data, 0, remainingFileChars) ||
-        typeof filename !== 'string' ||
-        filename.length === 0
-      ) {
+      const filename = getResponsesFileName(value);
+      if (filename === undefined || !isFileBase64(data, 0, remainingFileChars))
         throw invalidResponsesFile();
-      }
       projected.push({
         type: 'input_file',
         filename,
@@ -3137,7 +3167,8 @@ export function compactToolContent(
 export function cloneToolMessageWithContent(
   message: ToolMessage,
   content: ToolContent,
-  artifact: unknown = message.artifact
+  artifact: unknown = message.artifact,
+  metadata = message.metadata
 ): ToolMessage {
   return new ToolMessage({
     content,
@@ -3146,8 +3177,23 @@ export function cloneToolMessageWithContent(
     id: message.id,
     status: message.status,
     artifact,
-    metadata: message.metadata,
+    metadata,
     additional_kwargs: { ...message.additional_kwargs },
     response_metadata: message.response_metadata,
   });
+}
+
+/** Carries file admission across lossy content changes and stored-message replay. */
+export function cloneCompactedToolMessage(
+  message: ToolMessage,
+  result: CompactToolContentResult
+): ToolMessage {
+  return cloneToolMessageWithContent(
+    message,
+    result.content,
+    message.artifact,
+    result.omittedResponsesIncompatibleFile === true
+      ? { ...message.metadata, omittedResponsesIncompatibleFile: true }
+      : message.metadata
+  );
 }

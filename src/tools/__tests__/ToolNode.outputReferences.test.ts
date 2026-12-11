@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { tool } from '@langchain/core/tools';
-import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
+import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
 import type { StructuredToolInterface } from '@langchain/core/tools';
 import type { PostToolUseHookOutput, PreToolUseHookOutput } from '@/hooks';
 import type * as t from '@/types';
@@ -10,11 +10,14 @@ import {
   annotateMessagesForLLM,
   nextReferenceTurn,
 } from '../toolOutputReferences';
+import { projectOpenAIResponsesToolMessageContent } from '@/messages/core';
+import { formatAgentMessages } from '@/messages/format';
+import { createContentAggregator } from '@/stream';
 import { GraphEvents, Providers } from '@/common';
-import { Run } from '@/run';
 import * as events from '@/utils/events';
 import { HookRegistry } from '@/hooks';
 import { ToolNode } from '../ToolNode';
+import { Run } from '@/run';
 
 /**
  * Reads the lazy ref-metadata stamped onto a `ToolMessage` by ToolNode.
@@ -2138,6 +2141,73 @@ describe('ToolNode tool output references', () => {
       )) as { messages: ToolMessage[] };
       return out.messages[0];
     };
+
+    it('retains file admission across live compaction, completion, stored parts and replay', async () => {
+      const completions = capture();
+      const fileData = 'QUJD'.repeat(100);
+      const reader = tool(
+        async () =>
+          new ToolMessage({
+            tool_call_id: 'c1',
+            content: [
+              {
+                type: 'file',
+                source_type: 'base64',
+                mime_type: 'application/pdf',
+                data: fileData,
+              },
+            ],
+          }),
+        {
+          name: 'echo',
+          description: 'Read a file',
+          schema: z.object({ command: z.string() }),
+        }
+      );
+      const node = new ToolNode({
+        tools: [reader as unknown as StructuredToolInterface],
+        maxToolResultChars: 128,
+        toolCallStepIds: new Map([['c1', 's1']]),
+      });
+      const live = await run(node, 'c1', 'read');
+      expect(live.metadata?.omittedResponsesIncompatibleFile).toBe(true);
+      expect(completions[0].result.tool_call).toMatchObject({
+        omittedResponsesIncompatibleFile: true,
+        outputFormat: 'blocks',
+      });
+      const { aggregateContent, contentParts } = createContentAggregator();
+      aggregateContent({
+        event: GraphEvents.ON_RUN_STEP,
+        data: {
+          id: 's1',
+          index: 0,
+          stepIndex: 0,
+          type: 'tool_calls',
+          stepDetails: {
+            type: 'tool_calls',
+            tool_calls: [{ id: 'c1', name: 'echo', args: '{}' }],
+          },
+          usage: null,
+        } as never,
+      });
+      aggregateContent({
+        event: GraphEvents.ON_RUN_STEP_COMPLETED,
+        data: completions[0] as never,
+      });
+      const stored = JSON.stringify(contentParts);
+      expect(stored).not.toContain(fileData);
+      const { messages } = formatAgentMessages([
+        { role: 'user', content: 'read' },
+        { role: 'assistant', content: JSON.parse(stored) },
+      ]);
+      const restored = messages.find(
+        (message) => message instanceof ToolMessage
+      ) as ToolMessage;
+      expect(restored.content).toEqual(live.content);
+      expect(() => projectOpenAIResponsesToolMessageContent(messages)).toThrow(
+        /invalid.*file/i
+      );
+    });
 
     it('carries the key and unresolved refs of each result', async () => {
       const completions = capture();

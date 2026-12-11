@@ -195,9 +195,10 @@ describe('toolContent', () => {
         mime_type: 'application/pdf',
         data: 'QUJD'.repeat(100),
       };
-      expect(compactToolMessageContent([file], budget)).toEqual(
-        compactToolContent([file], budget)
-      );
+      expect(compactToolMessageContent([file], budget)).toEqual({
+        ...compactToolContent([file], budget),
+        omittedResponsesIncompatibleFile: true,
+      });
       expect(() => getResponsesFileToolContent([file], 1000)).toThrow(
         /invalid.*file/i
       );

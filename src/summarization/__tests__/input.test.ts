@@ -1,9 +1,15 @@
-import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  HumanMessage,
+  ToolMessage,
+  mapStoredMessagesToChatMessages,
+} from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import {
   boundSummarizationInput,
   SummarizationInputTooLargeError,
 } from '../input';
+import { projectOpenAIResponsesToolMessageContent } from '@/messages/core';
 import { Providers } from '@/common';
 
 const params = { provider: Providers.OPENAI, tokenCounter: () => 10 };
@@ -40,6 +46,38 @@ describe('boundSummarizationInput', () => {
     });
     expect(messages[0]).toBe(call);
     expect(messages[1]).toMatchObject({ tool_call_id: 'a', content: '' });
+  });
+
+  it('preserves admission after a filename-free file is omitted and the summary input is reloaded', () => {
+    const result = new ToolMessage({
+      tool_call_id: 'a',
+      content: [
+        {
+          type: 'file',
+          source_type: 'base64',
+          mime_type: 'application/pdf',
+          data: 'QUJD',
+        },
+      ],
+      metadata: { source: 'test' },
+    });
+    const [omitted] = boundSummarizationInput({
+      provider: Providers.ANTHROPIC,
+      messages: [result],
+      budget: 1,
+      tokenCounter: (message) => (message.content === '' ? 1 : 100),
+    });
+    expect(omitted.content).toBe('');
+    const stored = JSON.stringify(omitted.toDict());
+    expect(stored).not.toContain('QUJD');
+    const [restored] = mapStoredMessagesToChatMessages([JSON.parse(stored)]);
+    expect((restored as ToolMessage).metadata).toEqual({
+      source: 'test',
+      omittedResponsesIncompatibleFile: true,
+    });
+    expect(() => projectOpenAIResponsesToolMessageContent([restored])).toThrow(
+      /invalid.*file/i
+    );
   });
 
   it('never removes half of a parallel tool exchange', () => {

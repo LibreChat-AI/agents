@@ -1035,6 +1035,7 @@ function cloneToolMessageWithContent(
     name: tm.name,
     status: tm.status,
     artifact: tm.artifact,
+    metadata: tm.metadata,
     tool_call_id: tm.tool_call_id,
     response_metadata: tm.response_metadata,
     additional_kwargs: stripFrameworkRefMetadata(tm.additional_kwargs),

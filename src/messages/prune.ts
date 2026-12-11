@@ -24,7 +24,7 @@ import {
   calculateMaxToolResultChars,
 } from '@/utils/truncation';
 import {
-  cloneToolMessageWithContent,
+  cloneCompactedToolMessage,
   compactToolMessageContent,
   isComputerCallOutputMessage,
   serializeStructuredValueBounded,
@@ -1281,10 +1281,7 @@ export function applyFadingCaps(params: FadingApplyParams): FadingApplyResult {
       params.originalContentStore.set(i, original);
       params.onContentStored?.(i, original);
     }
-    const cloned = cloneToolMessageWithContent(
-      message as ToolMessage,
-      compacted.content
-    );
+    const cloned = cloneCompactedToolMessage(message as ToolMessage, compacted);
     messages[i] = cloned;
     indexTokenCountMap[i] = tokenCounter(cloned);
     if (consumed) {
@@ -1374,9 +1371,9 @@ export function maskConsumedToolResults(params: {
         params.originalContentStore.set(i, original);
         params.onContentStored?.(i, original);
       }
-      const cloned = cloneToolMessageWithContent(
+      const cloned = cloneCompactedToolMessage(
         message as ToolMessage,
-        compacted.content
+        compacted
       );
       params.messages[i] = cloned;
       params.indexTokenCountMap[i] = params.tokenCounter(cloned);
@@ -2851,9 +2848,9 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
           factoryParams.maxToolResultChars ?? HARD_MAX_TOOL_RESULT_CHARS
         );
         if (normalized.changed) {
-          message = cloneToolMessageWithContent(
+          message = cloneCompactedToolMessage(
             message as ToolMessage,
-            normalized.content
+            normalized
           );
           params.messages[i] = message;
         }

@@ -78,6 +78,7 @@ import {
   resolveCallerCapabilityProjection,
 } from '@/tools/CallerCapabilities';
 import {
+  cloneCompactedToolMessage,
   cloneToolMessageWithContent,
   compactToolMessageContent,
   hasComputerCallOutputMarker,
@@ -2232,7 +2233,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         return output;
       }
       if (isBaseMessage(output) && output._getType() === 'tool') {
-        const toolMsg = output as ToolMessage;
+        let toolMsg = output as ToolMessage;
         if (isComputerCallOutputMessage(toolMsg)) {
           return toolMsg;
         }
@@ -2241,7 +2242,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           originalContent,
           this.maxToolResultChars
         );
-        if (compacted.changed) {
+        if (compacted.omittedResponsesIncompatibleFile === true) {
+          toolMsg = cloneCompactedToolMessage(toolMsg, compacted);
+        } else if (compacted.changed) {
           toolMsg.content = compacted.content;
         }
         const isError = toolMsg.status === 'error';
@@ -3735,6 +3738,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         ...buildCompletionRefFields(
           toolMessage.additional_kwargs as t.ToolMessageRefMetadata
         ),
+        ...(toolMessage.metadata?.omittedResponsesIncompatibleFile === true && {
+          omittedResponsesIncompatibleFile: true,
+        }),
         output: contentString,
         progress: 1,
         ...(outcome != null && { outcome }),

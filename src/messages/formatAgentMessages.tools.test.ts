@@ -9,6 +9,7 @@ import {
 import { annotateMessagesForLLM, ToolOutputReferenceRegistry } from '@/tools/toolOutputReferences';
 import { _convertMessagesToAnthropicPayload } from '@/llm/anthropic/utils/message_inputs';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
+import { projectOpenAIResponsesToolMessageContent } from './core';
 import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 import { createContentAggregator } from '@/stream';
 import { formatAgentMessages } from './format';
@@ -52,6 +53,22 @@ describe('formatAgentMessages tool output reference labels', () => {
     const call = (messages.find((m) => m instanceof AIMessage) as AIMessage)
       .tool_calls?.[0];
     expect(call).not.toHaveProperty('ref');
+  });
+
+  it.each([undefined, false, 'true', {}, 1])('ignores an absent or non-boolean file omission marker (%j)', (marker) => {
+    const history = (output: unknown) => formatAgentMessages([
+      { role: 'user', content: 'read' },
+      { role: 'assistant', content: [{ type: ContentTypes.TOOL_CALL, tool_call: {
+        id: 'c', name: 'read', args: '{}', output, omittedResponsesIncompatibleFile: marker,
+      } }] },
+    ] as TPayload).messages;
+    const ordinary = history('ordinary output');
+    expect(projectOpenAIResponsesToolMessageContent(ordinary).at(-1)?.content).toBe('ordinary output');
+    expect(() => projectOpenAIResponsesToolMessageContent(history([
+      { type: 'file', source_type: 'base64', mime_type: 'application/pdf', data: 'QUJD' },
+    ]))).toThrow(/invalid.*file/i);
+    const call = (ordinary.find((message) => message instanceof AIMessage) as AIMessage).tool_calls?.[0];
+    expect(call).not.toHaveProperty('omittedResponsesIncompatibleFile');
   });
 
   it('replays the template args and never sends resolved_args (#618)', () => {

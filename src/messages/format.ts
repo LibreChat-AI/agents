@@ -60,6 +60,7 @@ import {
   setProviderMessageProvenance,
 } from './provenance';
 import {
+  assertOmittedFilesSupportResponses,
   compactToolContent,
   compactToolMessageContent,
   getToolContentCharLength,
@@ -1488,17 +1489,24 @@ function parseStoredContentBlocks(output: string): unknown[] | undefined {
 
 function formatToolCallOutput(
   output: ToolCallPart['output'] | undefined,
-  outputFormat?: ToolCallPart['outputFormat']
-): MessageContent {
-  if (output == null) {
-    return '';
-  }
+  outputFormat?: ToolCallPart['outputFormat'],
+  omittedResponsesIncompatibleFile?: true
+): Pick<ToolMessage, 'content' | 'metadata'> {
   const blocks =
     outputFormat === 'blocks' && typeof output === 'string'
       ? parseStoredContentBlocks(output)
       : undefined;
-  return compactToolMessageContent(blocks ?? output, HARD_MAX_TOOL_RESULT_CHARS)
-    .content;
+  const result = compactToolMessageContent(
+    blocks ?? output ?? '',
+    HARD_MAX_TOOL_RESULT_CHARS
+  );
+  return {
+    content: result.content,
+    ...((result.omittedResponsesIncompatibleFile === true ||
+      omittedResponsesIncompatibleFile === true) && {
+      metadata: { omittedResponsesIncompatibleFile: true },
+    }),
+  };
 }
 
 /**
@@ -2145,6 +2153,7 @@ function formatAssistantMessage(
           resolved_args: _resolvedArgs,
           output,
           outputFormat,
+          omittedResponsesIncompatibleFile,
           roundId,
           providerItems,
           args: _args,
@@ -2320,7 +2329,11 @@ function formatAssistantMessage(
                 },
               }),
               name: tool_call.name,
-              content: formatToolCallOutput(output, outputFormat),
+              ...formatToolCallOutput(
+                output,
+                outputFormat,
+                omittedResponsesIncompatibleFile
+              ),
             }),
             'tool'
           ),
@@ -4464,6 +4477,9 @@ function appendMessageContent(
   budget: FoldContextBudget,
   preparation: ToolHistoryPreparation = createToolHistoryPreparation()
 ): FoldedSourceMessage | undefined {
+  if (budget.fileDestination === 'responses' && msg instanceof ToolMessage) {
+    assertOmittedFilesSupportResponses(msg);
+  }
   const { content } = msg;
   const responsesOutput = getAuthoritativeResponsesToolOutput(msg, preparation);
   if (

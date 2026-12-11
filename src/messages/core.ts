@@ -17,6 +17,7 @@ import type {
 import type { ProviderMessageProvenancePart } from './provenance';
 import type * as t from '@/types';
 import {
+  assertOmittedFilesSupportResponses,
   cloneToolMessageWithContent,
   compactToolMessageContent,
   getToolContentCharLength,
@@ -2255,6 +2256,9 @@ function projectOpenAIToolMessageContentInternal(
       }
     }
 
+    if (nativeResponsesProjection && message instanceof ToolMessage) {
+      assertOmittedFilesSupportResponses(message);
+    }
     if (
       message instanceof ToolMessage &&
       hasComputerCallOutputMarker(message)
