@@ -8,7 +8,10 @@ import {
 
 type ToolContent = BaseMessage['content'];
 type ToolContentBlock = Exclude<ToolContent, string>[number];
-type TextToolContentBlock = ToolContentBlock & { type: 'text'; text: string };
+type TextToolContentBlock = ToolContentBlock & {
+  type: 'text' | 'input_text';
+  text: string;
+};
 
 const ATOMIC_CONTENT_TYPES = new Set([
   'audio',
@@ -19,6 +22,7 @@ const ATOMIC_CONTENT_TYPES = new Set([
   'image_file',
   'image_url',
   'input_audio',
+  'input_file',
   'input_image',
   'media',
   'resource',
@@ -1080,7 +1084,7 @@ function isTextBlockUnchecked(value: unknown): value is TextToolContentBlock {
     const text = readOwnEnumerableDataProperty(value, 'text');
     return (
       type.found &&
-      type.value === 'text' &&
+      (type.value === 'text' || type.value === 'input_text') &&
       text.found &&
       typeof text.value === 'string'
     );
@@ -1687,7 +1691,10 @@ export function isAtomicToolContentBlock(value: unknown): boolean {
   }
 }
 
-function isAtomicToolContentBlockUnchecked(value: unknown): boolean {
+function isAtomicToolContentBlockUnchecked(
+  value: unknown,
+  remainingFileChars?: AtomicValidationWork
+): boolean {
   if (!isRecord(value)) {
     return false;
   }
@@ -1733,6 +1740,23 @@ function isAtomicToolContentBlockUnchecked(value: unknown): boolean {
       record,
       [['image_url'], ['file_id']],
       isStringPayload
+    );
+  }
+  if (type === 'input_file') {
+    const fileData = readOwnEnumerableDataProperty(record, 'file_data');
+    const filename = readOwnEnumerableDataProperty(record, 'filename');
+    const detail = readOwnEnumerableDataProperty(record, 'detail');
+    return (
+      hasOnlyEnumerableKeys(record, RESPONSE_FILE_KEYS) &&
+      fileData.found &&
+      isResponsesFileDataUrl(fileData.value, remainingFileChars) &&
+      filename.found &&
+      typeof filename.value === 'string' &&
+      filename.value.length > 0 &&
+      (!detail.found ||
+        detail.value === 'auto' ||
+        detail.value === 'low' ||
+        detail.value === 'high')
     );
   }
   if (type === 'input_image') {
@@ -1875,12 +1899,14 @@ const TOOL_BLOCK_ATOMIC = 2;
 
 type ToolBlockClassificationContext = {
   totalRemaining: AtomicValidationWork;
+  remainingFileChars: AtomicValidationWork;
   cache: WeakMap<object, number>;
 };
 
 function createToolBlockClassificationContext(): ToolBlockClassificationContext {
   return {
     totalRemaining: { value: MAX_STRUCTURED_SERIALIZATION_WORK },
+    remainingFileChars: { value: MAX_STRUCTURED_CHARACTER_WORK },
     cache: new WeakMap<object, number>(),
   };
 }
@@ -1908,7 +1934,9 @@ function classifyToolContentBlock(
       )
     ) {
       kind = TOOL_BLOCK_OPAQUE;
-    } else if (isAtomicToolContentBlockUnchecked(value)) {
+    } else if (
+      isAtomicToolContentBlockUnchecked(value, context.remainingFileChars)
+    ) {
       kind = TOOL_BLOCK_ATOMIC;
     } else {
       kind = isTextBlockUnchecked(value) ? TOOL_BLOCK_TEXT : TOOL_BLOCK_OPAQUE;
@@ -2248,6 +2276,115 @@ export function getBoundedCacheControlledTextToolContent(
   ];
 }
 
+const BASE64_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/** Validate every character, including the final partial sextet, within the structured-work limit. */
+function isResponsesFileBase64(
+  value: unknown,
+  start = 0,
+  remainingFileChars?: AtomicValidationWork
+): value is string {
+  if (typeof value !== 'string') return false;
+  const length = value.length - start;
+  if (
+    length < 2 ||
+    length > (remainingFileChars?.value ?? MAX_STRUCTURED_CHARACTER_WORK)
+  )
+    return false;
+  if (remainingFileChars) remainingFileChars.value -= length;
+  let padding = 0;
+  if (value.endsWith('==')) padding = 2;
+  else if (value.endsWith('=')) padding = 1;
+  const end = value.length - padding;
+  const remainder = (end - start) % 4;
+  if (remainder === 1 || (padding > 0 && length % 4 !== 0)) return false;
+  if (/[^A-Za-z0-9+/]/.test(value.slice(start, end))) return false;
+  const last = BASE64_ALPHABET.indexOf(value[end - 1]);
+  if (last < 0) return false;
+  if (remainder === 2) return (last & 15) === 0;
+  if (remainder === 3) return (last & 3) === 0;
+  return true;
+}
+
+function isResponsesFileDataUrl(
+  value: unknown,
+  remainingFileChars?: AtomicValidationWork
+): boolean {
+  if (typeof value !== 'string') return false;
+  const prefix = /^data:[\w.+-]+\/[\w.+-]+;base64,/i.exec(value.slice(0, 160));
+  return (
+    prefix !== null &&
+    isResponsesFileBase64(value, prefix[0].length, remainingFileChars)
+  );
+}
+
+/**
+ * LangChain accepts a typed Responses tool output when every part uses the native
+ * vocabulary. Restrict the exception to validated documents and keep the ordinary
+ * tool budget: oversized binary data must never be serialized into model text.
+ */
+export function getResponsesFileToolContent(
+  content: unknown,
+  maxChars: number
+): ToolContent | undefined {
+  if (
+    !isArray(content) ||
+    isProxy(content) ||
+    hasUnsafeCallableToJSON(content) ||
+    content.length > MAX_STRUCTURED_SERIALIZATION_WORK
+  ) {
+    return undefined;
+  }
+  let hasFile = false;
+  const remainingFileChars = { value: MAX_STRUCTURED_CHARACTER_WORK };
+  const projected: ToolContentBlock[] = [];
+  for (let i = 0; i < content.length; i++) {
+    const { value } = readSafeArrayItem(content, content.length, i);
+    if (!isRecord(value) || isProxy(value)) return undefined;
+    const type = readOwnEnumerableDataProperty(value, 'type').value;
+    if (
+      type === 'input_file' &&
+      isAtomicToolContentBlockUnchecked(value, remainingFileChars)
+    ) {
+      hasFile = true;
+      projected.push(value as ToolContentBlock);
+    } else if (
+      type === 'file' &&
+      isAtomicToolContentBlockUnchecked(value, remainingFileChars)
+    ) {
+      const data = readOwnEnumerableDataProperty(value, 'data').value;
+      const mime = readOwnEnumerableDataProperty(value, 'mime_type').value;
+      const meta = readOwnEnumerableDataProperty(value, 'metadata').value;
+      if (
+        readOwnEnumerableDataProperty(value, 'source_type').value !==
+          'base64' ||
+        mime !== 'application/pdf' ||
+        !isResponsesFileBase64(data, 0, remainingFileChars) ||
+        !isRecord(meta) ||
+        isProxy(meta)
+      ) {
+        return undefined;
+      }
+      const filename = readOwnEnumerableDataProperty(meta, 'filename').value;
+      if (typeof filename !== 'string' || !filename.length) return undefined;
+      projected.push({
+        type: 'input_file',
+        filename,
+        file_data: 'data:application/pdf;base64,' + data,
+      });
+      hasFile = true;
+    } else if (isTextBlockUnchecked(value)) {
+      projected.push({ type: 'input_text', text: value.text });
+    } else {
+      const image = getComputerCallOutputScreenshot([value]);
+      if (!image || image.type !== 'input_image') return undefined;
+      projected.push(image);
+    }
+  }
+  return hasFile ? compactToolContent(projected, maxChars).content : undefined;
+}
+
 export type ComputerCallOutputScreenshot =
   | { type: 'input_image'; image_url: string; detail?: InputImageDetail }
   | { type: 'input_image'; file_id: string; detail?: InputImageDetail }
@@ -2256,6 +2393,7 @@ export type ComputerCallOutputScreenshot =
 
 type InputImageDetail = 'low' | 'high' | 'auto' | 'original';
 
+const RESPONSE_FILE_KEYS = new Set(['type', 'file_data', 'filename', 'detail']);
 const INPUT_IMAGE_KEYS = new Set(['type', 'image_url', 'file_id', 'detail']);
 const COMPUTER_SCREENSHOT_KEYS = new Set(['type', 'image_url', 'file_id']);
 const IMAGE_URL_KEYS = new Set(['type', 'image_url', 'detail']);
@@ -2760,6 +2898,16 @@ export function compactToolContent(
     );
     const preview = truncateToolResultContent(previewSource, previewBudget);
     const compacted: ToolContentBlock[] = [];
+    const previewType =
+      normalizedBlocks.some((block) => block.type === 'input_file') &&
+      normalizedBlocks.every(
+        (block) =>
+          block.type === 'input_file' ||
+          block.type === 'input_text' ||
+          block.type === 'input_image'
+      )
+        ? 'input_text'
+        : 'text';
     let previewInserted = false;
     for (let i = 0; i < normalizedBlocks.length; i++) {
       const block = normalizedBlocks[i];
@@ -2769,13 +2917,13 @@ export function compactToolContent(
         }
       } else if (!previewInserted) {
         if (preview.length > 0) {
-          compacted.push({ type: 'text', text: preview });
+          compacted.push({ type: previewType, text: preview });
         }
         previewInserted = true;
       }
     }
     if (!previewInserted && preview.length > 0) {
-      compacted.push({ type: 'text', text: preview });
+      compacted.push({ type: previewType, text: preview });
     }
 
     // JSON framing can make the block array a few bytes larger than the

@@ -396,6 +396,7 @@ export const formatFromLangChain = (
 };
 
 interface FormatAssistantMessageOptions {
+  preserveToolTurnOrder?: boolean;
   compactionSemanticIndex?: DerivedCompactionSemanticIndexCollector;
   intentToolNames?: ReadonlySet<string>;
   preserveUnpairedServerToolUses?: boolean;
@@ -423,6 +424,9 @@ export interface ReplayProviderReasoning {
 }
 
 export interface FormatAgentMessagesOptions {
+  /** One assistant message represents one complete provider turn. Keep its text and tool
+   * blocks in their submitted order before returning results for the turn. */
+  preserveToolTurnOrder?: boolean;
   provider?: ProviderName;
   /** Opt-in: puts signed Anthropic / Bedrock reasoning blocks stored on `THINK`
    *  parts (`provider_replay`) back at the position of their part, so the
@@ -2188,14 +2192,18 @@ function formatAssistantMessage(
 
         const startsRound =
           lastAIMessage == null ||
-          (roundId == null
-            ? currentContent.length > 0
-            : lastRoundMessage === lastAIMessage && lastRoundId !== roundId);
+          (!options?.preserveToolTurnOrder &&
+            (roundId == null
+              ? currentContent.length > 0
+              : lastRoundMessage === lastAIMessage && lastRoundId !== roundId));
         if (startsRound && currentContent.length > 0) {
           appendCurrentContentProvenance(sourcePartIndices, 'model');
           lastAIMessage = appendAIMessage(
-            joinTextParts(currentContent, preserveTextContent === true) ??
-              toLangChainContent(currentContent),
+            options?.preserveToolTurnOrder &&
+              options.provider === Providers.ANTHROPIC
+              ? toLangChainContent(currentContent)
+              : (joinTextParts(currentContent, preserveTextContent === true) ??
+                  toLangChainContent(currentContent)),
             currentContentProvenance
           );
           currentContent = [];
@@ -2203,7 +2211,10 @@ function formatAssistantMessage(
         } else if (startsRound || lastAIMessage == null) {
           // "Heal" the payload by creating an AIMessage to precede the tool call
           lastAIMessage = appendAIMessage(
-            '',
+            options?.preserveToolTurnOrder &&
+              options.provider === Providers.ANTHROPIC
+              ? []
+              : '',
             createSourceProvenanceBuilder(sourcePartIndices, 'model')
           );
         } else {
@@ -2275,6 +2286,9 @@ function formatAssistantMessage(
             input: args,
           } as MessageContentComplex);
           lastAIMessage.content = content as MessageContent;
+          if (options.preserveToolTurnOrder) {
+            (lastAIMessage.tool_calls ??= []).push(tool_call as ToolCall);
+          }
         } else {
           if (!lastAIMessage.tool_calls) {
             lastAIMessage.tool_calls = [];
@@ -2434,6 +2448,14 @@ function formatAssistantMessage(
         true
       );
     }
+  }
+
+  if (
+    options?.preserveToolTurnOrder &&
+    lastRoundMessage &&
+    currentContent.length > 0
+  ) {
+    foldRoundText(lastRoundMessage);
   }
 
   if (hasReasoning && currentContent.length > 0) {
@@ -3503,6 +3525,7 @@ export const formatAgentMessages = (
       compactionSemanticIndex: compactionSemanticIndexCollector,
       intentToolNames: options?.compactionSemanticIndex?.intentToolNames,
       preserveUnpairedServerToolUses: i === payload.length - 1,
+      preserveToolTurnOrder: options?.preserveToolTurnOrder,
       preserveTextContent: options?.preserveTextContent,
       preserveReasoningContent:
         options?.preserveReasoningContent ??

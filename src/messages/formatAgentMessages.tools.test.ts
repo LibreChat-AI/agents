@@ -669,6 +669,43 @@ describe('formatAgentMessages with tools parameter', () => {
       tool_call: { id, name: 'lookup', args: '{}', output: 'ok', ...extra },
     });
 
+    it('keeps client-supplied Anthropic text around calls before either result', () => {
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a'),
+            { type: ContentTypes.TEXT, text: 'between' },
+            toolCall('b'),
+            { type: ContentTypes.TEXT, text: 'after' },
+          ],
+        },
+      ];
+      const formatted = formatAgentMessages(
+        payload,
+        {},
+        new Set(['lookup']),
+        undefined,
+        {
+          provider: Providers.ANTHROPIC,
+          preserveToolTurnOrder: true,
+        }
+      ).messages;
+      expect(formatted.map((item) => item.getType())).toEqual([
+        'human',
+        'ai',
+        'tool',
+        'tool',
+      ]);
+      expect(formatted[1].content).toMatchObject([
+        { type: 'tool_use', id: 'a', name: 'lookup' },
+        { type: 'text', text: 'between' },
+        { type: 'tool_use', id: 'b', name: 'lookup' },
+        { type: 'text', text: 'after' },
+      ]);
+    });
+
     it('keeps sequential rounds as separate assistant messages', () => {
       const payload: TPayload = [
         { role: 'user', content: 'go' },

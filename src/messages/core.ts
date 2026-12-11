@@ -20,6 +20,7 @@ import {
   cloneToolMessageWithContent,
   compactToolContent,
   getToolContentCharLength,
+  getResponsesFileToolContent,
   getBoundedCacheControlledTextToolContent,
   getBoundedSingleTextToolContent,
   getComputerCallOutputScreenshot,
@@ -42,11 +43,11 @@ import {
   setProviderMessageProvenance,
   stampSyntheticProviderMessage,
 } from './provenance';
-import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
 import {
   HARD_MAX_TOOL_RESULT_CHARS,
   HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
 } from '@/utils/truncation';
+import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
 import { isReasoningContentBlock } from './reasoningTypes';
 import { stripAnthropicCacheControl } from './cache';
 import { ContentTypes, Providers } from '@/common';
@@ -2277,6 +2278,19 @@ function projectOpenAIToolMessageContentInternal(
       typeof message.content === 'string'
     ) {
       continue;
+    }
+    if (nativeResponsesProjection) {
+      const fileContent = getResponsesFileToolContent(
+        message.content,
+        maxChars
+      );
+      if (fileContent !== undefined) {
+        if (fileContent !== message.content) {
+          projected ??= [...messages];
+          projected[i] = cloneToolMessageWithContent(message, fileContent);
+        }
+        continue;
+      }
     }
     projected ??= [...messages];
     projected[i] = cloneToolMessageWithContent(

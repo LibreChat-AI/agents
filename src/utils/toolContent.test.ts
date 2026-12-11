@@ -5,6 +5,7 @@ import {
   getBoundedCacheControlledTextToolContent,
   getBoundedSingleTextToolContent,
   getComputerCallOutputScreenshot,
+  getResponsesFileToolContent,
   getToolContentCharLength,
   isAtomicToolContentBlock,
   serializeStructuredValue,
@@ -16,6 +17,128 @@ import {
 type ToolContent = BaseMessage['content'];
 
 describe('toolContent', () => {
+  it('preserves OpenAI Responses text and file parts within the shared tool result budget', () => {
+    const file = {
+      type: 'input_file',
+      filename: 'note.txt',
+      file_data: 'data:text/plain;base64,d29ya3M=',
+    };
+    const content = [
+      { type: 'input_text', text: 'before' },
+      file,
+      { type: 'input_text', text: 'after' },
+    ] as ToolContent;
+    expect(compactToolContent(content, 10000).content).toEqual(content);
+    expect(getResponsesFileToolContent(content, 10000)).toEqual(content);
+    expect(
+      getResponsesFileToolContent(
+        [{ type: 'input_text', text: 'only text' }],
+        100
+      )
+    ).toBeUndefined();
+    expect(
+      getResponsesFileToolContent(
+        [{ type: 'input_file', file_data: 'invalid', filename: 'x' }],
+        100
+      )
+    ).toBeUndefined();
+    expect(isAtomicToolContentBlock({ ...file, extra: 'untrusted' })).toBe(
+      false
+    );
+    const large = [
+      { type: 'input_text', text: 'x'.repeat(3000) },
+      file,
+    ] as ToolContent;
+    expect(compactToolContent(large, 700).content).toEqual([
+      expect.objectContaining({ type: 'input_text' }),
+      file,
+    ]);
+  });
+
+  it('projects a shared PDF and its surrounding text into Responses tool parts', () => {
+    const file = {
+      type: 'file',
+      source_type: 'base64',
+      mime_type: 'application/pdf',
+      data: 'JVBERg==',
+      metadata: { filename: 'a.pdf' },
+    };
+    expect(
+      getResponsesFileToolContent([{ type: 'text', text: 'read' }, file], 10000)
+    ).toEqual([
+      { type: 'input_text', text: 'read' },
+      {
+        type: 'input_file',
+        filename: 'a.pdf',
+        file_data: 'data:application/pdf;base64,JVBERg==',
+      },
+    ]);
+  });
+
+  it.each([
+    'A!!!!!',
+    'ExampleA#',
+    'AAAA=AAA',
+    'AAA==',
+    'QQ=',
+    'Q===',
+    'AB==',
+    'QQ==\n',
+    'A'.repeat(8000) + '!',
+  ])(
+    'rejects malformed native and shared file payloads before Responses projection (%#)',
+    (data) => {
+      const native = {
+        type: 'input_file',
+        filename: 'a.pdf',
+        file_data: 'data:application/pdf;base64,' + data,
+      };
+      const shared = {
+        type: 'file',
+        source_type: 'base64',
+        mime_type: 'application/pdf',
+        data,
+        metadata: { filename: 'a.pdf' },
+      };
+      expect(getResponsesFileToolContent([native], 20000)).toBeUndefined();
+      expect(getResponsesFileToolContent([shared], 20000)).toBeUndefined();
+    }
+  );
+
+  it.each(['QQ==', 'QQ', 'QUI=', 'QUI', 'QUJD'])(
+    'accepts valid padded or unpadded file bytes (%s)',
+    (data) => {
+      const file = {
+        type: 'input_file',
+        filename: 'a.pdf',
+        file_data: 'data:application/pdf;base64,' + data,
+      };
+      expect(getResponsesFileToolContent([file], 1000)).toEqual([file]);
+    }
+  );
+
+  it('bounds aggregate validation work across multiple native and shared documents', () => {
+    const data = 'A'.repeat(600000);
+    const native = {
+      type: 'input_file',
+      filename: 'a.pdf',
+      file_data: 'data:application/pdf;base64,' + data,
+    };
+    const shared = {
+      type: 'file',
+      source_type: 'base64',
+      mime_type: 'application/pdf',
+      data,
+      metadata: { filename: 'b.pdf' },
+    };
+    expect(
+      getResponsesFileToolContent([native, shared], 400000)
+    ).toBeUndefined();
+    expect(
+      getResponsesFileToolContent([shared, native], 400000)
+    ).toBeUndefined();
+  });
+
   it('normalizes a small opaque array to provider-neutral text', () => {
     const content = [{ type: 'json', rows: [{ id: 1 }] }] as ToolContent;
 
