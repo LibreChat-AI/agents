@@ -707,6 +707,12 @@ export type OutcomePatch = {
   to: string;
 };
 
+/**
+ * Why a tool call failed. `environment`: the tool's environment failed (no capacity, a
+ * quarantined or unavailable worker, an interrupted or expired run), not the call itself.
+ */
+export type ToolErrorKind = 'environment';
+
 /** Result for a single tool call in event-driven execution */
 export type ToolExecuteResult = {
   /** Matches ToolCallRequest.id */
@@ -721,6 +727,11 @@ export type ToolExecuteResult = {
   status: 'success' | 'error';
   /** Error message if status is 'error' */
   errorMessage?: string;
+  /**
+   * Classifies an error result. An `environment` failure is shown to the model without the
+   * instruction to fix its mistakes, since retrying a different call would not help.
+   */
+  errorKind?: ToolErrorKind;
   /**
    * Settled human-readable label for this call, replacing the model-authored
    * `intent` arg in the UI. Full replacement; wins over `outcome_patch`.
