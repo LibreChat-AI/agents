@@ -2436,14 +2436,10 @@ function invalidResponsesFile(): Error {
   return new Error('Invalid or unsupported file in Responses tool output.');
 }
 
-/** Projects a file-bearing result atomically so a failed conversion cannot expose bytes as text. */
-export function getResponsesFileToolContent(
-  content: unknown,
-  maxChars: number
-): ToolContent | undefined {
+function hasDeclaredToolFile(content: unknown): content is ToolContentBlock[] {
   if (!isArray(content) || isProxy(content)) {
     if (declaresResponsesFile(content)) throw invalidResponsesFile();
-    return undefined;
+    return false;
   }
   if (content.length > MAX_STRUCTURED_SERIALIZATION_WORK) {
     throw new Error(
@@ -2452,15 +2448,51 @@ export function getResponsesFileToolContent(
   }
   // Read only own data descriptors. Unknown neighbors may precede the file,
   // and accessors or custom serialization must never run while locating it.
-  let hasFile = false;
   for (let i = 0; i < content.length; i++) {
     const item = Object.getOwnPropertyDescriptor(content, String(i));
     if (declaresResponsesFile(item?.value)) {
-      hasFile = true;
-      break;
+      return true;
     }
   }
-  if (!hasFile) return undefined;
+  return false;
+}
+
+/** Retains file declarations until the serving adapter can validate their complete output. */
+export function compactToolMessageContent(
+  content: unknown,
+  maxChars: number
+): CompactToolContentResult {
+  const compacted = compactToolContent(content, maxChars);
+  if (!compacted.changed || !hasDeclaredToolFile(content)) return compacted;
+  if (hasUnsafeCallableToJSON(content)) throw invalidResponsesFile();
+  if (compacted.originalChars <= maxChars) {
+    return { content, changed: false, originalChars: compacted.originalChars };
+  }
+  // Preserve a safe omission for an oversized valid result. Validate the
+  // original inline parts before compaction can remove their declarations.
+  if (!Array.isArray(compacted.content)) throw invalidResponsesFile();
+  const validation = createToolBlockClassificationContext();
+  let inlineFile = false;
+  for (const block of content) {
+    if (classifyToolContentBlock(block, validation) === TOOL_BLOCK_OPAQUE)
+      throw invalidResponsesFile();
+    if (block.type === 'input_file') inlineFile = true;
+    if (block.type === 'file' && block.source_type === 'base64') {
+      const mime = block.mime_type;
+      if (typeof mime !== 'string' || !mime.startsWith('image/'))
+        inlineFile = true;
+    }
+  }
+  if (inlineFile) getResponsesFileToolContent(content, maxChars);
+  return compacted;
+}
+
+/** Projects a file-bearing result atomically so a failed conversion cannot expose bytes as text. */
+export function getResponsesFileToolContent(
+  content: unknown,
+  maxChars: number
+): ToolContent | undefined {
+  if (!hasDeclaredToolFile(content)) return undefined;
   if (hasUnsafeCallableToJSON(content)) throw invalidResponsesFile();
 
   const remainingFileChars = { value: MAX_STRUCTURED_CHARACTER_WORK };

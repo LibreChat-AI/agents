@@ -66,6 +66,7 @@ import {
 } from '@/summarization/semanticIndex';
 import {
   compactToolContent,
+  compactToolMessageContent,
   getToolContentCharLength,
   isAtomicToolContentBlock,
   projectFoldedFileBlock,
@@ -1496,7 +1497,7 @@ function formatToolCallOutput(
     outputFormat === 'blocks' && typeof output === 'string'
       ? parseStoredContentBlocks(output)
       : undefined;
-  return compactToolContent(blocks ?? output, HARD_MAX_TOOL_RESULT_CHARS)
+  return compactToolMessageContent(blocks ?? output, HARD_MAX_TOOL_RESULT_CHARS)
     .content;
 }
 

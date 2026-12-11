@@ -196,6 +196,37 @@ describe('formatAgentMessages with tools parameter', () => {
     expect(toolMessage.tool_call_id).toBe('query-1');
   });
 
+  it.each([false, true])(
+    'retains file declarations during stored result decoding (encoded: %s)',
+    (encoded) => {
+      const content = [
+        { type: 'json', rows: [1] },
+        { type: 'input_file', filename: 'note.pdf', file_data: 'invalid' },
+      ];
+      const payload: TPayload = [
+        { role: 'user', content: 'Inspect the document' },
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: ContentTypes.TOOL_CALL,
+              tool_call: {
+                id: 'read-1',
+                name: 'read',
+                args: '{}',
+                ...(encoded
+                  ? { output: JSON.stringify(content), outputFormat: 'blocks' }
+                  : { output: content }),
+              },
+            },
+          ],
+        },
+      ];
+      const { messages } = formatAgentMessages(payload);
+      expect(messages[2].content).toEqual(content);
+    }
+  );
+
   it('normalizes opaque persisted tool output before provider dispatch', () => {
     const output = [{ type: 'json', rows: [{ id: 1, value: 'first' }] }];
     const payload: TPayload = [

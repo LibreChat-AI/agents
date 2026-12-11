@@ -18,7 +18,7 @@ import type { ProviderMessageProvenancePart } from './provenance';
 import type * as t from '@/types';
 import {
   cloneToolMessageWithContent,
-  compactToolContent,
+  compactToolMessageContent,
   getToolContentCharLength,
   getResponsesFileToolContent,
   getBoundedCacheControlledTextToolContent,
@@ -586,7 +586,7 @@ function appendBoundedContentSegment(
   if (availableChars <= 0) {
     return { contributed: false, complete: false };
   }
-  const compactedNext = compactToolContent(next, availableChars);
+  const compactedNext = compactToolMessageContent(next, availableChars);
   const boundedNext = compactedNext.content;
   const appendedChars = Math.min(
     availableChars,

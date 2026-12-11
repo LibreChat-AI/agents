@@ -79,7 +79,7 @@ import {
 } from '@/tools/CallerCapabilities';
 import {
   cloneToolMessageWithContent,
-  compactToolContent,
+  compactToolMessageContent,
   hasComputerCallOutputMarker,
   isComputerCallOutputContent,
   isComputerCallOutputMessage,
@@ -2237,7 +2237,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           return toolMsg;
         }
         const originalContent = toolMsg.content;
-        const compacted = compactToolContent(
+        const compacted = compactToolMessageContent(
           originalContent,
           this.maxToolResultChars
         );

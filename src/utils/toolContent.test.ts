@@ -2,6 +2,7 @@ import { spawnSync } from 'child_process';
 import type { BaseMessage } from '@langchain/core/messages';
 import {
   compactToolContent,
+  compactToolMessageContent,
   getBoundedCacheControlledTextToolContent,
   getBoundedSingleTextToolContent,
   getComputerCallOutputScreenshot,
@@ -171,6 +172,30 @@ describe('toolContent', () => {
       /invalid.*file/i
     );
     expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('keeps a bounded file declaration visible across tool-result compaction', () => {
+    const malformed = [
+      { type: 'input_file', filename: 'note.pdf', file_data: 'invalid' },
+    ];
+    const file = {
+      ...malformed[0],
+      file_data: 'data:application/pdf;base64,QQ==',
+    };
+    const mixed = [file, { type: 'custom_record', id: 1 }];
+    for (const content of [malformed, mixed]) {
+      expect(compactToolMessageContent(content, 1000)).toMatchObject({
+        content,
+        changed: false,
+      });
+      expect(() => compactToolMessageContent(content, 10)).toThrow(
+        /invalid.*file/i
+      );
+    }
+    const regular = [{ type: 'json', id: 1 }];
+    expect(compactToolMessageContent(regular, 1000)).toEqual(
+      compactToolContent(regular, 1000)
+    );
   });
 
   it('normalizes a small opaque array to provider-neutral text', () => {

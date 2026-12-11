@@ -25,7 +25,7 @@ import {
 } from '@/utils/truncation';
 import {
   cloneToolMessageWithContent,
-  compactToolContent,
+  compactToolMessageContent,
   isComputerCallOutputMessage,
   serializeStructuredValueBounded,
   serializeToolContentBounded,
@@ -1265,7 +1265,7 @@ export function applyFadingCaps(params: FadingApplyParams): FadingApplyResult {
     }
     const canonicalContent =
       params.canonicalMessages?.[i]?.content ?? message.content;
-    const compacted = compactToolContent(canonicalContent, maxChars);
+    const compacted = compactToolMessageContent(canonicalContent, maxChars);
     if (!compacted.changed) {
       continue;
     }
@@ -1359,7 +1359,7 @@ export function maskConsumedToolResults(params: {
         MASKED_RESULT_MIN_CHARS,
         Math.floor((weight / totalWeight) * totalBudgetChars)
       );
-      const compacted = compactToolContent(message.content, maxChars);
+      const compacted = compactToolMessageContent(message.content, maxChars);
       if (!compacted.changed) {
         continue;
       }
@@ -2846,7 +2846,7 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
         continue;
       }
       if (!isComputerCallOutputMessage(message)) {
-        const normalized = compactToolContent(
+        const normalized = compactToolMessageContent(
           message.content,
           factoryParams.maxToolResultChars ?? HARD_MAX_TOOL_RESULT_CHARS
         );
