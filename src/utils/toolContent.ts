@@ -8,7 +8,10 @@ import {
 
 type ToolContent = BaseMessage['content'];
 type ToolContentBlock = Exclude<ToolContent, string>[number];
-type TextToolContentBlock = ToolContentBlock & { type: 'text'; text: string };
+type TextToolContentBlock = ToolContentBlock & {
+  type: 'text' | 'input_text';
+  text: string;
+};
 
 const ATOMIC_CONTENT_TYPES = new Set([
   'audio',
@@ -19,6 +22,7 @@ const ATOMIC_CONTENT_TYPES = new Set([
   'image_file',
   'image_url',
   'input_audio',
+  'input_file',
   'input_image',
   'media',
   'resource',
@@ -1080,7 +1084,7 @@ function isTextBlockUnchecked(value: unknown): value is TextToolContentBlock {
     const text = readOwnEnumerableDataProperty(value, 'text');
     return (
       type.found &&
-      type.value === 'text' &&
+      (type.value === 'text' || type.value === 'input_text') &&
       text.found &&
       typeof text.value === 'string'
     );
@@ -1687,7 +1691,10 @@ export function isAtomicToolContentBlock(value: unknown): boolean {
   }
 }
 
-function isAtomicToolContentBlockUnchecked(value: unknown): boolean {
+function isAtomicToolContentBlockUnchecked(
+  value: unknown,
+  remainingFileChars?: AtomicValidationWork
+): boolean {
   if (!isRecord(value)) {
     return false;
   }
@@ -1733,6 +1740,23 @@ function isAtomicToolContentBlockUnchecked(value: unknown): boolean {
       record,
       [['image_url'], ['file_id']],
       isStringPayload
+    );
+  }
+  if (type === 'input_file') {
+    const fileData = readOwnEnumerableDataProperty(record, 'file_data');
+    const filename = readOwnEnumerableDataProperty(record, 'filename');
+    const detail = readOwnEnumerableDataProperty(record, 'detail');
+    return (
+      hasOnlyEnumerableKeys(record, RESPONSE_FILE_KEYS) &&
+      fileData.found &&
+      isResponsesFileDataUrl(fileData.value, remainingFileChars) &&
+      filename.found &&
+      typeof filename.value === 'string' &&
+      filename.value.length > 0 &&
+      (!detail.found ||
+        detail.value === 'auto' ||
+        detail.value === 'low' ||
+        detail.value === 'high')
     );
   }
   if (type === 'input_image') {
@@ -1875,12 +1899,14 @@ const TOOL_BLOCK_ATOMIC = 2;
 
 type ToolBlockClassificationContext = {
   totalRemaining: AtomicValidationWork;
+  remainingFileChars: AtomicValidationWork;
   cache: WeakMap<object, number>;
 };
 
 function createToolBlockClassificationContext(): ToolBlockClassificationContext {
   return {
     totalRemaining: { value: MAX_STRUCTURED_SERIALIZATION_WORK },
+    remainingFileChars: { value: MAX_STRUCTURED_CHARACTER_WORK },
     cache: new WeakMap<object, number>(),
   };
 }
@@ -1908,7 +1934,9 @@ function classifyToolContentBlock(
       )
     ) {
       kind = TOOL_BLOCK_OPAQUE;
-    } else if (isAtomicToolContentBlockUnchecked(value)) {
+    } else if (
+      isAtomicToolContentBlockUnchecked(value, context.remainingFileChars)
+    ) {
       kind = TOOL_BLOCK_ATOMIC;
     } else {
       kind = isTextBlockUnchecked(value) ? TOOL_BLOCK_TEXT : TOOL_BLOCK_OPAQUE;
@@ -2014,6 +2042,7 @@ export type CompactToolContentResult = {
   content: ToolContent;
   changed: boolean;
   originalChars: number;
+  omittedResponsesIncompatibleFile?: true;
 };
 
 /** Whether `value` has a control or space character before index `end`. */
@@ -2248,6 +2277,309 @@ export function getBoundedCacheControlledTextToolContent(
   ];
 }
 
+const BASE64_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/** Validate every character, including the final partial sextet, within the structured-work limit. */
+function isFileBase64(
+  value: unknown,
+  start = 0,
+  remainingFileChars?: AtomicValidationWork
+): value is string {
+  if (typeof value !== 'string') return false;
+  const length = value.length - start;
+  if (
+    length < 2 ||
+    length > (remainingFileChars?.value ?? MAX_STRUCTURED_CHARACTER_WORK)
+  )
+    return false;
+  if (remainingFileChars) remainingFileChars.value -= length;
+  let padding = 0;
+  if (value.endsWith('==')) padding = 2;
+  else if (value.endsWith('=')) padding = 1;
+  const end = value.length - padding;
+  const remainder = (end - start) % 4;
+  if (remainder === 1 || (padding > 0 && length % 4 !== 0)) return false;
+  if (/[^A-Za-z0-9+/]/.test(value.slice(start, end))) return false;
+  const last = BASE64_ALPHABET.indexOf(value[end - 1]);
+  if (last < 0) return false;
+  if (remainder === 2) return (last & 15) === 0;
+  if (remainder === 3) return (last & 3) === 0;
+  return true;
+}
+
+function isResponsesFileDataUrl(
+  value: unknown,
+  remainingFileChars?: AtomicValidationWork
+): boolean {
+  if (typeof value !== 'string') return false;
+  const prefix = /^data:[\w.+-]+\/[\w.+-]+;base64,/i.exec(value.slice(0, 160));
+  return (
+    prefix !== null && isFileBase64(value, prefix[0].length, remainingFileChars)
+  );
+}
+
+export type FoldedFileDestination = 'anthropic' | 'responses' | 'standard';
+
+const DOCUMENT_KEYS = new Set([
+  'type',
+  'source',
+  'context',
+  'title',
+  'citations',
+  'cache_control',
+]);
+const DOCUMENT_SOURCE_KEYS = new Set(['type', 'media_type', 'data']);
+const CITATIONS_KEYS = new Set(['enabled']);
+
+function hasValidDocumentOptions(block: Record<string, unknown>): boolean {
+  const context = readOwnEnumerableDataProperty(block, 'context').value;
+  const title = readOwnEnumerableDataProperty(block, 'title').value;
+  const citations = readOwnEnumerableDataProperty(block, 'citations').value;
+  const cache = readOwnEnumerableDataProperty(block, 'cache_control').value;
+  const ttl = isRecord(cache)
+    ? readOwnEnumerableDataProperty(cache, 'ttl').value
+    : undefined;
+  return (
+    (context == null || typeof context === 'string') &&
+    (title == null || typeof title === 'string') &&
+    (citations == null ||
+      (isRecord(citations) &&
+        hasOnlyEnumerableKeys(citations, CITATIONS_KEYS) &&
+        typeof readOwnEnumerableDataProperty(citations, 'enabled').value ===
+          'boolean')) &&
+    (cache == null ||
+      (isRecord(cache) &&
+        hasOnlyEnumerableKeys(cache, CACHE_CONTROL_KEYS) &&
+        readOwnEnumerableDataProperty(cache, 'type').value === 'ephemeral' &&
+        (ttl === undefined || ttl === '5m' || ttl === '1h')))
+  );
+}
+
+/** A tool result moved into a user turn must use that destination's user-file vocabulary. */
+export function projectFoldedFileBlock(
+  block: unknown,
+  destination?: FoldedFileDestination
+): ToolContentBlock {
+  if (
+    destination != null &&
+    isRecord(block) &&
+    !hasUnsafeCallableToJSON(block)
+  ) {
+    const type = readOwnEnumerableDataProperty(block, 'type').value;
+    if (destination === 'responses') {
+      const output = getResponsesFileToolContent(
+        [block],
+        Number.MAX_SAFE_INTEGER
+      );
+      if (Array.isArray(output) && output[0]?.type === 'input_file')
+        return output[0];
+    } else if (type === 'document' && destination === 'anthropic') {
+      const source = readOwnEnumerableDataProperty(block, 'source').value;
+      if (!isRecord(source))
+        throw new Error('Invalid document source in folded tool history.');
+      const sourceType = readOwnEnumerableDataProperty(source, 'type').value;
+      const mime = readOwnEnumerableDataProperty(source, 'media_type').value;
+      const data = readOwnEnumerableDataProperty(source, 'data').value;
+      if (
+        hasOnlyEnumerableKeys(block, DOCUMENT_KEYS) &&
+        hasValidDocumentOptions(block) &&
+        hasOnlyEnumerableKeys(source, DOCUMENT_SOURCE_KEYS) &&
+        ((sourceType === 'base64' &&
+          mime === 'application/pdf' &&
+          isFileBase64(data)) ||
+          (sourceType === 'text' &&
+            mime === 'text/plain' &&
+            typeof data === 'string'))
+      )
+        return { ...block, type: 'document' };
+    } else if (type === 'file') {
+      const meta = readOwnEnumerableDataProperty(block, 'metadata').value;
+      const name = isRecord(meta)
+        ? readOwnEnumerableDataProperty(meta, 'name').value
+        : undefined;
+      const filename = isRecord(meta)
+        ? readOwnEnumerableDataProperty(meta, 'filename').value
+        : undefined;
+      if (
+        readOwnEnumerableDataProperty(block, 'source_type').value ===
+          'base64' &&
+        readOwnEnumerableDataProperty(block, 'mime_type').value ===
+          'application/pdf' &&
+        isFileBase64(readOwnEnumerableDataProperty(block, 'data').value) &&
+        (name == null || typeof name === 'string') &&
+        (filename == null || typeof filename === 'string') &&
+        (meta == null || (isRecord(meta) && hasValidDocumentOptions(meta)))
+      )
+        return {
+          ...block,
+          type: 'file',
+          ...(isRecord(meta) && { metadata: { ...meta } }),
+        };
+    }
+  }
+  throw new Error(
+    'Invalid or unsupported document in folded tool history for the destination provider.'
+  );
+}
+
+/** Only the absence of a top-level file declaration permits generic text projection. */
+function declaresResponsesFile(block: unknown): boolean {
+  if (!isRecord(block) || isProxy(block)) return false;
+  const type = readOwnEnumerableDataProperty(block, 'type').value;
+  return type === 'input_file' || type === 'file';
+}
+
+function invalidResponsesFile(): Error {
+  return new Error('Invalid or unsupported file in Responses tool output.');
+}
+
+function hasDeclaredToolFile(content: unknown): content is ToolContentBlock[] {
+  if (!isArray(content) || isProxy(content)) {
+    if (declaresResponsesFile(content)) throw invalidResponsesFile();
+    return false;
+  }
+  if (content.length > MAX_STRUCTURED_SERIALIZATION_WORK) {
+    throw new Error(
+      'Responses tool output exceeds the block inspection limit.'
+    );
+  }
+  // Read only own data descriptors. Unknown neighbors may precede the file,
+  // and accessors or custom serialization must never run while locating it.
+  for (let i = 0; i < content.length; i++) {
+    const item = Object.getOwnPropertyDescriptor(content, String(i));
+    if (declaresResponsesFile(item?.value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Compatibility of a shared file's headers, independent of its bounded data scan. */
+function getResponsesFileName(
+  block: Record<string, unknown>
+): string | undefined {
+  const meta = readOwnEnumerableDataProperty(block, 'metadata').value;
+  const filename = isRecord(meta)
+    ? readOwnEnumerableDataProperty(meta, 'filename').value
+    : undefined;
+  return readOwnEnumerableDataProperty(block, 'source_type').value ===
+    'base64' &&
+    readOwnEnumerableDataProperty(block, 'mime_type').value ===
+      'application/pdf' &&
+    typeof filename === 'string' &&
+    filename.length > 0
+    ? filename
+    : undefined;
+}
+
+export function assertOmittedFilesSupportResponses(message: ToolMessage): void {
+  if (message.metadata?.omittedResponsesIncompatibleFile === true)
+    throw invalidResponsesFile();
+}
+
+/** Retains file declarations until the serving adapter can validate their complete output. */
+export function compactToolMessageContent(
+  content: unknown,
+  maxChars: number
+): CompactToolContentResult {
+  const compacted = compactToolContent(content, maxChars);
+  if (!compacted.changed || !hasDeclaredToolFile(content)) return compacted;
+  if (hasUnsafeCallableToJSON(content)) throw invalidResponsesFile();
+  if (compacted.originalChars <= maxChars) {
+    return { content, changed: false, originalChars: compacted.originalChars };
+  }
+  // Original declarations must be safe to omit before the serving provider
+  // is known. Only that provider's projection requires its wire-specific fields.
+  const validation = createToolBlockClassificationContext();
+  let inlineFile = false;
+  let compatible = true;
+  for (let i = 0; i < content.length; i++) {
+    const { value } = readSafeArrayItem(content, content.length, i);
+    if (
+      !isRecord(value) ||
+      classifyToolContentBlock(value, validation) === TOOL_BLOCK_OPAQUE
+    )
+      throw invalidResponsesFile();
+    const type = readOwnEnumerableDataProperty(value, 'type').value;
+    if (type === 'input_file') {
+      inlineFile = true;
+    } else if (type === 'file') {
+      const sourceType = readOwnEnumerableDataProperty(
+        value,
+        'source_type'
+      ).value;
+      const mime = readOwnEnumerableDataProperty(value, 'mime_type').value;
+      if (
+        sourceType === 'base64' &&
+        !(typeof mime === 'string' && mime.startsWith('image/'))
+      ) {
+        inlineFile = true;
+        if (
+          !isFileBase64(
+            readOwnEnumerableDataProperty(value, 'data').value,
+            0,
+            validation.remainingFileChars
+          )
+        )
+          throw invalidResponsesFile();
+      }
+      compatible &&= getResponsesFileName(value) !== undefined;
+    } else if (compatible && !isTextBlockUnchecked(value)) {
+      compatible =
+        getComputerCallOutputScreenshot([value])?.type === 'input_image';
+    }
+  }
+  // Keep only the bounded omission and a deny-only classification. The actual
+  // serving adapter can change between the primary and a fallback.
+  return {
+    ...compacted,
+    content: typeof compacted.content === 'string' ? '' : compacted.content,
+    ...(inlineFile &&
+      !compatible && { omittedResponsesIncompatibleFile: true }),
+  };
+}
+
+/** Projects a file-bearing result atomically so a failed conversion cannot expose bytes as text. */
+export function getResponsesFileToolContent(
+  content: unknown,
+  maxChars: number
+): ToolContent | undefined {
+  if (!hasDeclaredToolFile(content)) return undefined;
+  if (hasUnsafeCallableToJSON(content)) throw invalidResponsesFile();
+
+  const remainingFileChars = { value: MAX_STRUCTURED_CHARACTER_WORK };
+  const projected: ToolContentBlock[] = [];
+  for (let i = 0; i < content.length; i++) {
+    const { value } = readSafeArrayItem(content, content.length, i);
+    if (!isRecord(value) || isProxy(value)) throw invalidResponsesFile();
+    const type = readOwnEnumerableDataProperty(value, 'type').value;
+    if (type === 'input_file') {
+      if (!isAtomicToolContentBlockUnchecked(value, remainingFileChars))
+        throw invalidResponsesFile();
+      projected.push(value as ToolContentBlock);
+    } else if (type === 'file') {
+      const data = readOwnEnumerableDataProperty(value, 'data').value;
+      const filename = getResponsesFileName(value);
+      if (filename === undefined || !isFileBase64(data, 0, remainingFileChars))
+        throw invalidResponsesFile();
+      projected.push({
+        type: 'input_file',
+        filename,
+        file_data: 'data:application/pdf;base64,' + data,
+      });
+    } else if (isTextBlockUnchecked(value)) {
+      projected.push({ type: 'input_text', text: value.text });
+    } else {
+      const image = getComputerCallOutputScreenshot([value]);
+      if (!image || image.type !== 'input_image') throw invalidResponsesFile();
+      projected.push(image);
+    }
+  }
+  const compacted = compactToolContent(projected, maxChars).content;
+  return typeof compacted === 'string' ? '' : compacted;
+}
+
 export type ComputerCallOutputScreenshot =
   | { type: 'input_image'; image_url: string; detail?: InputImageDetail }
   | { type: 'input_image'; file_id: string; detail?: InputImageDetail }
@@ -2256,6 +2588,7 @@ export type ComputerCallOutputScreenshot =
 
 type InputImageDetail = 'low' | 'high' | 'auto' | 'original';
 
+const RESPONSE_FILE_KEYS = new Set(['type', 'file_data', 'filename', 'detail']);
 const INPUT_IMAGE_KEYS = new Set(['type', 'image_url', 'file_id', 'detail']);
 const COMPUTER_SCREENSHOT_KEYS = new Set(['type', 'image_url', 'file_id']);
 const IMAGE_URL_KEYS = new Set(['type', 'image_url', 'detail']);
@@ -2760,6 +3093,16 @@ export function compactToolContent(
     );
     const preview = truncateToolResultContent(previewSource, previewBudget);
     const compacted: ToolContentBlock[] = [];
+    const previewType =
+      normalizedBlocks.some((block) => block.type === 'input_file') &&
+      normalizedBlocks.every(
+        (block) =>
+          block.type === 'input_file' ||
+          block.type === 'input_text' ||
+          block.type === 'input_image'
+      )
+        ? 'input_text'
+        : 'text';
     let previewInserted = false;
     for (let i = 0; i < normalizedBlocks.length; i++) {
       const block = normalizedBlocks[i];
@@ -2769,13 +3112,13 @@ export function compactToolContent(
         }
       } else if (!previewInserted) {
         if (preview.length > 0) {
-          compacted.push({ type: 'text', text: preview });
+          compacted.push({ type: previewType, text: preview });
         }
         previewInserted = true;
       }
     }
     if (!previewInserted && preview.length > 0) {
-      compacted.push({ type: 'text', text: preview });
+      compacted.push({ type: previewType, text: preview });
     }
 
     // JSON framing can make the block array a few bytes larger than the
@@ -2824,7 +3167,8 @@ export function compactToolContent(
 export function cloneToolMessageWithContent(
   message: ToolMessage,
   content: ToolContent,
-  artifact: unknown = message.artifact
+  artifact: unknown = message.artifact,
+  metadata = message.metadata
 ): ToolMessage {
   return new ToolMessage({
     content,
@@ -2833,8 +3177,23 @@ export function cloneToolMessageWithContent(
     id: message.id,
     status: message.status,
     artifact,
-    metadata: message.metadata,
+    metadata,
     additional_kwargs: { ...message.additional_kwargs },
     response_metadata: message.response_metadata,
   });
+}
+
+/** Carries file admission across lossy content changes and stored-message replay. */
+export function cloneCompactedToolMessage(
+  message: ToolMessage,
+  result: CompactToolContentResult
+): ToolMessage {
+  return cloneToolMessageWithContent(
+    message,
+    result.content,
+    message.artifact,
+    result.omittedResponsesIncompatibleFile === true
+      ? { ...message.metadata, omittedResponsesIncompatibleFile: true }
+      : message.metadata
+  );
 }

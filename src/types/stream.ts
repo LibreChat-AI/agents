@@ -264,6 +264,8 @@ export type ProcessedToolCall = {
   outcome?: string;
   /** Set when `output` is the JSON of the content blocks the tool returned. */
   outputFormat?: ToolOutputFormat;
+  /** A bounded omission contained an inline file result incompatible with native Responses. */
+  omittedResponsesIncompatibleFile?: true;
 };
 
 /** `blocks`: the tool returned content blocks, stored as their JSON in `output`. */
@@ -577,6 +579,8 @@ export type ToolCallPart = {
   roundId?: string;
   /** See `ProcessedToolCall.outputFormat`; restored as the same content blocks. */
   outputFormat?: ToolOutputFormat;
+  /** A bounded omission contained an inline file result incompatible with native Responses. */
+  omittedResponsesIncompatibleFile?: true;
   /**
    * OpenAI Responses output items of the model response, from the item after
    * the previous call through this call's `function_call` (the last call also

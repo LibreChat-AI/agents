@@ -341,6 +341,27 @@ describe('prepareProviderRequest', () => {
     expect(source.content).toEqual([pdf, image]);
   });
 
+  it('validates shared tool files on Responses before the user-attachment filter can omit them', () => {
+    const { model } = createCapturingModel();
+    model._useResponsesApi = () => true;
+    const file = {
+      type: 'file',
+      source_type: 'base64',
+      mime_type: 'application/zip',
+      data: 'QQ==',
+      metadata: { filename: 'archive.zip' },
+    };
+    const tool = new ToolMessage({ content: [file], tool_call_id: 'read-1' });
+    expect(() =>
+      prepareProviderRequest({
+        model: model as t.ChatModel,
+        provider: Providers.OPENAI,
+        messages: [tool],
+      })
+    ).toThrow(/invalid.*file/i);
+    expect(tool.content).toEqual([file]);
+  });
+
   it('filters a canonical spreadsheet descriptor at the same final projection seam', () => {
     const { model } = createCapturingModel();
     const source = new HumanMessage({

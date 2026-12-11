@@ -536,7 +536,7 @@ function projectAttachmentsForProvider(
     if (!Array.isArray(message.content)) {
       continue;
     }
-    const projectsTimedMedia = message.getType() !== 'tool';
+    const toolResult = message.getType() === 'tool';
     /** A native computer-call output keeps its screenshot: the Responses API takes no other output. */
     const omitsImages =
       imageOmission != null && !hasComputerCallOutputMarker(message);
@@ -572,7 +572,7 @@ function projectAttachmentsForProvider(
         }
         continue;
       }
-      const media = projectsTimedMedia
+      const media = !toolResult
         ? projectTimedMedia(block, timedMediaInput)
         : undefined;
       if (media === block) {
@@ -598,7 +598,12 @@ function projectAttachmentsForProvider(
         continue;
       }
       if (isStandardFileBlock(block)) {
-        if (shouldRetainStandardFile(provider, block.mime_type)) {
+        if (
+          (toolResult &&
+            projectionMode === 'openai-responses' &&
+            !isImageContentBlock(block)) ||
+          shouldRetainStandardFile(provider, block.mime_type)
+        ) {
           content?.push(block);
           continue;
         }

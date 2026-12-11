@@ -2,9 +2,11 @@ import { spawnSync } from 'child_process';
 import type { BaseMessage } from '@langchain/core/messages';
 import {
   compactToolContent,
+  compactToolMessageContent,
   getBoundedCacheControlledTextToolContent,
   getBoundedSingleTextToolContent,
   getComputerCallOutputScreenshot,
+  getResponsesFileToolContent,
   getToolContentCharLength,
   isAtomicToolContentBlock,
   serializeStructuredValue,
@@ -16,6 +18,220 @@ import {
 type ToolContent = BaseMessage['content'];
 
 describe('toolContent', () => {
+  it('preserves OpenAI Responses text and file parts within the shared tool result budget', () => {
+    const file = {
+      type: 'input_file',
+      filename: 'note.txt',
+      file_data: 'data:text/plain;base64,d29ya3M=',
+    };
+    const content = [
+      { type: 'input_text', text: 'before' },
+      file,
+      { type: 'input_text', text: 'after' },
+    ] as ToolContent;
+    expect(compactToolContent(content, 10000).content).toEqual(content);
+    expect(getResponsesFileToolContent(content, 10000)).toEqual(content);
+    expect(
+      getResponsesFileToolContent(
+        [{ type: 'input_text', text: 'only text' }],
+        100
+      )
+    ).toBeUndefined();
+    expect(() =>
+      getResponsesFileToolContent(
+        [{ type: 'input_file', file_data: 'invalid', filename: 'x' }],
+        100
+      )
+    ).toThrow(/invalid.*file/i);
+    expect(isAtomicToolContentBlock({ ...file, extra: 'untrusted' })).toBe(
+      false
+    );
+    const large = [
+      { type: 'input_text', text: 'x'.repeat(3000) },
+      file,
+    ] as ToolContent;
+    expect(compactToolContent(large, 700).content).toEqual([
+      expect.objectContaining({ type: 'input_text' }),
+      file,
+    ]);
+  });
+
+  it('projects a shared PDF and its surrounding text into Responses tool parts', () => {
+    const file = {
+      type: 'file',
+      source_type: 'base64',
+      mime_type: 'application/pdf',
+      data: 'JVBERg==',
+      metadata: { filename: 'a.pdf' },
+    };
+    expect(
+      getResponsesFileToolContent([{ type: 'text', text: 'read' }, file], 10000)
+    ).toEqual([
+      { type: 'input_text', text: 'read' },
+      {
+        type: 'input_file',
+        filename: 'a.pdf',
+        file_data: 'data:application/pdf;base64,JVBERg==',
+      },
+    ]);
+  });
+
+  it.each([
+    'A!!!!!',
+    'ExampleA#',
+    'AAAA=AAA',
+    'AAA==',
+    'QQ=',
+    'Q===',
+    'AB==',
+    'QQ==\n',
+    'A'.repeat(8000) + '!',
+  ])(
+    'rejects malformed native and shared file payloads before Responses projection (%#)',
+    (data) => {
+      const native = {
+        type: 'input_file',
+        filename: 'a.pdf',
+        file_data: 'data:application/pdf;base64,' + data,
+      };
+      const shared = {
+        type: 'file',
+        source_type: 'base64',
+        mime_type: 'application/pdf',
+        data,
+        metadata: { filename: 'a.pdf' },
+      };
+      expect(() => getResponsesFileToolContent([native], 20000)).toThrow(
+        /invalid.*file/i
+      );
+      expect(() => getResponsesFileToolContent([shared], 20000)).toThrow(
+        /invalid.*file/i
+      );
+    }
+  );
+
+  it.each(['QQ==', 'QQ', 'QUI=', 'QUI', 'QUJD'])(
+    'accepts valid padded or unpadded file bytes (%s)',
+    (data) => {
+      const file = {
+        type: 'input_file',
+        filename: 'a.pdf',
+        file_data: 'data:application/pdf;base64,' + data,
+      };
+      expect(getResponsesFileToolContent([file], 1000)).toEqual([file]);
+    }
+  );
+
+  it('bounds aggregate validation work across multiple native and shared documents', () => {
+    const data = 'A'.repeat(600000);
+    const native = {
+      type: 'input_file',
+      filename: 'a.pdf',
+      file_data: 'data:application/pdf;base64,' + data,
+    };
+    const shared = {
+      type: 'file',
+      source_type: 'base64',
+      mime_type: 'application/pdf',
+      data,
+      metadata: { filename: 'b.pdf' },
+    };
+    expect(() => getResponsesFileToolContent([native, shared], 400000)).toThrow(
+      /invalid.*file/i
+    );
+    expect(() => getResponsesFileToolContent([shared, native], 400000)).toThrow(
+      /invalid.*file/i
+    );
+  });
+
+  it('rejects mixed file outputs in either order and leaves file-free data to the serializer', () => {
+    const file = {
+      type: 'input_file',
+      filename: 'a.pdf',
+      file_data: 'data:application/pdf;base64,QQ==',
+    };
+    const row = { type: 'json', rows: [1] };
+    for (const content of [
+      [row, file],
+      [file, row],
+    ]) {
+      expect(() => getResponsesFileToolContent(content, 1000)).toThrow(
+        /invalid.*file/i
+      );
+    }
+    expect(getResponsesFileToolContent([row], 1000)).toBeUndefined();
+  });
+
+  it('rejects a declared file even alongside an accessor without running the getter', () => {
+    const getter = jest.fn(() => 'private');
+    const file = Object.defineProperty({ type: 'file' }, 'data', {
+      get: getter,
+      enumerable: true,
+    });
+    expect(() => getResponsesFileToolContent([file], 1000)).toThrow(
+      /invalid.*file/i
+    );
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('honors a zero Responses budget after validating the original file', () => {
+    const file = {
+      type: 'input_file',
+      filename: 'a.pdf',
+      file_data: 'data:application/pdf;base64,QQ==',
+    };
+    expect(getResponsesFileToolContent([file], 0)).toBe('');
+    expect(() =>
+      getResponsesFileToolContent([{ ...file, file_data: 'invalid' }], 0)
+    ).toThrow(/invalid.*file/i);
+  });
+
+  it.each([0, 64])(
+    'omits a valid unnamed shared PDF at a %i-character history budget',
+    (budget) => {
+      const file = {
+        type: 'file',
+        source_type: 'base64',
+        mime_type: 'application/pdf',
+        data: 'QUJD'.repeat(100),
+      };
+      expect(compactToolMessageContent([file], budget)).toEqual({
+        ...compactToolContent([file], budget),
+        omittedResponsesIncompatibleFile: true,
+      });
+      expect(() => getResponsesFileToolContent([file], 1000)).toThrow(
+        /invalid.*file/i
+      );
+      expect(() =>
+        compactToolMessageContent([{ ...file, data: file.data + '!' }], budget)
+      ).toThrow(/invalid.*file/i);
+    }
+  );
+
+  it('keeps a bounded file declaration visible across tool-result compaction', () => {
+    const malformed = [
+      { type: 'input_file', filename: 'note.pdf', file_data: 'invalid' },
+    ];
+    const file = {
+      ...malformed[0],
+      file_data: 'data:application/pdf;base64,QQ==',
+    };
+    const mixed = [file, { type: 'custom_record', id: 1 }];
+    for (const content of [malformed, mixed]) {
+      expect(compactToolMessageContent(content, 1000)).toMatchObject({
+        content,
+        changed: false,
+      });
+      expect(() => compactToolMessageContent(content, 10)).toThrow(
+        /invalid.*file/i
+      );
+    }
+    const regular = [{ type: 'json', id: 1 }];
+    expect(compactToolMessageContent(regular, 1000)).toEqual(
+      compactToolContent(regular, 1000)
+    );
+  });
+
   it('normalizes a small opaque array to provider-neutral text', () => {
     const content = [{ type: 'json', rows: [{ id: 1 }] }] as ToolContent;
 

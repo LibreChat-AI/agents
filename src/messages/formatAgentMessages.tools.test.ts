@@ -1,16 +1,18 @@
+import { HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
+import type { TPayload } from '@/types';
 import {
   sliceResponsesToolRound,
   alignProviderItemsWithCall,
   OPENAI_RESPONSES_ORIGIN_KEY,
   createResponsesOutputGate,
 } from './responsesToolRounds';
-import { HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
-import type { TPayload } from '@/types';
-import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 import { annotateMessagesForLLM, ToolOutputReferenceRegistry } from '@/tools/toolOutputReferences';
-import { formatAgentMessages } from './format';
-import { createContentAggregator } from '@/stream';
+import { _convertMessagesToAnthropicPayload } from '@/llm/anthropic/utils/message_inputs';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
+import { projectOpenAIResponsesToolMessageContent } from './core';
+import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
+import { createContentAggregator } from '@/stream';
+import { formatAgentMessages } from './format';
 
 describe('formatAgentMessages tool output reference labels', () => {
   it('restores the stored key and unresolved refs, labelled as live', () => {
@@ -51,6 +53,22 @@ describe('formatAgentMessages tool output reference labels', () => {
     const call = (messages.find((m) => m instanceof AIMessage) as AIMessage)
       .tool_calls?.[0];
     expect(call).not.toHaveProperty('ref');
+  });
+
+  it.each([undefined, false, 'true', {}, 1])('ignores an absent or non-boolean file omission marker (%j)', (marker) => {
+    const history = (output: unknown) => formatAgentMessages([
+      { role: 'user', content: 'read' },
+      { role: 'assistant', content: [{ type: ContentTypes.TOOL_CALL, tool_call: {
+        id: 'c', name: 'read', args: '{}', output, omittedResponsesIncompatibleFile: marker,
+      } }] },
+    ] as TPayload).messages;
+    const ordinary = history('ordinary output');
+    expect(projectOpenAIResponsesToolMessageContent(ordinary).at(-1)?.content).toBe('ordinary output');
+    expect(() => projectOpenAIResponsesToolMessageContent(history([
+      { type: 'file', source_type: 'base64', mime_type: 'application/pdf', data: 'QUJD' },
+    ]))).toThrow(/invalid.*file/i);
+    const call = (ordinary.find((message) => message instanceof AIMessage) as AIMessage).tool_calls?.[0];
+    expect(call).not.toHaveProperty('omittedResponsesIncompatibleFile');
   });
 
   it('replays the template args and never sends resolved_args (#618)', () => {
@@ -195,6 +213,37 @@ describe('formatAgentMessages with tools parameter', () => {
     expect(toolMessage.content).toEqual(output);
     expect(toolMessage.tool_call_id).toBe('query-1');
   });
+
+  it.each([false, true])(
+    'retains file declarations during stored result decoding (encoded: %s)',
+    (encoded) => {
+      const content = [
+        { type: 'json', rows: [1] },
+        { type: 'input_file', filename: 'note.pdf', file_data: 'invalid' },
+      ];
+      const payload: TPayload = [
+        { role: 'user', content: 'Inspect the document' },
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: ContentTypes.TOOL_CALL,
+              tool_call: {
+                id: 'read-1',
+                name: 'read',
+                args: '{}',
+                ...(encoded
+                  ? { output: JSON.stringify(content), outputFormat: 'blocks' }
+                  : { output: content }),
+              },
+            },
+          ],
+        },
+      ];
+      const { messages } = formatAgentMessages(payload);
+      expect(messages[2].content).toEqual(content);
+    }
+  );
 
   it('normalizes opaque persisted tool output before provider dispatch', () => {
     const output = [{ type: 'json', rows: [{ id: 1, value: 'first' }] }];
@@ -667,6 +716,86 @@ describe('formatAgentMessages with tools parameter', () => {
     const toolCall = (id: string, extra: Record<string, unknown> = {}) => ({
       type: ContentTypes.TOOL_CALL,
       tool_call: { id, name: 'lookup', args: '{}', output: 'ok', ...extra },
+    });
+
+    it('keeps client-supplied Anthropic text around calls before either result', () => {
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            toolCall('a'),
+            { type: ContentTypes.TEXT, text: 'between' },
+            toolCall('b'),
+            { type: ContentTypes.TEXT, text: 'after' },
+          ],
+        },
+      ];
+      const formatted = formatAgentMessages(
+        payload,
+        {},
+        new Set(['lookup']),
+        undefined,
+        {
+          provider: Providers.ANTHROPIC,
+          preserveToolTurnOrder: true,
+        }
+      ).messages;
+      expect(formatted.map((item) => item.getType())).toEqual([
+        'human',
+        'ai',
+        'tool',
+        'tool',
+      ]);
+      expect(formatted[1].content).toMatchObject([
+        { type: 'tool_use', id: 'a', name: 'lookup' },
+        { type: 'text', text: 'between' },
+        { type: 'tool_use', id: 'b', name: 'lookup' },
+        { type: 'text', text: 'after' },
+      ]);
+    });
+
+    it('preserves annotated text and repeated caller tools in submitted Anthropic wire order', () => {
+      const payload: TPayload = [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          content: [
+            { type: ContentTypes.TEXT, text: 'before', tool_call_ids: ['a'] },
+            toolCall('a'),
+            { type: ContentTypes.TEXT, text: 'between', tool_call_ids: ['b'] },
+            toolCall('b'),
+            { type: ContentTypes.TEXT, text: 'after' },
+          ],
+        },
+      ];
+      const { messages } = formatAgentMessages(
+        payload,
+        {},
+        new Set(['lookup']),
+        undefined,
+        {
+          provider: Providers.ANTHROPIC,
+          preserveToolTurnOrder: true,
+        }
+      );
+      const wire = _convertMessagesToAnthropicPayload(messages);
+      expect(wire.messages.map((message) => message.role)).toEqual([
+        'user',
+        'assistant',
+        'user',
+      ]);
+      expect(wire.messages[1].content).toEqual([
+        { type: 'text', text: 'before' },
+        { type: 'tool_use', id: 'a', name: 'lookup', input: {} },
+        { type: 'text', text: 'between' },
+        { type: 'tool_use', id: 'b', name: 'lookup', input: {} },
+        { type: 'text', text: 'after' },
+      ]);
+      expect(wire.messages[2].content).toMatchObject([
+        { type: 'tool_result', tool_use_id: 'a' },
+        { type: 'tool_result', tool_use_id: 'b' },
+      ]);
     });
 
     it('keeps sequential rounds as separate assistant messages', () => {

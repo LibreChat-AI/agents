@@ -57,6 +57,86 @@ describe('formatAgentMessages steer replay', () => {
     expect(trailing).toBeInstanceOf(AIMessage);
   });
 
+  it.each([
+    { steers: ['change focus'], after: 'answer', secondCall: false },
+    {
+      steers: ['first change', 'second change'],
+      after: 'final answer',
+      secondCall: false,
+    },
+    { steers: ['terminal change'], after: '', secondCall: false },
+    { steers: ['new search'], after: 'next step', secondCall: true },
+  ])(
+    'keeps ordered tool turns on the correct side of $steers',
+    ({ steers, after, secondCall }) => {
+      const content = [
+        { type: ContentTypes.TEXT, text: 'before', tool_call_ids: ['a'] },
+        toolCallPart('a'),
+        { type: ContentTypes.TEXT, text: 'between', tool_call_ids: ['b'] },
+        toolCallPart('b'),
+        { type: ContentTypes.TEXT, text: 'end of first turn' },
+        ...steers.map((steer) => ({ type: ContentTypes.STEER, steer })),
+        ...(after ? [{ type: ContentTypes.TEXT, text: after }] : []),
+        ...(secondCall
+          ? [
+            toolCallPart('c'),
+            { type: ContentTypes.TEXT, text: 'end of second turn' },
+          ]
+          : []),
+      ];
+      const { messages } = formatAgentMessages(
+        [
+          { role: 'user', content: 'go' },
+          { role: 'assistant', content },
+        ],
+        {},
+        new Set(['search']),
+        undefined,
+        { provider: Providers.ANTHROPIC, preserveToolTurnOrder: true }
+      );
+      expect(messages.map((m) => m.getType())).toEqual([
+        'human',
+        'ai',
+        'tool',
+        'tool',
+        ...steers.map(() => 'human'),
+        ...(after ? ['ai'] : []),
+        ...(secondCall ? ['tool'] : []),
+      ]);
+      expect(
+        messages.slice(4, 4 + steers.length).map((m) => m.content)
+      ).toEqual(steers);
+      const wire = _convertMessagesToAnthropicPayload(messages);
+      expect(wire.messages[1].content).toMatchObject([
+        { type: 'text', text: 'before' },
+        { type: 'tool_use', id: 'a' },
+        { type: 'text', text: 'between' },
+        { type: 'tool_use', id: 'b' },
+        { type: 'text', text: 'end of first turn' },
+      ]);
+      const followingParts = wire.messages
+        .slice(2)
+        .flatMap((message) =>
+          typeof message.content === 'string'
+            ? [{ type: 'text' as const, text: message.content }]
+            : message.content
+        );
+      expect(followingParts).toMatchObject([
+        { type: 'tool_result', tool_use_id: 'a' },
+        { type: 'tool_result', tool_use_id: 'b' },
+        ...steers.map((text) => ({ type: 'text', text })),
+        ...(after ? [{ type: 'text', text: after }] : []),
+        ...(secondCall
+          ? [
+            { type: 'tool_use', id: 'c' },
+            { type: 'text', text: 'end of second turn' },
+            { type: 'tool_result', tool_use_id: 'c' },
+          ]
+          : []),
+      ]);
+    }
+  );
+
   it('mints a fresh assistant anchor for a tool call after a steer', () => {
     const payload: TPayload = [
       {

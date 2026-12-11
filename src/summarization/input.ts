@@ -2,8 +2,8 @@ import { ToolMessage } from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { ProviderName, TokenCounter } from '@/types';
 import {
-  cloneToolMessageWithContent,
-  compactToolContent,
+  cloneCompactedToolMessage,
+  compactToolMessageContent,
 } from '@/utils/toolContent';
 
 export const DEFAULT_SUMMARY_OUTPUT_TOKENS = 4_096;
@@ -49,9 +49,9 @@ export function boundSummarizationInput({
 
   const minimal = messages.map((message) => {
     if (!(message instanceof ToolMessage)) return message;
-    const result = compactToolContent(message.content, 0);
+    const result = compactToolMessageContent(message.content, 0);
     if (!result.changed) return message;
-    const candidate = cloneToolMessageWithContent(message, result.content);
+    const candidate = cloneCompactedToolMessage(message, result);
     return count(candidate) < count(message) ? candidate : message;
   });
   let minimumTokens = 0;
@@ -81,10 +81,10 @@ export function boundSummarizationInput({
       if (original instanceof ToolMessage) {
         message = minimal[i];
         if (scale > 0) {
-          const result = compactToolContent(original.content, Math.floor(maxChars * scale));
+          const result = compactToolMessageContent(original.content, Math.floor(maxChars * scale));
           if (!result.changed) message = original;
           else {
-            const compacted = cloneToolMessageWithContent(original, result.content);
+            const compacted = cloneCompactedToolMessage(original, result);
             message = count(compacted) < count(original) ? compacted : original;
           }
         }

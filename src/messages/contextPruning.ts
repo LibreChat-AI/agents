@@ -18,8 +18,9 @@ import type { ContextPruningSettings } from './contextPruningSettings';
 import type { ContextPruningConfig } from '@/types/graph';
 import type { TokenCounter } from '@/types/run';
 import {
+  cloneCompactedToolMessage,
   cloneToolMessageWithContent,
-  compactToolContent,
+  compactToolMessageContent,
   getToolContentCharLength,
   isAtomicToolContentBlock,
   isComputerCallOutputMessage,
@@ -162,11 +163,11 @@ export function applyContextPruning(params: {
       content.some(isAtomicToolContentBlock) &&
       ageRatio >= settings.softTrimRatio
     ) {
-      const compacted = compactToolContent(content, settings.softTrim.maxChars);
+      const compacted = compactToolMessageContent(content, settings.softTrim.maxChars);
       if (compacted.changed) {
-        const cloned = cloneToolMessageWithContent(
+        const cloned = cloneCompactedToolMessage(
           message as ToolMessage,
-          compacted.content
+          compacted
         );
         messages[i] = cloned;
         indexTokenCountMap[i] = tokenCounter(cloned);

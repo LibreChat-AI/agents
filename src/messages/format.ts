@@ -23,7 +23,6 @@ import type {
   SummaryCoverage,
   ThinkingContentText,
   ToolCallContent,
-  ToolResultContent,
   ToolCallPart,
   TPayload,
   TMessage,
@@ -41,6 +40,7 @@ import type {
   ProviderMessageAttribution,
   ProviderMessageProvenancePart,
 } from './provenance';
+import type { FoldedFileDestination } from '@/utils/toolContent';
 import type { ProviderToolCallIndex } from './toolResultTypes';
 import {
   appendProviderToolCallDescriptor,
@@ -60,16 +60,19 @@ import {
   setProviderMessageProvenance,
 } from './provenance';
 import {
+  assertOmittedFilesSupportResponses,
+  compactToolContent,
+  compactToolMessageContent,
+  getToolContentCharLength,
+  isAtomicToolContentBlock,
+  projectFoldedFileBlock,
+  serializeStructuredValueBounded,
+} from '@/utils/toolContent';
+import {
   snapshotCompactionSemanticIndex,
   getCompactionSemanticIndexProvidedEntryCount,
   setCompactionSemanticIndexProvidedEntryCount,
 } from '@/summarization/semanticIndex';
-import {
-  compactToolContent,
-  getToolContentCharLength,
-  isAtomicToolContentBlock,
-  serializeStructuredValueBounded,
-} from '@/utils/toolContent';
 import {
   createToolHistoryPreparation,
   isToolHistoryCallMirror,
@@ -81,15 +84,17 @@ import {
   Constants,
   COMPACTION_SEMANTIC_INDEX_LIMITS,
 } from '@/common';
-import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
-import { toLangChainContent, toLangChainMessageFields } from './langchain';
 import {
   restoreResponsesToolRound,
   alignProviderItemsWithCall,
 } from './responsesToolRounds';
+import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
+import { toLangChainContent, toLangChainMessageFields } from './langchain';
 import { flattenLegacyContent, isLegacyConvertible } from './content';
 import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 import { isReasoningContentBlock } from './reasoningTypes';
+import { getProviderFamily } from '@/llm/providerRegistry';
+import { isGoogleLike, isOpenAILike } from '@/utils/llm';
 import { emitAgentLog } from '@/utils/events';
 
 interface MediaMessageParams {
@@ -396,6 +401,7 @@ export const formatFromLangChain = (
 };
 
 interface FormatAssistantMessageOptions {
+  preserveToolTurnOrder?: boolean;
   compactionSemanticIndex?: DerivedCompactionSemanticIndexCollector;
   intentToolNames?: ReadonlySet<string>;
   preserveUnpairedServerToolUses?: boolean;
@@ -423,6 +429,9 @@ export interface ReplayProviderReasoning {
 }
 
 export interface FormatAgentMessagesOptions {
+  /** One assistant message represents one complete provider turn. Keep its text and tool
+   * blocks in their submitted order before returning results for the turn. */
+  preserveToolTurnOrder?: boolean;
   provider?: ProviderName;
   /** Opt-in: puts signed Anthropic / Bedrock reasoning blocks stored on `THINK`
    *  parts (`provider_replay`) back at the position of their part, so the
@@ -1480,17 +1489,24 @@ function parseStoredContentBlocks(output: string): unknown[] | undefined {
 
 function formatToolCallOutput(
   output: ToolCallPart['output'] | undefined,
-  outputFormat?: ToolCallPart['outputFormat']
-): MessageContent {
-  if (output == null) {
-    return '';
-  }
+  outputFormat?: ToolCallPart['outputFormat'],
+  omittedResponsesIncompatibleFile?: true
+): Pick<ToolMessage, 'content' | 'metadata'> {
   const blocks =
     outputFormat === 'blocks' && typeof output === 'string'
       ? parseStoredContentBlocks(output)
       : undefined;
-  return compactToolContent(blocks ?? output, HARD_MAX_TOOL_RESULT_CHARS)
-    .content;
+  const result = compactToolMessageContent(
+    blocks ?? output ?? '',
+    HARD_MAX_TOOL_RESULT_CHARS
+  );
+  return {
+    content: result.content,
+    ...((result.omittedResponsesIncompatibleFile === true ||
+      omittedResponsesIncompatibleFile === true) && {
+      metadata: { omittedResponsesIncompatibleFile: true },
+    }),
+  };
 }
 
 /**
@@ -1675,6 +1691,9 @@ function formatAssistantMessage(
   | RoleBearingMessage<ToolMessage>
   | RoleBearingMessage<HumanMessage>
 > {
+  const orderedAnthropicTurn =
+    options?.preserveToolTurnOrder === true &&
+    options.provider === Providers.ANTHROPIC;
   const formattedMessages: Array<
     | RoleBearingMessage<AIMessage>
     | RoleBearingMessage<ToolMessage>
@@ -1914,6 +1933,17 @@ function formatAssistantMessage(
     return true;
   };
 
+  const flushOrderedRoundText = (): void => {
+    if (
+      options?.preserveToolTurnOrder === true &&
+      lastRoundMessage != null &&
+      lastRoundMessage === lastAIMessage &&
+      currentContent.length > 0
+    ) {
+      foldRoundText(lastRoundMessage);
+    }
+  };
+
   const attachPendingReasoningContent = (aiMessage: AIMessage): void => {
     const reasoning = takePendingReasoningContent();
     if (reasoning.content == null) {
@@ -2065,6 +2095,14 @@ function formatAssistantMessage(
         }
       }
       if (part.type === ContentTypes.TEXT && part.tool_call_ids) {
+        if (orderedAnthropicTurn) {
+          currentContent.push({
+            type: ContentTypes.TEXT,
+            text: getTextContent(part),
+          });
+          appendCurrentContentProvenance(sourcePartIndices, 'model', true);
+          continue;
+        }
         /*
         If there's pending content, it needs to be aggregated as a single string to prepare for tool calls.
         For Anthropic models, the "tool_calls" field on a message is only respected if content is a string.
@@ -2126,6 +2164,7 @@ function formatAssistantMessage(
           resolved_args: _resolvedArgs,
           output,
           outputFormat,
+          omittedResponsesIncompatibleFile,
           roundId,
           providerItems,
           args: _args,
@@ -2188,14 +2227,17 @@ function formatAssistantMessage(
 
         const startsRound =
           lastAIMessage == null ||
-          (roundId == null
-            ? currentContent.length > 0
-            : lastRoundMessage === lastAIMessage && lastRoundId !== roundId);
+          (options?.preserveToolTurnOrder !== true &&
+            (roundId == null
+              ? currentContent.length > 0
+              : lastRoundMessage === lastAIMessage && lastRoundId !== roundId));
         if (startsRound && currentContent.length > 0) {
           appendCurrentContentProvenance(sourcePartIndices, 'model');
           lastAIMessage = appendAIMessage(
-            joinTextParts(currentContent, preserveTextContent === true) ??
-              toLangChainContent(currentContent),
+            orderedAnthropicTurn
+              ? toLangChainContent(currentContent)
+              : (joinTextParts(currentContent, preserveTextContent === true) ??
+                  toLangChainContent(currentContent)),
             currentContentProvenance
           );
           currentContent = [];
@@ -2203,7 +2245,7 @@ function formatAssistantMessage(
         } else if (startsRound || lastAIMessage == null) {
           // "Heal" the payload by creating an AIMessage to precede the tool call
           lastAIMessage = appendAIMessage(
-            '',
+            orderedAnthropicTurn ? [] : '',
             createSourceProvenanceBuilder(sourcePartIndices, 'model')
           );
         } else {
@@ -2275,6 +2317,9 @@ function formatAssistantMessage(
             input: args,
           } as MessageContentComplex);
           lastAIMessage.content = content as MessageContent;
+          if (options.preserveToolTurnOrder === true) {
+            (lastAIMessage.tool_calls ??= []).push(tool_call as ToolCall);
+          }
         } else {
           if (!lastAIMessage.tool_calls) {
             lastAIMessage.tool_calls = [];
@@ -2295,7 +2340,11 @@ function formatAssistantMessage(
                 },
               }),
               name: tool_call.name,
-              content: formatToolCallOutput(output, outputFormat),
+              ...formatToolCallOutput(
+                output,
+                outputFormat,
+                omittedResponsesIncompatibleFile
+              ),
             }),
             'tool'
           ),
@@ -2356,6 +2405,7 @@ function formatAssistantMessage(
         ToolMessage after the HumanMessage while the call itself sat before
         it, an invalid provider ordering.
         */
+        flushOrderedRoundText();
         if (currentContent.length > 0) {
           if (
             currentContent.some((content) => content.type !== ContentTypes.TEXT)
@@ -2406,6 +2456,8 @@ function formatAssistantMessage(
           sourcePartIndices
         );
         lastAIMessage = null;
+        lastRoundMessage = undefined;
+        lastRoundId = undefined;
         /** The steer splits the assistant message: the post-steer segment
          *  starts with fresh reasoning state (pre-steer reasoning was either
          *  flushed above or intentionally dropped when not preserving). */
@@ -2435,6 +2487,8 @@ function formatAssistantMessage(
       );
     }
   }
+
+  flushOrderedRoundText();
 
   if (hasReasoning && currentContent.length > 0) {
     let content = '';
@@ -3503,6 +3557,7 @@ export const formatAgentMessages = (
       compactionSemanticIndex: compactionSemanticIndexCollector,
       intentToolNames: options?.compactionSemanticIndex?.intentToolNames,
       preserveUnpairedServerToolUses: i === payload.length - 1,
+      preserveToolTurnOrder: options?.preserveToolTurnOrder,
       preserveTextContent: options?.preserveTextContent,
       preserveReasoningContent:
         options?.preserveReasoningContent ??
@@ -3852,10 +3907,27 @@ type FoldContextBudget = {
   remainingChars: number;
   remainingWork: number;
   truncated: boolean;
+  fileDestination?: FoldedFileDestination;
 };
 
-function createFoldContextBudget(): FoldContextBudget {
+function createFoldContextBudget(
+  provider: ProviderName | undefined,
+  nativeResponses: boolean
+): FoldContextBudget {
+  const family = provider == null ? undefined : getProviderFamily(provider);
+  let fileDestination: FoldedFileDestination | undefined;
+  if (nativeResponses) fileDestination = 'responses';
+  else if (provider === Providers.ANTHROPIC || family === 'anthropic')
+    fileDestination = 'anthropic';
+  else if (
+    provider === Providers.BEDROCK ||
+    family === 'bedrock' ||
+    isOpenAILike(provider) ||
+    isGoogleLike(provider)
+  )
+    fileDestination = 'standard';
   return {
+    fileDestination,
     remainingChars: MAX_FOLDED_CONTEXT_CHARS,
     remainingWork: MAX_FOLDED_CONTEXT_WORK,
     truncated: false,
@@ -4263,10 +4335,142 @@ function appendOrderedResponsesOutput(
   };
 }
 
+function isFoldedFileType(type: unknown): boolean {
+  return type === 'document' || type === 'file' || type === 'input_file';
+}
+
+/** Binary file data must never reach the generic JSON-to-text fallback. */
+function appendFoldedMedia(
+  block: unknown,
+  type: unknown,
+  role: string,
+  textChunks: string[],
+  parts: MessageContentComplex[],
+  budget: FoldContextBudget
+): boolean {
+  const isFile = isFoldedFileType(type);
+  if (
+    !isFile &&
+    !(
+      typeof type === 'string' &&
+      PORTABLE_FOLDED_MEDIA_TYPES.has(type) &&
+      isAtomicToolContentBlock(block)
+    )
+  ) {
+    return false;
+  }
+  const chars = getToolContentCharLength([block]);
+  if (chars > budget.remainingChars) {
+    if (isFile)
+      throw new Error('Document exceeds the folded tool history limit.');
+    appendFoldedLine(textChunks, budget, [
+      `${role}: [${type} omitted: folded context limit]`,
+    ]);
+    return true;
+  }
+  const media = isFile
+    ? projectFoldedFileBlock(block, budget.fileDestination)
+    : { ...(block as MessageContentComplex) };
+  const wireChars =
+    isFile && media.type !== type ? getToolContentCharLength([media]) : chars;
+  if (wireChars > budget.remainingChars)
+    throw new Error('Document exceeds the folded tool history limit.');
+  flushTextChunks(textChunks, parts);
+  parts.push(media as MessageContentComplex);
+  budget.remainingChars -= wireChars;
+  return true;
+}
+
+function appendFoldedToolOutput(
+  output: unknown,
+  label: string,
+  textChunks: string[],
+  parts: MessageContentComplex[],
+  budget: FoldContextBudget,
+  embedded = false
+): void {
+  // An embedded output can be arbitrary JSON. Preserve its existing serialization
+  // unless it contains typed media, in which case its parts must remain in order.
+  if (
+    embedded &&
+    Array.isArray(output) &&
+    output.length <= budget.remainingWork
+  ) {
+    let hasMedia = false;
+    for (let i = 0; i < output.length; i++) {
+      budget.remainingWork--;
+      const type = readFoldedDataProperty(
+        readFoldedDataProperty(output, String(i)),
+        'type'
+      );
+      if (
+        isFoldedFileType(type) ||
+        (typeof type === 'string' && PORTABLE_FOLDED_MEDIA_TYPES.has(type))
+      ) {
+        hasMedia = true;
+        break;
+      }
+    }
+    if (!hasMedia) {
+      appendFoldedLine(textChunks, budget, [
+        label,
+        serializeFoldedValue(output),
+      ]);
+      return;
+    }
+  }
+  if (!Array.isArray(output)) {
+    if (
+      !appendFoldedMedia(
+        output,
+        readFoldedDataProperty(output, 'type'),
+        'Tool',
+        textChunks,
+        parts,
+        budget
+      )
+    ) {
+      appendFoldedLine(textChunks, budget, [
+        label,
+        typeof output === 'string' ? output : serializeFoldedValue(output),
+      ]);
+    }
+    return;
+  }
+  for (
+    let i = 0;
+    i < output.length && consumeFoldedWork(textChunks, budget);
+    i++
+  ) {
+    const block = readFoldedDataProperty(output, String(i));
+    if (
+      appendFoldedMedia(
+        block,
+        readFoldedDataProperty(block, 'type'),
+        'Tool',
+        textChunks,
+        parts,
+        budget
+      )
+    )
+      continue;
+    const text =
+      typeof block === 'string'
+        ? block
+        : (readFoldedDataProperty(block, 'text') ??
+          readFoldedDataProperty(block, 'input'));
+    if (text === '' && typeof block === 'string') continue;
+    appendFoldedLine(textChunks, budget, [
+      label,
+      typeof text === 'string' && text ? text : serializeFoldedValue(block),
+    ]);
+  }
+}
+
 /**
  * Appends a single message's content to the running `textChunks` / `parts`
- * accumulators. Portable image blocks are shallow-copied into `parts` so
- * binary data never becomes text tokens. Provider-specific media/resource
+ * accumulators. Images and supported documents stay in order as typed parts.
+ * Other provider-specific media/resource
  * blocks are retained as bounded text so a folded cross-provider history
  * cannot contain an unsupported native block or JSON-expand without limit.
  *
@@ -4281,6 +4485,9 @@ function appendMessageContent(
   budget: FoldContextBudget,
   preparation: ToolHistoryPreparation = createToolHistoryPreparation()
 ): FoldedSourceMessage | undefined {
+  if (budget.fileDestination === 'responses' && msg instanceof ToolMessage) {
+    assertOmittedFilesSupportResponses(msg);
+  }
   const { content } = msg;
   const responsesOutput = getAuthoritativeResponsesToolOutput(msg, preparation);
   if (
@@ -4367,29 +4574,21 @@ function appendMessageContent(
       recordToolHistoryCallMirror(representedToolCalls, block);
     }
     if (
+      appendFoldedMedia(block, blockType, blockRole, textChunks, parts, budget)
+    ) {
+      markBlockRetained();
+      continue;
+    }
+    if (
       blockType !== 'tool_use' &&
       blockType !== 'tool_call' &&
       blockType !== 'tool_result' &&
       isAtomicToolContentBlock(block)
     ) {
-      if (PORTABLE_FOLDED_MEDIA_TYPES.has(blockType ?? '')) {
-        const blockChars = getToolContentCharLength([block]);
-        if (blockChars > budget.remainingChars) {
-          appendFoldedLine(textChunks, budget, [
-            `${blockRole}: [${blockType ?? 'media'} omitted: folded context limit]`,
-          ]);
-          markBlockRetained();
-          continue;
-        }
-        flushTextChunks(textChunks, parts);
-        parts.push({ ...block } as MessageContentComplex);
-        budget.remainingChars -= blockChars;
-      } else {
-        appendFoldedLine(textChunks, budget, [
-          `${blockRole}: [${blockType ?? 'media'}] `,
-          serializeFoldedValue(block),
-        ]);
-      }
+      appendFoldedLine(textChunks, budget, [
+        `${blockRole}: [${blockType ?? 'media'}] `,
+        serializeFoldedValue(block),
+      ]);
       markBlockRetained();
       continue;
     }
@@ -4431,10 +4630,7 @@ function appendMessageContent(
       ]);
       const output = readFoldedDataProperty(nested, 'output');
       if (output != null && output !== '') {
-        appendFoldedLine(textChunks, budget, [
-          'Tool: ',
-          typeof output === 'string' ? output : serializeFoldedValue(output),
-        ]);
+        appendFoldedToolOutput(output, 'Tool: ', textChunks, parts, budget, true);
       }
       markBlockRetained();
       continue;
@@ -4444,63 +4640,15 @@ function appendMessageContent(
     // user message carrying the result). Preserve nested image blocks as-is
     // instead of JSON-stringifying them through the generic fallback.
     if (blockType === 'tool_result') {
-      const inner = readFoldedDataProperty(block, 'content') as
-        | ToolResultContent['content']
-        | undefined;
-      if (typeof inner === 'string') {
-        if (inner) {
-          appendFoldedLine(textChunks, budget, ['Tool: [tool_result] ', inner]);
-        }
-      } else if (Array.isArray(inner)) {
-        for (const innerBlock of inner as Array<
-          string | ExtendedMessageContent
-        >) {
-          if (!consumeFoldedWork(textChunks, budget)) {
-            break;
-          }
-          if (typeof innerBlock === 'string') {
-            if (innerBlock) {
-              appendFoldedLine(textChunks, budget, [
-                'Tool: [tool_result] ',
-                innerBlock,
-              ]);
-            }
-          } else {
-            const innerTypeValue = readFoldedDataProperty(innerBlock, 'type');
-            const innerType =
-              typeof innerTypeValue === 'string' ? innerTypeValue : undefined;
-            if (
-              isAtomicToolContentBlock(innerBlock) &&
-              PORTABLE_FOLDED_MEDIA_TYPES.has(innerType ?? '')
-            ) {
-              const blockChars = getToolContentCharLength([innerBlock]);
-              if (blockChars <= budget.remainingChars) {
-                flushTextChunks(textChunks, parts);
-                parts.push({ ...innerBlock } as MessageContentComplex);
-                budget.remainingChars -= blockChars;
-              } else {
-                appendFoldedLine(textChunks, budget, [
-                  `Tool: [${innerType ?? 'media'} omitted: folded context limit]`,
-                ]);
-              }
-            } else {
-              const textValue = readFoldedDataProperty(innerBlock, 'text');
-              const inputValue = readFoldedDataProperty(innerBlock, 'input');
-              const innerText = textValue ?? inputValue;
-              appendFoldedLine(textChunks, budget, [
-                'Tool: [tool_result] ',
-                typeof innerText === 'string' && innerText
-                  ? innerText
-                  : serializeFoldedValue(innerBlock),
-              ]);
-            }
-          }
-        }
-      } else if (inner != null) {
-        appendFoldedLine(textChunks, budget, [
+      const inner = readFoldedDataProperty(block, 'content');
+      if (inner != null && inner !== '') {
+        appendFoldedToolOutput(
+          inner,
           'Tool: [tool_result] ',
-          serializeFoldedValue(inner),
-        ]);
+          textChunks,
+          parts,
+          budget
+        );
       }
       markBlockRetained();
       continue;
@@ -4661,7 +4809,7 @@ function appendToolCalls(
  * - 'redacted_thinking'
  *
  * @param messages - Array of messages to process
- * @param provider - The provider being used (unused but kept for future compatibility)
+ * @param provider - The serving provider for folded document blocks.
  * @param config - Optional RunnableConfig for structured agent logging
  * @param runStartIndex - Index in `messages` where the CURRENT run's own
  *   appended AI/Tool messages begin (i.e. anything at this index or later
@@ -4677,10 +4825,11 @@ function appendToolCalls(
  */
 export function ensureThinkingBlockInMessages(
   messages: BaseMessage[],
-  _provider: ProviderName,
+  provider: ProviderName,
   config?: RunnableConfig,
   runStartIndex?: number,
-  preparation: ToolHistoryPreparation = createToolHistoryPreparation()
+  preparation: ToolHistoryPreparation = createToolHistoryPreparation(),
+  nativeResponses = false
 ): BaseMessage[] {
   if (messages.length === 0) {
     return messages;
@@ -4706,7 +4855,7 @@ export function ensureThinkingBlockInMessages(
 
   const result: BaseMessage[] =
     lastHumanIndex >= 0 ? messages.slice(0, lastHumanIndex + 1) : [];
-  const foldBudget = createFoldContextBudget();
+  const foldBudget = createFoldContextBudget(provider, nativeResponses);
   let i = lastHumanIndex + 1;
 
   while (i < messages.length) {
@@ -4971,11 +5120,15 @@ export function foldToolBlocksForToollessAgent(
   messages: BaseMessage[],
   config?: RunnableConfig,
   preserveNativeOpenAIResponses = false,
-  preparation: ToolHistoryPreparation = createToolHistoryPreparation()
+  preparation: ToolHistoryPreparation = createToolHistoryPreparation(),
+  provider?: ProviderName
 ): BaseMessage[] {
   let result: BaseMessage[] | null = null;
   let foldedCount = 0;
-  const foldBudget = createFoldContextBudget();
+  const foldBudget = createFoldContextBudget(
+    provider,
+    preserveNativeOpenAIResponses
+  );
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];

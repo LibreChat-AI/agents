@@ -2876,6 +2876,7 @@ export function createContentAggregator(): t.ContentAggregatorResult {
           | 'roundId'
           | 'providerItems'
           | 'outputFormat'
+          | 'omittedResponsesIncompatibleFile'
         > = {
           id,
           name,
@@ -2919,7 +2920,11 @@ export function createContentAggregator(): t.ContentAggregatorResult {
         if (outcome != null) {
           newToolCall.outcome = outcome;
         }
-        const { outputFormat } = contentPart.tool_call as t.ToolCallPart;
+        const { outputFormat, omittedResponsesIncompatibleFile } =
+          contentPart.tool_call as t.ToolCallPart;
+        if (omittedResponsesIncompatibleFile === true) {
+          newToolCall.omittedResponsesIncompatibleFile = true;
+        }
         if (outputFormat != null) {
           newToolCall.outputFormat = outputFormat;
         }

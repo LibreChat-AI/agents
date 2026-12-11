@@ -17,9 +17,11 @@ import type {
 import type { ProviderMessageProvenancePart } from './provenance';
 import type * as t from '@/types';
 import {
+  assertOmittedFilesSupportResponses,
   cloneToolMessageWithContent,
-  compactToolContent,
+  compactToolMessageContent,
   getToolContentCharLength,
+  getResponsesFileToolContent,
   getBoundedCacheControlledTextToolContent,
   getBoundedSingleTextToolContent,
   getComputerCallOutputScreenshot,
@@ -42,11 +44,11 @@ import {
   setProviderMessageProvenance,
   stampSyntheticProviderMessage,
 } from './provenance';
-import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
 import {
   HARD_MAX_TOOL_RESULT_CHARS,
   HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
 } from '@/utils/truncation';
+import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
 import { isReasoningContentBlock } from './reasoningTypes';
 import { stripAnthropicCacheControl } from './cache';
 import { ContentTypes, Providers } from '@/common';
@@ -585,7 +587,7 @@ function appendBoundedContentSegment(
   if (availableChars <= 0) {
     return { contributed: false, complete: false };
   }
-  const compactedNext = compactToolContent(next, availableChars);
+  const compactedNext = compactToolMessageContent(next, availableChars);
   const boundedNext = compactedNext.content;
   const appendedChars = Math.min(
     availableChars,
@@ -2254,6 +2256,9 @@ function projectOpenAIToolMessageContentInternal(
       }
     }
 
+    if (nativeResponsesProjection && message instanceof ToolMessage) {
+      assertOmittedFilesSupportResponses(message);
+    }
     if (
       message instanceof ToolMessage &&
       hasComputerCallOutputMarker(message)
@@ -2277,6 +2282,19 @@ function projectOpenAIToolMessageContentInternal(
       typeof message.content === 'string'
     ) {
       continue;
+    }
+    if (nativeResponsesProjection) {
+      const fileContent = getResponsesFileToolContent(
+        message.content,
+        maxChars
+      );
+      if (fileContent !== undefined) {
+        if (fileContent !== message.content) {
+          projected ??= [...messages];
+          projected[i] = cloneToolMessageWithContent(message, fileContent);
+        }
+        continue;
+      }
     }
     projected ??= [...messages];
     projected[i] = cloneToolMessageWithContent(
