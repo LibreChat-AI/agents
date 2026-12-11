@@ -178,6 +178,35 @@ function describeFailure(error: unknown): {
   };
 }
 
+const TOOL_BINDING_REJECTION =
+  /reasoning[_ ]effort|function tools|tool[_ ]choice|tool use/i;
+
+/**
+ * A 400 that refuses the tools a self-summary binds to keep the agent's cache
+ * prefix, rather than the summary itself. On Chat Completions, OpenAI takes
+ * function tools beside reasoning only at effort `none`, so a model without
+ * `none` refuses `tool_choice: 'none'` whatever effort the request carries.
+ */
+export function isToolBindingRejection(error: unknown): boolean {
+  if (isProviderCancellation(error) || isContextOverflowError(error)) {
+    return false;
+  }
+  let rejected = false;
+  let badRequest = false;
+  for (const cause of errorChain(error)) {
+    const record: ProviderError =
+      typeof cause === 'object' && cause !== null ? cause : {};
+    const status =
+      record.status ??
+      record.statusCode ??
+      record.httpStatusCode ??
+      record.code;
+    badRequest ||= Number(status) === 400;
+    rejected ||= TOOL_BINDING_REJECTION.test(extractErrorMessage(cause));
+  }
+  return badRequest && rejected;
+}
+
 /** Maps provider failures to safe event metadata, never provider text. */
 export function classifySummarizationError(
   error: unknown

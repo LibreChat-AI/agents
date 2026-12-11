@@ -26,6 +26,13 @@ import {
   type PromptCacheTtl,
 } from '@/messages/cache';
 import {
+  isToolBindingRejection,
+  classifySummarizationError,
+  withSummarizationRetry,
+  withSummarizationRetryOwner,
+  ReasoningOnlySummaryError,
+} from './retry';
+import {
   enforceStreamLimitsForWireChunk,
   StreamLimitExceededError,
   STREAM_LIMIT_EPOCH_KEY,
@@ -37,12 +44,6 @@ import {
   DEFAULT_SUMMARY_OUTPUT_TOKENS,
   DEFAULT_RETAIN_RECENT_TOKENS,
 } from './input';
-import {
-  classifySummarizationError,
-  withSummarizationRetry,
-  withSummarizationRetryOwner,
-  ReasoningOnlySummaryError,
-} from './retry';
 import {
   DEFAULT_RETAIN_RECENT_TURNS,
   resolveIntraTurnRetainTokens,
@@ -1026,66 +1027,99 @@ async function runSummarizationAttempts(
     }) as t.ChatModel;
 
     const signal = withBreakerSignal(summarizeConfig, graph)?.signal;
-    const result = await withSummarizationRetry(
-      () =>
-        summarizeWithCacheHit({
-          agentContext,
-          onUsage: (usage) =>
-            onUsage({
-              provider: clientConfig.provider as t.ProviderName,
-              model:
-                clientConfig.modelName ??
-                resolveServingModelId(summarizationModel) ??
-                resolveClientOptionsModel(
-                  clientConfig.clientOptions as t.ClientOptions
-                ),
-              usage,
-            }),
-          shrinkInput,
-          outputTokens: clientConfig.effectiveMaxSummaryTokens,
-          clientOptions: clientConfig.clientOptions as t.ClientOptions,
-          model: summarizationModel,
-          tools: summarizationTools,
-          messages,
-          requiredHeadLength,
-          promptText: clientConfig.promptText,
-          updatePromptText: clientConfig.updatePromptText,
-          priorSummaryText,
-          semanticIndexAppendix: semanticIndex.appendix,
-          config: summarizeConfig,
-          stepId,
-          provider: clientConfig.provider,
-          graph,
-          deltas,
-          usePromptCache,
-          promptCacheTtl:
-            clientConfig.provider === Providers.ANTHROPIC ||
-            clientConfig.provider === Providers.OPENROUTER ||
-            clientConfig.provider === Providers.BEDROCK
-              ? (
-                  clientConfig.clientOptions as {
-                    promptCacheTtl?: PromptCacheTtl;
-                  }
-              ).promptCacheTtl
-              : undefined,
-          bedrockModelId:
-            clientConfig.provider === Providers.BEDROCK
-              ? resolveBedrockCompactionCacheModel(
-                  clientConfig.clientOptions as
-                    | {
-                        applicationInferenceProfile?: string;
-                        model?: string;
-                      }
-                    | undefined
-              )
-              : undefined,
-          log,
-        }),
-      {
-        signal,
-        onRetry: (retry) => log('debug', 'Retrying summarization', retry),
+    const summarizeWith = (
+      model: t.ChatModel,
+      tools: t.GraphTools | undefined
+    ): Promise<{ text: string; usage?: Partial<UsageMetadata> }> =>
+      withSummarizationRetry(
+        () =>
+          summarizeWithCacheHit({
+            agentContext,
+            onUsage: (usage) =>
+              onUsage({
+                provider: clientConfig.provider as t.ProviderName,
+                model:
+                  clientConfig.modelName ??
+                  resolveServingModelId(model) ??
+                  resolveClientOptionsModel(
+                    clientConfig.clientOptions as t.ClientOptions
+                  ),
+                usage,
+              }),
+            shrinkInput,
+            outputTokens: clientConfig.effectiveMaxSummaryTokens,
+            clientOptions: clientConfig.clientOptions as t.ClientOptions,
+            model,
+            tools,
+            messages,
+            requiredHeadLength,
+            promptText: clientConfig.promptText,
+            updatePromptText: clientConfig.updatePromptText,
+            priorSummaryText,
+            semanticIndexAppendix: semanticIndex.appendix,
+            config: summarizeConfig,
+            stepId,
+            provider: clientConfig.provider,
+            graph,
+            deltas,
+            usePromptCache,
+            promptCacheTtl:
+              clientConfig.provider === Providers.ANTHROPIC ||
+              clientConfig.provider === Providers.OPENROUTER ||
+              clientConfig.provider === Providers.BEDROCK
+                ? (
+                    clientConfig.clientOptions as {
+                      promptCacheTtl?: PromptCacheTtl;
+                    }
+                ).promptCacheTtl
+                : undefined,
+            bedrockModelId:
+              clientConfig.provider === Providers.BEDROCK
+                ? resolveBedrockCompactionCacheModel(
+                    clientConfig.clientOptions as
+                      | {
+                          applicationInferenceProfile?: string;
+                          model?: string;
+                        }
+                      | undefined
+                )
+                : undefined,
+            log,
+          }),
+        {
+          signal,
+          onRetry: (retry) => log('debug', 'Retrying summarization', retry),
+        }
+      );
+    const result = await summarizeWith(
+      summarizationModel,
+      summarizationTools
+    ).catch((error: unknown) => {
+      if (
+        summarizationTools == null ||
+        summarizationTools.length === 0 ||
+        !isToolBindingRejection(error)
+      ) {
+        throw error;
       }
-    );
+      const described = describeProviderError(
+        error,
+        clientConfig.provider,
+        clientConfig.modelName
+      );
+      log(
+        'warn',
+        `Summarization request refused the bound tools; retrying without them ${described.suffix}`,
+        described.data
+      );
+      return summarizeWith(
+        initializeModel({
+          provider: clientConfig.provider,
+          clientOptions: clientConfig.clientOptions as t.ClientOptions,
+        }) as t.ChatModel,
+        undefined
+      );
+    });
     summaryText = result.text;
     summaryUsage = result.usage;
   } catch (primaryError) {
@@ -2442,7 +2476,10 @@ export function applySummarizationHistoryCache(params: {
   if (params.provider === Providers.BEDROCK) {
     return addBedrockTailCacheControl(
       [...params.messages],
-      resolveBedrockPromptCacheTtl(params.promptCacheTtl, params.bedrockModelId),
+      resolveBedrockPromptCacheTtl(
+        params.promptCacheTtl,
+        params.bedrockModelId
+      ),
       { excludeToolTurns: isNovaModelId(params.bedrockModelId) }
     );
   }
