@@ -270,6 +270,9 @@ describe('Langfuse masked privacy', () => {
     const encoded = [
       'data:text/plain,contact:alice%40example.com;ref=a/b?c#d',
       'data:,alice%40example.com',
+      'data:text/plain;name=contact%20details,alice%40example.com',
+      'data:text/plain;name="contact details, alice";charset=utf-8,alice%40example.com',
+      'DATA:TEXT/PLAIN;x=%41;y=1/2?3#4,alice%40example.com',
       'data:text/html;charset=utf-8,%3Cp%3E!$&\'()*+',
       'data:application/json;base64,eyJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIn0=',
     ];
@@ -279,7 +282,8 @@ describe('Langfuse masked privacy', () => {
         [A.OBSERVATION_INPUT]: JSON.stringify(
           encoded.map((uri) => `see ${uri} then read on`)
         ),
-        [A.OBSERVATION_OUTPUT]: 'metadata: none, data: 12 rows',
+        [A.OBSERVATION_OUTPUT]:
+          'metadata: none, data: 12 rows, the data:image tag and "data:" alone',
       }
     );
 
@@ -288,7 +292,7 @@ describe('Langfuse masked privacy', () => {
       encoded.map(() => 'see [private] then read on')
     );
     expect(span.attributes[A.OBSERVATION_OUTPUT]).toBe(
-      'metadata: none, data: 12 rows'
+      'metadata: none, data: 12 rows, the data:image tag and "data:" alone'
     );
   });
 
