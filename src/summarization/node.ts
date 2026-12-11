@@ -69,6 +69,10 @@ import {
   Providers,
 } from '@/common';
 import {
+  buildTranscriptMessage,
+  isToolDefinitionsRequiredError,
+} from './transcript';
+import {
   getMaxOutputTokensKey,
   resolveClientOptionsModel,
 } from '@/llm/request';
@@ -1018,74 +1022,98 @@ async function runSummarizationAttempts(
           ),
         }))
       : agentContext.getToolsForBinding();
-    const summarizationModel = initializeModel({
-      provider: clientConfig.provider,
-      clientOptions: clientConfig.clientOptions as t.ClientOptions,
-      tools: summarizationTools,
-      disableToolCalling: true,
-    }) as t.ChatModel;
+    const summarize = (
+      transcript: boolean
+    ): Promise<{ text: string; usage?: Partial<UsageMetadata> }> => {
+      const summarizationModel = initializeModel({
+        provider: clientConfig.provider,
+        clientOptions: clientConfig.clientOptions as t.ClientOptions,
+        tools: transcript ? undefined : summarizationTools,
+        disableToolCalling: true,
+      }) as t.ChatModel;
+      return withSummarizationRetry(
+        () =>
+          summarizeWithCacheHit({
+            agentContext,
+            onUsage: (usage) =>
+              onUsage({
+                provider: clientConfig.provider as t.ProviderName,
+                model:
+                  clientConfig.modelName ??
+                  resolveServingModelId(summarizationModel) ??
+                  resolveClientOptionsModel(
+                    clientConfig.clientOptions as t.ClientOptions
+                  ),
+                usage,
+              }),
+            shrinkInput,
+            outputTokens: clientConfig.effectiveMaxSummaryTokens,
+            clientOptions: clientConfig.clientOptions as t.ClientOptions,
+            model: summarizationModel,
+            tools: transcript ? undefined : summarizationTools,
+            transcript,
+            messages,
+            requiredHeadLength,
+            promptText: clientConfig.promptText,
+            updatePromptText: clientConfig.updatePromptText,
+            priorSummaryText,
+            semanticIndexAppendix: semanticIndex.appendix,
+            config: summarizeConfig,
+            stepId,
+            provider: clientConfig.provider,
+            graph,
+            deltas,
+            usePromptCache,
+            promptCacheTtl:
+              clientConfig.provider === Providers.ANTHROPIC ||
+              clientConfig.provider === Providers.OPENROUTER ||
+              clientConfig.provider === Providers.BEDROCK
+                ? (
+                    clientConfig.clientOptions as {
+                      promptCacheTtl?: PromptCacheTtl;
+                    }
+                ).promptCacheTtl
+                : undefined,
+            bedrockModelId:
+              clientConfig.provider === Providers.BEDROCK
+                ? resolveBedrockCompactionCacheModel(
+                    clientConfig.clientOptions as
+                      | {
+                          applicationInferenceProfile?: string;
+                          model?: string;
+                        }
+                      | undefined
+                )
+                : undefined,
+            log,
+          }),
+        {
+          signal: withBreakerSignal(summarizeConfig, graph)?.signal,
+          onRetry: (retry) => log('debug', 'Retrying summarization', retry),
+        }
+      );
+    };
 
-    const signal = withBreakerSignal(summarizeConfig, graph)?.signal;
-    const result = await withSummarizationRetry(
-      () =>
-        summarizeWithCacheHit({
-          agentContext,
-          onUsage: (usage) =>
-            onUsage({
-              provider: clientConfig.provider as t.ProviderName,
-              model:
-                clientConfig.modelName ??
-                resolveServingModelId(summarizationModel) ??
-                resolveClientOptionsModel(
-                  clientConfig.clientOptions as t.ClientOptions
-                ),
-              usage,
-            }),
-          shrinkInput,
-          outputTokens: clientConfig.effectiveMaxSummaryTokens,
-          clientOptions: clientConfig.clientOptions as t.ClientOptions,
-          model: summarizationModel,
-          tools: summarizationTools,
-          messages,
-          requiredHeadLength,
-          promptText: clientConfig.promptText,
-          updatePromptText: clientConfig.updatePromptText,
-          priorSummaryText,
-          semanticIndexAppendix: semanticIndex.appendix,
-          config: summarizeConfig,
-          stepId,
-          provider: clientConfig.provider,
-          graph,
-          deltas,
-          usePromptCache,
-          promptCacheTtl:
-            clientConfig.provider === Providers.ANTHROPIC ||
-            clientConfig.provider === Providers.OPENROUTER ||
-            clientConfig.provider === Providers.BEDROCK
-              ? (
-                  clientConfig.clientOptions as {
-                    promptCacheTtl?: PromptCacheTtl;
-                  }
-              ).promptCacheTtl
-              : undefined,
-          bedrockModelId:
-            clientConfig.provider === Providers.BEDROCK
-              ? resolveBedrockCompactionCacheModel(
-                  clientConfig.clientOptions as
-                    | {
-                        applicationInferenceProfile?: string;
-                        model?: string;
-                      }
-                    | undefined
-              )
-              : undefined,
-          log,
-        }),
-      {
-        signal,
-        onRetry: (retry) => log('debug', 'Retrying summarization', retry),
-      }
-    );
+    /**
+     * Tool calls and results are valid only beside tool definitions on some
+     * backends (Bedrock Converse, Anthropic). When the provider rejects the
+     * cache-aligned request for lacking them (an agent without tools, or an
+     * OpenAI-compatible gateway in front of Bedrock that drops `tools` sent
+     * with `tool_choice: none`), resend the window as a plain-text transcript.
+     */
+    let result: { text: string; usage?: Partial<UsageMetadata> };
+    try {
+      result = await summarize(false);
+    } catch (error) {
+      if (!isToolDefinitionsRequiredError(error)) throw error;
+      withBreakerSignal(summarizeConfig, graph)?.signal?.throwIfAborted();
+      log(
+        'warn',
+        'Summarization provider requires tool definitions for tool blocks; retrying with a text transcript',
+        { provider: clientConfig.provider, model: clientConfig.modelName }
+      );
+      result = await summarize(true);
+    }
     summaryText = result.text;
     summaryUsage = result.usage;
   } catch (primaryError) {
@@ -2442,7 +2470,10 @@ export function applySummarizationHistoryCache(params: {
   if (params.provider === Providers.BEDROCK) {
     return addBedrockTailCacheControl(
       [...params.messages],
-      resolveBedrockPromptCacheTtl(params.promptCacheTtl, params.bedrockModelId),
+      resolveBedrockPromptCacheTtl(
+        params.promptCacheTtl,
+        params.bedrockModelId
+      ),
       { excludeToolTurns: isNovaModelId(params.bedrockModelId) }
     );
   }
@@ -2492,11 +2523,14 @@ async function summarizeWithCacheHit({
   usePromptCache,
   promptCacheTtl,
   bedrockModelId,
+  transcript,
   log,
 }: {
   agentContext: AgentContext;
   onUsage: (usage: Partial<UsageMetadata>) => void;
   shrinkInput?: boolean;
+  /** Sends the window as one plain-text transcript, so the request carries no tool blocks. */
+  transcript?: boolean;
   outputTokens: number | undefined;
   clientOptions?: t.ClientOptions;
   model: t.ChatModel;
@@ -2566,22 +2600,30 @@ async function summarizeWithCacheHit({
       provider,
       shrink: attempt > 0 || shrinkInput === true,
     });
+    const transcriptMessage =
+      transcript === true
+        ? buildTranscriptMessage(boundedHistory, instruction)
+        : undefined;
+    const window =
+      transcriptMessage != null ? [transcriptMessage] : boundedHistory;
     const windowWithCache =
-      provider === Providers.BEDROCK
+      transcriptMessage == null && provider === Providers.BEDROCK
         ? applySummarizationHistoryCache({
-          messages: boundedHistory,
+          messages: window,
           provider,
           enabled: usePromptCache === true,
           promptCacheTtl,
           bedrockModelId,
         })
-        : boundedHistory;
+        : window;
     const history =
       system == null
         ? windowWithCache
         : await system.invoke(windowWithCache, config);
     const cachedHistory =
-      system != null || provider === Providers.BEDROCK
+      transcriptMessage != null ||
+      system != null ||
+      provider === Providers.BEDROCK
         ? history
         : applySummarizationHistoryCache({
           messages: history,
@@ -2596,7 +2638,10 @@ async function summarizeWithCacheHit({
       /** Prepared here because this attempt passes no invocation context, which is where the attachment resolver would otherwise come from. */
       const request = prepareProviderRequest({
         model,
-        messages: [...cachedHistory, new HumanMessage(instruction)],
+        messages:
+          transcriptMessage != null
+            ? cachedHistory
+            : [...cachedHistory, new HumanMessage(instruction)],
         provider,
         context: graph,
         config: signalConfig,
