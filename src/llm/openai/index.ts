@@ -73,7 +73,11 @@ import {
 } from './typedContent';
 import { registerProviderTextChunkConstructor } from '@/llm/providerTextChunk';
 import { createResponsesToolArgumentConverter } from './responseToolArguments';
-import { isReasoningModel, _convertMessagesToOpenAIParams } from './utils';
+import {
+  isReasoningModel,
+  hasToolCallThoughtSignatures,
+  _convertMessagesToOpenAIParams,
+} from './utils';
 import { smoothStream, resolveStreamDelay } from '@/llm/stream/smoother';
 import { INTENT_ARG, isIntentLabelProperty } from '@/tools/intentArg';
 import { dropRepeatedScalarMetadata } from './streamMetadata';
@@ -2174,6 +2178,15 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
     );
   }
 
+  /** Gemini thought signatures only survive LibreChat's message conversion. */
+  private usesLibreChatMessageParams(messages: BaseMessage[]): boolean {
+    return (
+      this.includeReasoningContent === true ||
+      this.includeReasoningDetails === true ||
+      hasToolCallThoughtSignatures(messages)
+    );
+  }
+
   async _generate(
     messages: BaseMessage[],
     options: this['ParsedCallOptions'],
@@ -2181,11 +2194,7 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
   ): Promise<ChatResult> {
     options.signal?.throwIfAborted();
     const params = this.invocationParams(options);
-    if (
-      params.stream !== true &&
-      this.includeReasoningContent !== true &&
-      this.includeReasoningDetails !== true
-    ) {
+    if (params.stream !== true && !this.usesLibreChatMessageParams(messages)) {
       return super._generate(messages, options, runManager);
     }
 
@@ -2354,10 +2363,7 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
     options: this['ParsedCallOptions'],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    if (
-      this.includeReasoningContent !== true &&
-      this.includeReasoningDetails !== true
-    ) {
+    if (!this.usesLibreChatMessageParams(messages)) {
       yield* super._streamResponseChunks(messages, options, runManager);
       return;
     }
