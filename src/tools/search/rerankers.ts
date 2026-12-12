@@ -5,6 +5,8 @@ import { createSearchMetrics } from './metrics';
 
 const DEFAULT_JINA_API_URL = 'https://api.jina.ai/v1/rerank';
 const DEFAULT_COHERE_API_URL = 'https://api.cohere.com/v2/rerank';
+const DEFAULT_JINA_RERANKER_MODEL = 'jina-reranker-v2-base-multilingual';
+const DEFAULT_COHERE_RERANKER_MODEL = 'rerank-v3.5';
 
 /** Every other network call in the search pipeline is bounded (scrapers,
  * search providers); rerank requests must be too, or a hung rerank API
@@ -20,6 +22,18 @@ const getDefaultCohereApiUrl = (): string =>
   process.env.COHERE_API_URL != null && process.env.COHERE_API_URL !== ''
     ? process.env.COHERE_API_URL
     : DEFAULT_COHERE_API_URL;
+
+const getDefaultJinaRerankerModel = (): string =>
+  process.env.JINA_RERANKER_MODEL != null &&
+  process.env.JINA_RERANKER_MODEL !== ''
+    ? process.env.JINA_RERANKER_MODEL
+    : DEFAULT_JINA_RERANKER_MODEL;
+
+const getDefaultCohereRerankerModel = (): string =>
+  process.env.COHERE_RERANKER_MODEL != null &&
+  process.env.COHERE_RERANKER_MODEL !== ''
+    ? process.env.COHERE_RERANKER_MODEL
+    : DEFAULT_COHERE_RERANKER_MODEL;
 
 /**
  * Ranking used whenever no reranker scores the chunks: the candidates' own
@@ -141,6 +155,7 @@ export abstract class BaseReranker {
 export class JinaReranker extends BaseReranker {
   readonly provider = 'jina';
   private apiUrl: string;
+  private model: string;
   private timeout: number;
   private httpAgent?: t.HttpAgent;
   private httpsAgent?: t.HttpsAgent;
@@ -148,6 +163,7 @@ export class JinaReranker extends BaseReranker {
   constructor({
     apiKey = process.env.JINA_API_KEY,
     apiUrl = getDefaultJinaApiUrl(),
+    model = getDefaultJinaRerankerModel(),
     timeout = DEFAULT_RERANKER_TIMEOUT,
     logger,
     httpAgent,
@@ -155,12 +171,14 @@ export class JinaReranker extends BaseReranker {
   }: {
     apiKey?: string;
     apiUrl?: string;
+    model?: string;
     timeout?: number;
     logger?: t.Logger;
   } & t.HttpAgentConfig) {
     super(logger);
     this.apiKey = apiKey;
     this.apiUrl = apiUrl;
+    this.model = model;
     this.timeout = timeout;
     this.httpAgent = httpAgent;
     this.httpsAgent = httpsAgent;
@@ -180,7 +198,7 @@ export class JinaReranker extends BaseReranker {
       }
 
       const requestData = {
-        model: 'jina-reranker-v2-base-multilingual',
+        model: this.model,
         query: query,
         top_n: topK,
         documents: documents,
@@ -241,6 +259,7 @@ export class JinaReranker extends BaseReranker {
 export class CohereReranker extends BaseReranker {
   readonly provider = 'cohere';
   private apiUrl: string;
+  private model: string;
   private timeout: number;
   private httpAgent?: t.HttpAgent;
   private httpsAgent?: t.HttpsAgent;
@@ -248,6 +267,7 @@ export class CohereReranker extends BaseReranker {
   constructor({
     apiKey = process.env.COHERE_API_KEY,
     apiUrl = getDefaultCohereApiUrl(),
+    model = getDefaultCohereRerankerModel(),
     timeout = DEFAULT_RERANKER_TIMEOUT,
     logger,
     httpAgent,
@@ -255,12 +275,14 @@ export class CohereReranker extends BaseReranker {
   }: {
     apiKey?: string;
     apiUrl?: string;
+    model?: string;
     timeout?: number;
     logger?: t.Logger;
   } & t.HttpAgentConfig) {
     super(logger);
     this.apiKey = apiKey;
     this.apiUrl = apiUrl;
+    this.model = model;
     this.timeout = timeout;
     this.httpAgent = httpAgent;
     this.httpsAgent = httpsAgent;
@@ -279,7 +301,7 @@ export class CohereReranker extends BaseReranker {
         return this.fallback(run, 'no_api_key');
       }
 
-      const model = 'rerank-v3.5';
+      const model = this.model;
       const requestData = {
         model,
         query: query,
@@ -584,8 +606,10 @@ export const createReranker = (
     rerankerType: t.RerankerType;
     jinaApiKey?: string;
     jinaApiUrl?: string;
+    jinaRerankerModel?: string;
     cohereApiKey?: string;
     cohereApiUrl?: string;
+    cohereRerankerModel?: string;
     ragApiUrl?: string;
     ragApiTokenSupplier?: t.RagApiTokenSupplier;
     ragApiProfile?: string;
@@ -597,8 +621,10 @@ export const createReranker = (
     rerankerType,
     jinaApiKey,
     jinaApiUrl,
+    jinaRerankerModel,
     cohereApiKey,
     cohereApiUrl,
+    cohereRerankerModel,
     ragApiUrl,
     ragApiTokenSupplier,
     ragApiProfile,
@@ -616,6 +642,7 @@ export const createReranker = (
     return new JinaReranker({
       apiKey: jinaApiKey,
       apiUrl: jinaApiUrl,
+      model: jinaRerankerModel,
       timeout: rerankerTimeout,
       logger: defaultLogger,
       httpAgent,
@@ -625,6 +652,7 @@ export const createReranker = (
     return new CohereReranker({
       apiKey: cohereApiKey,
       apiUrl: cohereApiUrl,
+      model: cohereRerankerModel,
       timeout: rerankerTimeout,
       logger: defaultLogger,
       httpAgent,
@@ -652,6 +680,7 @@ export const createReranker = (
     return new JinaReranker({
       apiKey: jinaApiKey,
       apiUrl: jinaApiUrl,
+      model: jinaRerankerModel,
       timeout: rerankerTimeout,
       logger: defaultLogger,
       httpAgent,
