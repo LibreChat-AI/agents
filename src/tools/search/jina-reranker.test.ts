@@ -147,6 +147,40 @@ describe('JinaReranker', () => {
       );
     });
 
+    it.each(['jina', 'cohere'] as const)(
+      'should send configured headers without replacing the %s API key',
+      async (rerankerType) => {
+        const reranker = createReranker({
+          rerankerType,
+          jinaApiKey: 'test-key',
+          cohereApiKey: 'test-key',
+          rerankerHeaders: {
+            Authorization: 'Bearer config-key',
+            'x-end-user': 'user@example.com',
+          },
+          logger: mockLogger,
+        });
+        jest.spyOn(mockLogger, 'debug').mockImplementation(() => mockLogger);
+        jest.spyOn(mockLogger, 'error').mockImplementation(() => mockLogger);
+        const postSpy = jest
+          .spyOn(axios, 'post')
+          .mockRejectedValueOnce(new Error('Network error'));
+
+        await reranker?.rerank('test query', ['document1'], 1);
+
+        expect(postSpy).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.anything(),
+          expect.objectContaining({
+            headers: expect.objectContaining({
+              Authorization: 'Bearer test-key',
+              'x-end-user': 'user@example.com',
+            }),
+          })
+        );
+      }
+    );
+
     it('should keep a ranking when the response omits the usage telemetry', async () => {
       const reranker = new JinaReranker({
         apiKey: 'test-key',
