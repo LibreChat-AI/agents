@@ -66,6 +66,7 @@ import { TOOL_OUTPUT_REF_PATTERN } from '@/tools/toolOutputReferences';
 import { getGoogleGroundingMetadata } from '@/tools/search/google';
 import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
+import { responsesSummaryText } from '@/messages/reasoningTypes';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { applyTextEdits } from '@/tools/search/citations';
 import { isReasoningContentBlock } from '@/messages/core';
@@ -1570,24 +1571,21 @@ export function getChunkContent({
     return chunk.content;
   }
 
-  if (
-    (provider === Providers.OPENAI || provider === Providers.AZURE) &&
-    (
-      chunk?.additional_kwargs?.reasoning as
-        | Partial<ChatOpenAIReasoningSummary>
-        | undefined
-    )?.summary?.[0]?.text != null &&
-    ((
-      chunk?.additional_kwargs?.reasoning as
-        | Partial<ChatOpenAIReasoningSummary>
-        | undefined
-    )?.summary?.[0]?.text?.length ?? 0) > 0
-  ) {
-    return (
-      chunk?.additional_kwargs?.reasoning as
-        | Partial<ChatOpenAIReasoningSummary>
-        | undefined
-    )?.summary?.[0]?.text;
+  if (provider === Providers.OPENAI || provider === Providers.AZURE) {
+    if (
+      chunk != null &&
+      responsesSummaryText in chunk &&
+      typeof chunk[responsesSummaryText] === 'string' &&
+      (chunk.content === '' ||
+        (Array.isArray(chunk.content) && chunk.content.every(isReasoningContentBlock)))
+    ) {
+      return chunk[responsesSummaryText];
+    }
+    const reasoning = chunk?.additional_kwargs?.reasoning as
+      | Partial<ChatOpenAIReasoningSummary>
+      | undefined;
+    const text = reasoning?.summary?.[0]?.text;
+    if (text != null && text.length > 0) return text;
   }
   if (provider === Providers.OPENROUTER) {
     // Content presence signals end of reasoning phase - prefer content over reasoning
