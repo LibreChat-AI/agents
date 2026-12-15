@@ -204,6 +204,47 @@ describe('managed GPT-5.6 request fields', () => {
 });
 
 describe('GPT-6 Astra model detection', () => {
+  it.each([
+    'gpt-6-astra',
+    'gpt-6-astra-2026-04-30',
+    'gpt-6-astra-healthcare',
+    'GPT-6-Astra',
+    'gpt-6.2-astra',
+    'gpt-6.2-astra-2026-11-17',
+    'gpt-6.2-astra-law',
+    'GPT-6.2-Astra',
+    'gpt-6.3-astra',
+    'gpt-6.3-astra-healthcare',
+    'GPT-6.3-Astra',
+  ])('matches %s', (model) => {
+    expect(isGpt6AstraModel(model)).toBe(true);
+  });
+
+  it.each([
+    'gpt-6-sol',
+    'gpt-6.1-sol',
+    'gpt-6.2-sol',
+    'gpt-6.3-sol',
+    'gpt-6.1-terra',
+    'gpt-6-luna',
+    'gpt-6.1-astra',
+    'gpt-6.4-astra',
+    'gpt-6.20-astra',
+    'gpt-6x2-astra',
+    'gpt-62-astra',
+    'gpt-5.2-astra',
+    'gpt-6.2-astral',
+    'gpt-6.3',
+    'not-gpt-6.3-astra',
+    'openai/gpt-6.2-astra',
+    'openai/gpt-6.3-astra',
+    'openrouter/openai/gpt-6.3-astra',
+    'openai.gpt-6.3-astra',
+    'global.openai.gpt-6.2-astra',
+  ])('does not match %s', (model) => {
+    expect(isGpt6AstraModel(model)).toBe(false);
+  });
+
   it('matches the documented id and its snapshots', () => {
     expect(isGpt6AstraModel('gpt-6-astra')).toBe(true);
     expect(isGpt6AstraModel('gpt-6-astra-2026-04-30')).toBe(true);
@@ -359,6 +400,54 @@ describe('GPT-6 Astra request constraints', () => {
       expect(responsesEffort(effort)).toBe(effort);
     }
   });
+
+  /** Asserts the whole request difference, so a gate missing one id shows up. */
+  it.each(['gpt-6-astra', 'gpt-6.2-astra', 'gpt-6.3-astra'])(
+    'shapes %s on both APIs',
+    (model) => {
+      const fields = { model, temperature: 0.7, topP: 0.9, topLogprobs: 3 };
+      const completions = astra({
+        ...fields,
+        logprobs: true,
+      }).invocationParams({
+        reasoningEffort: 'none',
+      } as never) as ProbedRequestParams;
+      expect(completions).not.toHaveProperty('temperature');
+      expect(completions).not.toHaveProperty('top_p');
+      expect(completions).not.toHaveProperty('logprobs');
+      expect(completions).not.toHaveProperty('top_logprobs');
+      expect(completions.reasoning_effort).toBe('low');
+
+      const responses = astra({
+        ...fields,
+        useResponsesApi: true,
+      }).invocationParams({
+        reasoningEffort: 'minimal',
+        include: ['message.output_text.logprobs'],
+      } as never) as ProbedRequestParams;
+      expect(responses).not.toHaveProperty('temperature');
+      expect(responses).not.toHaveProperty('top_p');
+      expect(responses).not.toHaveProperty('top_logprobs');
+      expect(responses.reasoning?.effort).toBe('low');
+      expect(responses.include).toEqual(['reasoning.encrypted_content']);
+    }
+  );
+
+  it.each(['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'])(
+    'leaves %s unshaped on a declared endpoint',
+    (model) => {
+      const params = astra({
+        model,
+        temperature: 0.7,
+        useResponsesApi: true,
+      }).invocationParams({
+        reasoningEffort: 'none',
+      } as never) as ProbedRequestParams;
+      expect(params.temperature).toBe(0.7);
+      expect(params.reasoning?.effort).toBe('none');
+      expect(params.include ?? []).not.toContain('reasoning.encrypted_content');
+    }
+  );
 
   it('leaves rejected efforts alone on other models', () => {
     const model = new ChatOpenAI({ model: 'gpt-5.6', apiKey: 'test-key' });

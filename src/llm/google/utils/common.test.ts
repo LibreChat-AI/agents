@@ -425,6 +425,57 @@ describe('rejectsModelTurnPrefill', () => {
     );
   });
 
+  /** Every id form the rule matched before Carbon and Neon were listed. */
+  const listedBefore = [
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash-lite-latest',
+    'gemini-3.6-flash',
+    'gemini-3.7-flash',
+    'gemini-3.7-flash-latest',
+    'gemini-3.8-flash',
+    'gemini-4-flash',
+    'gemini-4-argon',
+    'gemini-4-argon-cyber-permissive',
+    'gemini-4-hydrogen',
+    'gemini-4-hydrogen-preview',
+  ];
+  const listedNow = [
+    'gemini-4-carbon',
+    'gemini-4-carbon-cyber-permissive',
+    'gemini-4-neon',
+    'gemini-4-neon-cyber-permissive',
+  ];
+  const prefixes = [
+    '',
+    'models/',
+    'google/',
+    'openrouter/google/',
+    'publishers/google/models/',
+    'projects/p/locations/global/publishers/google/models/',
+  ];
+  test.each(
+    [...listedBefore, ...listedNow].flatMap((id) =>
+      prefixes.map((prefix) => `${prefix}${id}`)
+    )
+  )('rejects prefill for %s in any case', (model) => {
+    expect(rejectsModelTurnPrefill(model)).toBe(true);
+    expect(rejectsModelTurnPrefill(model.toUpperCase())).toBe(true);
+  });
+
+  test.each([
+    'gemini-4',
+    'gemini-4-carbonate',
+    'gemini-4-neons',
+    'gemini-4-pro',
+    'gemini-4-xenon',
+    'gemini-3-carbon',
+    'gemini-4.1-carbon',
+    'not-gemini-4-neon',
+    'gemini-4-carbon/other',
+  ])('keeps prefill for the near-miss %s', (model) => {
+    expect(rejectsModelTurnPrefill(model)).toBe(false);
+  });
+
   test('splits the 3.5 generation, where only Flash-Lite rejects prefill', () => {
     expect(rejectsModelTurnPrefill('gemini-3.5-flash')).toBe(false);
     expect(rejectsModelTurnPrefill('gemini-3.5-flash-latest')).toBe(false);
