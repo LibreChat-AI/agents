@@ -89,8 +89,8 @@ export type ManagedRequestOptions = {
   /**
    * Declares that this client talks to the first-party OpenAI or Azure surface.
    * Gates the model-specific request *shaping* documented only for it —
-   * currently GPT-6 Astra's rejected sampling and logprob parameters, its
-   * unsupported reasoning efforts, and the encrypted reasoning it supports —
+   * currently the sampling and logprob parameters and reasoning efforts that
+   * GPT-6, 6.2 and 6.3 Astra reject, and the encrypted reasoning they support —
    * and defaults to off.
    *
    * Shaping only. Which API serves the turn is not decided here: GPT-6 Astra
