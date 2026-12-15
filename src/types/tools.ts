@@ -148,8 +148,8 @@ export type ToolNodeOptions = {
   toolRegistry?: LCToolRegistry;
   /** Returns the owning agent's currently discovered deferred tool names. */
   getDiscoveredToolNames?: () => readonly string[];
-  /** Adds definitions returned by a tool result to the owning agent. */
-  addToolDefinitions?: (definitions: readonly LCTool[]) => void;
+  /** Opens the owning agent for the definitions a batch's results return, in the current run. */
+  openToolAdditions?: () => (definitions: readonly LCTool[]) => void;
   /** Returns the definitions added to the owning agent during this run, by name. */
   getToolAdditions?: () => ReadonlyMap<string, LCTool>;
   /** Reference to Graph's sessions map for automatic session injection */

@@ -3224,8 +3224,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         getDiscoveredToolNames: (): readonly string[] =>
           agentContext?.getDiscoveredTools() ?? [],
         ...(agentContext != null && {
-          addToolDefinitions: (definitions: readonly t.LCTool[]): void =>
-            agentContext.addToolDefinitions(definitions),
+          openToolAdditions: (): ((definitions: readonly t.LCTool[]) => void) =>
+            agentContext.openToolAdditions(),
           getToolAdditions: (): ReadonlyMap<string, t.LCTool> =>
             agentContext.getToolAdditions(),
         }),

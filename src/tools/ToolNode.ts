@@ -449,6 +449,8 @@ type DispatchBatchContext = {
    * same-turn isolation guarantee for hook-rewritten args.
    */
   preBatchSnapshot?: ToolOutputResolveView;
+  /** Adds definitions this batch's results return, while the run it began in lasts. */
+  addToolDefinitions?: (definitions: readonly t.LCTool[]) => void;
 };
 
 /**
@@ -992,8 +994,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private localImplementationNames = new Set<string>();
   /** Reads deferred-tool discovery state from the owning agent context. */
   private getDiscoveredToolNames?: () => readonly string[];
-  /** Hands definitions a tool result returned to the owning agent context. */
-  private addToolDefinitions?: (definitions: readonly t.LCTool[]) => void;
+  /** Opens the owning agent context for definitions the results of one batch return. */
+  private openToolAdditions?: t.ToolNodeOptions['openToolAdditions'];
   /** Reads the definitions added during this run from the owning agent context. */
   private getToolAdditions?: () => ReadonlyMap<string, t.LCTool>;
   /** Reference to Graph's sessions map for automatic session injection */
@@ -1108,7 +1110,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     toolRegistry,
     toolDefinitions,
     getDiscoveredToolNames,
-    addToolDefinitions,
+    openToolAdditions,
     getToolAdditions,
     sessions,
     codeSessionKey,
@@ -1405,7 +1407,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     });
     this.toolDefinitions = toolDefinitions;
     this.getDiscoveredToolNames = getDiscoveredToolNames;
-    this.addToolDefinitions = addToolDefinitions;
+    this.openToolAdditions = openToolAdditions;
     this.getToolAdditions = getToolAdditions;
     this.sessions = sessions;
     this.codeSessionKey = codeSessionKey ?? Constants.EXECUTE_CODE;
@@ -3829,6 +3831,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       batchScopeId,
       preResolvedArgs,
       preBatchSnapshot,
+      addToolDefinitions,
     } = batchContext;
     const runId = (config.configurable?.run_id as string | undefined) ?? '';
     /**
@@ -5220,7 +5223,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         messageByCallId.set(result.toolCallId, toolMessage);
       }
       if (toolAdditions.length > 0) {
-        this.addToolDefinitions?.(toolAdditions);
+        addToolDefinitions?.(toolAdditions);
       }
     }
 
@@ -6045,6 +6048,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
      * that spawn runs (subagents) bind their child to this controller, so a
      * reset during a PreToolUse hook cannot hand them the new run's one. */
     const batchRunScope = this.getRunScope?.();
+    const addToolDefinitions = this.openToolAdditions?.();
     if (composedSignal !== config.signal || batchRunScope != null) {
       config = {
         ...config,
@@ -6146,6 +6150,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           turn,
           batchScopeId,
           preBatchSnapshot: batchReferenceSnapshot,
+          addToolDefinitions,
         });
       }
       // Same per-batch sink the message-state branches use so
@@ -6393,6 +6398,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             turn,
             batchScopeId,
             preBatchSnapshot: batchReferenceSnapshot,
+            addToolDefinitions,
           });
         }
 
@@ -6525,6 +6531,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               batchScopeId,
               preResolvedArgs: preResolvedEventArgs,
               preBatchSnapshot,
+              addToolDefinitions,
             })
             : {
               toolMessages: [] as ToolMessage[],

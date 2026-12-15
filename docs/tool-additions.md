@@ -35,7 +35,8 @@ tools available that could not be listed when the run was built.
 - **Scope.** Only the agent whose call returned them gets them. Handoff targets,
   parallel agents, the parent and subagents keep their own lists. If control
   returns to the agent during the run, it still has its additions.
-- **Lifetime.** They last until the run ends. Resuming a paused run on the same
+- **Lifetime.** They last until the run ends. A result that arrives after its run
+  was stopped adds nothing to the next one. Resuming a paused run on the same
   `Run` keeps them. They are not checkpointed: a run rebuilt elsewhere has the
   definitions its host passes in, so a stored list cannot bring back access that
   has since been removed.

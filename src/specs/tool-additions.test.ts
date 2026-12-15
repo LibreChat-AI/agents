@@ -494,6 +494,60 @@ describe('tool additions', () => {
     ]);
   });
 
+  it('ignores what a batch returns after its run was stopped and another began', async () => {
+    await start({
+      main: [[{ name: 'unlock' }], [{ name: 'unlock' }], 'Done.'],
+    });
+    const stop = new AbortController();
+    const batches: t.ToolExecuteBatchRequest[] = [];
+    const answer = (
+      { toolCalls, resolve }: t.ToolExecuteBatchRequest,
+      extra: HostResult = {}
+    ): void =>
+      resolve(
+        toolCalls.map(({ id }) => ({
+          toolCallId: id,
+          status: 'success' as const,
+          content: 'ok',
+          ...extra,
+        }))
+      );
+    const run = await Run.create<t.IState>({
+      runId: 'late-answer',
+      graphConfig: {
+        type: 'standard',
+        agents: [agent('main', [define('unlock')])],
+      },
+      customHandlers: {
+        [GraphEvents.ON_TOOL_EXECUTE]: {
+          handle: async (_event, data): Promise<void> => {
+            const batch = data as t.ToolExecuteBatchRequest;
+            batches.push(batch);
+            if (batches.length === 1) {
+              stop.abort();
+              return;
+            }
+            answer(batches[0], { toolAdditions: [define('extra')] });
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            answer(batch);
+          },
+        },
+      },
+      skipCleanup: true,
+    });
+    await expect(
+      run.processStream(ask(), { ...config(), signal: stop.signal })
+    ).rejects.toThrow();
+    await run.processStream(ask('Again.'), config());
+
+    expect(batches).toHaveLength(2);
+    expect(provider.toolNames('main')).toEqual([
+      ['unlock'],
+      ['unlock'],
+      ['unlock'],
+    ]);
+  });
+
   it.each([
     { rebuilt: false, resumed: ['unlock', 'extra'] },
     { rebuilt: true, resumed: ['unlock'] },

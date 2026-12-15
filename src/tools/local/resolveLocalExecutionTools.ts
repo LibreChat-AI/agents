@@ -1,14 +1,14 @@
 import type * as t from '@/types';
 import {
-  createLocalBashProgrammaticToolCallingTool,
-  createLocalProgrammaticToolCallingTool,
-} from './LocalProgrammaticToolCalling';
-import {
   CLOUDFLARE_CODING_TOOL_NAMES,
   createCloudflareCodingToolBundle,
   createCloudflareCodingTools,
   createCloudflareExecutionTool,
 } from '@/tools/cloudflare';
+import {
+  createLocalBashProgrammaticToolCallingTool,
+  createLocalProgrammaticToolCallingTool,
+} from './LocalProgrammaticToolCalling';
 import {
   createLocalCodingToolBundle,
   createLocalCodingToolDefinitions,
@@ -200,6 +200,13 @@ function bindableToolName(tool: unknown): string | undefined {
   return typeof toolSpec?.name === 'string' ? toolSpec.name : undefined;
 }
 
+/** Every function name a bindable tool offers; a Google tool object can group several. */
+export function bindableToolNames(tool: unknown): string[] {
+  return (functionDeclarationsOf(tool) ?? [tool])
+    .map(bindableToolName)
+    .filter((name) => name != null);
+}
+
 /** The `functionDeclarations` of a Google tool object, if it is one. */
 function functionDeclarationsOf(tool: unknown): unknown[] | undefined {
   if (tool == null || typeof tool !== 'object') return undefined;
@@ -339,9 +346,10 @@ export function resolveLocalToolsForBinding(args: {
           cloudflareTool != null
       );
 
-    const resolvedTools = replacements.length === 0
-      ? args.tools
-      : mergeToolsByName(args.tools, replacements);
+    const resolvedTools =
+      replacements.length === 0
+        ? args.tools
+        : mergeToolsByName(args.tools, replacements);
     return filterToolsForDirectCaller(
       resolvedTools,
       args.toolRegistry,
@@ -376,9 +384,10 @@ export function resolveLocalToolsForBinding(args: {
     )
     .filter((localTool): localTool is t.GenericTool => localTool != null);
 
-  const resolvedTools = replacements.length === 0
-    ? args.tools
-    : mergeToolsByName(args.tools, replacements);
+  const resolvedTools =
+    replacements.length === 0
+      ? args.tools
+      : mergeToolsByName(args.tools, replacements);
   return filterToolsForDirectCaller(
     resolvedTools,
     args.toolRegistry,
@@ -615,21 +624,13 @@ export function resolveLocalExecutionTools(args: {
       for (const localTool of bundle.tools) {
         toolMap.set(localTool.name, localTool);
         localImplementationNames.add(localTool.name);
-        addDirectToolName(
-          directToolNames,
-          localTool.name,
-          args.toolRegistry
-        );
+        addDirectToolName(directToolNames, localTool.name, args.toolRegistry);
       }
     } else {
       for (const localTool of createLocalCodingTools(localConfig)) {
         toolMap.set(localTool.name, localTool);
         localImplementationNames.add(localTool.name);
-        addDirectToolName(
-          directToolNames,
-          localTool.name,
-          args.toolRegistry
-        );
+        addDirectToolName(directToolNames, localTool.name, args.toolRegistry);
       }
     }
   }

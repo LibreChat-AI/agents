@@ -44,6 +44,14 @@ import {
   resolveCallerCapabilityProjection,
 } from '@/tools/CallerCapabilities';
 import {
+  bindableToolNames,
+  isProgrammaticRunnerAutoBound,
+  isProgrammaticRunnerResolvedDirectly,
+  filterToolsByLocalAllowlist,
+  resolveLocalImplementationNames,
+  resolveLocalToolRegistry,
+} from '@/tools/local/resolveLocalExecutionTools';
+import {
   DEFAULT_RESERVE_RATIO,
   ORIGINAL_CONTENT_MAX_CHARS,
   clampCalibrationRatio,
@@ -53,13 +61,6 @@ import {
   isSyntheticProviderContextMessage,
   syncBudgetDerivedFields,
 } from '@/messages';
-import {
-  isProgrammaticRunnerAutoBound,
-  isProgrammaticRunnerResolvedDirectly,
-  filterToolsByLocalAllowlist,
-  resolveLocalImplementationNames,
-  resolveLocalToolRegistry,
-} from '@/tools/local/resolveLocalExecutionTools';
 import {
   ANTHROPIC_TOOL_TOKEN_MULTIPLIER,
   DEFAULT_TOOL_TOKEN_MULTIPLIER,
@@ -589,7 +590,7 @@ export class AgentContext {
   /** Set of tool names discovered via tool search (to be loaded) */
   discoveredToolNames: Set<string> = new Set();
   /** Definitions added by tool results during this run, in the order they arrived. */
-  private readonly toolAdditions = new Map<string, t.LCTool>();
+  private toolAdditions = new Map<string, t.LCTool>();
   /** The agent's own definitions and registry, restored when a new run starts. */
   private configuredTools?: Pick<
     AgentContext,
@@ -2969,27 +2970,36 @@ export class AgentContext {
     this.refreshToolBinding();
   }
 
+  /**
+   * Takes what a batch of tool calls adds to the run it was started in. A host may answer
+   * after that run has failed and the next one began; such a late answer adds nothing.
+   */
+  openToolAdditions(): (definitions: readonly t.LCTool[]) => void {
+    const run = this.toolAdditions;
+    return (definitions) => {
+      if (this.toolAdditions === run) this.addToolDefinitions(definitions);
+    };
+  }
+
   /** Definitions added during this run, by name. */
   getToolAdditions(): ReadonlyMap<string, t.LCTool> {
     return this.toolAdditions;
   }
 
   private clearToolAdditions(): void {
+    this.toolAdditions = new Map();
     if (this.configuredTools == null) return;
     this.toolDefinitions = this.configuredTools.toolDefinitions;
     this.toolRegistry = this.configuredTools.toolRegistry;
     this.configuredTools = undefined;
-    this.toolAdditions.clear();
   }
 
   /** Every name already bound to, or run in process for, this agent. */
   private getUsedToolNames(definitions: readonly t.LCTool[]): Set<string> {
     const names = new Set(definitions.map(({ name }) => name));
     for (const tools of [this.graphTools, this.tools]) {
-      for (const tool of tools ?? []) {
-        if ('name' in tool && typeof tool.name === 'string') {
-          names.add(tool.name);
-        }
+      for (const name of (tools ?? []).flatMap(bindableToolNames)) {
+        names.add(name);
       }
     }
     for (const name of resolveLocalImplementationNames(

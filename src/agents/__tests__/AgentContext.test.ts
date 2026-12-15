@@ -1749,6 +1749,25 @@ describe('AgentContext', () => {
       expect([...ctx.getToolAdditions().keys()]).toEqual(['extra']);
     });
 
+    it.each<[string, unknown]>([
+      ['OpenAI', { type: 'function', function: { name: 'taken' } }],
+      ['Bedrock', { toolSpec: { name: 'taken' } }],
+      [
+        'Google',
+        { functionDeclarations: [{ name: 'other' }, { name: 'taken' }] },
+      ],
+    ])('skips names taken by a tool in the %s shape', (_shape, tool) => {
+      const ctx = createBasicContext({
+        agentConfig: {
+          toolDefinitions: [definition('configured')],
+          tools: [tool] as t.GraphTools,
+        },
+      });
+      ctx.addToolDefinitions(['taken', 'extra'].map(definition));
+
+      expect([...ctx.getToolAdditions().keys()]).toEqual(['extra']);
+    });
+
     it('does nothing for an agent that is not event-driven', () => {
       const ctx = createBasicContext({
         agentConfig: { tools: [createMockTool('instance')] },
