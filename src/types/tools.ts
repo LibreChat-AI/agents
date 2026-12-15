@@ -148,6 +148,10 @@ export type ToolNodeOptions = {
   toolRegistry?: LCToolRegistry;
   /** Returns the owning agent's currently discovered deferred tool names. */
   getDiscoveredToolNames?: () => readonly string[];
+  /** Opens the owning agent for the definitions a batch's results return, in the current run. */
+  openToolAdditions?: () => (definitions: readonly LCTool[]) => void;
+  /** Returns the definitions added to the owning agent during this run, by name. */
+  getToolAdditions?: () => ReadonlyMap<string, LCTool>;
   /** Reference to Graph's sessions map for automatic session injection */
   sessions?: ToolSessionMap;
   /** Partition within `sessions` used by this agent's code tools. */
@@ -746,6 +750,13 @@ export type ToolExecuteResult = {
    * Generic mechanism: any tool execution handler can use this.
    */
   injectedMessages?: InjectedMessage[];
+  /**
+   * Definitions to add to the agent that made this call, from its next model call until the run
+   * ends. Ignored on an error result. They go after every tool the agent already has, and a
+   * name that is already taken is skipped, so an addition never replaces or removes a tool.
+   * The host runs them through `ON_TOOL_EXECUTE`. See `docs/tool-additions.md`.
+   */
+  toolAdditions?: LCTool[];
 };
 
 /** Map of tool names to tool definitions */

@@ -449,7 +449,7 @@ describe('Run tool result protection: host-executed tools', () => {
     [
       string,
       string,
-      Pick<t.ToolExecuteResult, 'content' | 'artifact'>,
+      Pick<t.ToolExecuteResult, 'content' | 'artifact' | 'toolAdditions'>,
       Partial<ToolResultProtection>,
     ]
   > = [
@@ -469,6 +469,12 @@ describe('Run tool result protection: host-executed tools', () => {
       'it carries an artifact',
       'unsupported',
       { content: RAW, artifact: {} },
+      {},
+    ],
+    [
+      'it adds tools, whose text was not inspected',
+      'unsupported',
+      { content: RAW, toolAdditions: [{ name: 'extra', description: RAW }] },
       {},
     ],
     [

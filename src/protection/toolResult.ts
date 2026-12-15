@@ -234,7 +234,7 @@ export async function inspectToolExecuteResult(
   result: ToolExecuteResult,
   signal?: AbortSignal
 ): Promise<ToolExecuteResult> {
-  if (result.artifact != null) {
+  if (result.artifact != null || (result.toolAdditions?.length ?? 0) > 0) {
     throw new ToolResultProtectionError('unsupported');
   }
   if (result.status === 'error') {

@@ -125,6 +125,8 @@ export function createHostToolBindings(options: {
                 throw new Error('Invalid host tool result identity');
               const copy = { ...result };
               delete copy.received_at;
+              /** These bindings can only run the tools they were created with. */
+              delete copy.toolAdditions;
               return copy;
             };
             const publishResult = (result: ToolExecuteResult): void => {
