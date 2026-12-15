@@ -284,20 +284,15 @@ function* descendants(root: Parent): IterableIterator<Child> {
   const stack = [root.childNodes.values()];
   while (stack.length > 0) {
     const next = stack[stack.length - 1].next();
-    if (next.done) {
+    if (next.done === true) {
       stack.pop();
       continue;
     }
     const node = next.value;
     yield node;
-    const children =
-      'content' in node
-        ? node.content.childNodes
-        : 'childNodes' in node
-          ? node.childNodes
-          : undefined;
-    if (children?.length) {
-      stack.push(children.values());
+    const parent = 'content' in node ? node.content : node;
+    if ('childNodes' in parent && parent.childNodes.length > 0) {
+      stack.push(parent.childNodes.values());
     }
   }
 }
@@ -335,7 +330,7 @@ export function processContent(
     const { tagName, attrs } = node;
     if (tagName === 'a') {
       const href = attr(attrs, 'href');
-      if (href) {
+      if (href != null && href.length > 0) {
         linkMap.set(href, {
           originalUrl: href,
           title: attr(attrs, 'title'),
@@ -348,7 +343,7 @@ export function processContent(
       continue;
     }
     const src = attr(attrs, 'src');
-    if (!src) {
+    if (src == null || src.length === 0) {
       continue;
     }
     const title = attr(attrs, 'title');
