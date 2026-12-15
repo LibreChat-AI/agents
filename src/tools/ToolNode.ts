@@ -992,6 +992,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private localImplementationNames = new Set<string>();
   /** Reads deferred-tool discovery state from the owning agent context. */
   private getDiscoveredToolNames?: () => readonly string[];
+  /** Hands definitions a tool result returned to the owning agent context. */
+  private addToolDefinitions?: (definitions: readonly t.LCTool[]) => void;
+  /** Reads the definitions added during this run from the owning agent context. */
+  private getToolAdditions?: () => ReadonlyMap<string, t.LCTool>;
   /** Reference to Graph's sessions map for automatic session injection */
   private sessions?: t.ToolSessionMap;
   /** Partition within `sessions` owned by this agent's execution profile. */
@@ -1104,6 +1108,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     toolRegistry,
     toolDefinitions,
     getDiscoveredToolNames,
+    addToolDefinitions,
+    getToolAdditions,
     sessions,
     codeSessionKey,
     eventDrivenMode,
@@ -1399,6 +1405,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     });
     this.toolDefinitions = toolDefinitions;
     this.getDiscoveredToolNames = getDiscoveredToolNames;
+    this.addToolDefinitions = addToolDefinitions;
+    this.getToolAdditions = getToolAdditions;
     this.sessions = sessions;
     this.codeSessionKey = codeSessionKey ?? Constants.EXECUTE_CODE;
     this.eventDrivenMode = eventDrivenMode ?? false;
@@ -1658,10 +1666,23 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     return resolveCallerCapabilityProjection(
       mergeCallerCapabilityDefinitions(
         this.toolDefinitions?.values(),
-        this.toolRegistry?.values()
+        this.getRunToolRegistry()?.values()
       ),
       (toolDef) => isToolDefinitionActive(toolDef, discoveredToolNames)
     );
+  }
+
+  /** The configured registry plus definitions added during this run. */
+  private getRunToolRegistry(): t.LCToolRegistry | undefined {
+    const additions = this.getToolAdditions?.();
+    if (additions == null || additions.size === 0) {
+      return this.toolRegistry;
+    }
+    const registry: t.LCToolRegistry = new Map(this.toolRegistry);
+    for (const [name, definition] of additions) {
+      if (!registry.has(name)) registry.set(name, definition);
+    }
+    return registry;
   }
 
   private getToolParameterSchema(
@@ -1669,7 +1690,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   ): t.JsonSchemaType | undefined {
     return (
       this.toolDefinitions?.get(toolName)?.parameters ??
-      this.toolRegistry?.get(toolName)?.parameters
+      this.toolRegistry?.get(toolName)?.parameters ??
+      this.getToolAdditions?.().get(toolName)?.parameters
     );
   }
 
@@ -2166,7 +2188,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       } else if (call.name === Constants.TOOL_SEARCH) {
         invokeParams = {
           ...invokeParams,
-          toolRegistry: this.toolRegistry,
+          toolRegistry: this.getRunToolRegistry(),
         };
       }
 
@@ -4991,7 +5013,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         executionBaselineByRequestId
       );
 
+      const toolAdditions: t.LCTool[] = [];
       for (const result of results) {
+        if (result.status !== 'error' && result.toolAdditions != null) {
+          toolAdditions.push(...result.toolAdditions);
+        }
         if (result.injectedMessages && result.injectedMessages.length > 0) {
           try {
             injected.push(...convertInjectedMessages(result.injectedMessages));
@@ -5192,6 +5218,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         });
 
         messageByCallId.set(result.toolCallId, toolMessage);
+      }
+      if (toolAdditions.length > 0) {
+        this.addToolDefinitions?.(toolAdditions);
       }
     }
 
@@ -5487,8 +5516,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     if (instanceProp != null) {
       return !isIntentLabelProperty(instanceProp);
     }
-    const defProp =
-      this.toolRegistry?.get(name)?.parameters?.properties?.[INTENT_ARG];
+    const definition =
+      this.toolRegistry?.get(name) ?? this.getToolAdditions?.().get(name);
+    const defProp = definition?.parameters?.properties?.[INTENT_ARG];
     if (defProp != null) {
       return !isIntentLabelProperty(defProp);
     }

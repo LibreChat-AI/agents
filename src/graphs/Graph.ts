@@ -118,6 +118,12 @@ import {
   RUN_BREAKER_SCOPE_CONFIG_KEY,
 } from '@/llm/streamLimits';
 import {
+  getBlindRecoveryBudget,
+  translateRecoveryBudget,
+  planContextOverflowRecovery,
+  planFormattingOverflowRecovery,
+} from '@/llm/contextOverflowRecovery';
+import {
   DEFAULT_SUBAGENT_DESCRIPTION,
   SubagentExecutor,
   isGraphSubagentConfig,
@@ -130,12 +136,6 @@ import {
   isLangfuseCallbackHandler,
 } from '@/langfuse';
 import {
-  getBlindRecoveryBudget,
-  translateRecoveryBudget,
-  planContextOverflowRecovery,
-  planFormattingOverflowRecovery,
-} from '@/llm/contextOverflowRecovery';
-import {
   attemptInvoke,
   tryFallbackProviders,
   getFallbackErrorContext,
@@ -146,6 +146,11 @@ import {
   resolveLangfuseConfig,
   resolveToolOutputTracingConfig,
 } from '@/langfuseConfig';
+import {
+  isThinkingEnabled,
+  resolveClientOptionsModel,
+  getConfiguredCompletionTokens,
+} from '@/llm/request';
 import {
   ProviderTextProtectionError,
   validateProviderTextProtection,
@@ -199,11 +204,6 @@ import {
   createRemoveAllMessage,
   messagesStateReducer,
 } from '@/messages/reducer';
-import {
-  isThinkingEnabled,
-  resolveClientOptionsModel,
-  getConfiguredCompletionTokens,
-} from '@/llm/request';
 import { handleNativeSearchCitations, handleToolCalls } from '@/tools/handlers';
 import { createToolHistoryPreparation } from '@/messages/toolHistoryProjection';
 import { ToolNode as CustomToolNode, toolsCondition } from '@/tools/ToolNode';
@@ -218,6 +218,7 @@ import { createCloudflareCodingToolBundle } from '@/tools/cloudflare';
 import { calculateMaxToolCallInputChars } from '@/utils/truncation';
 import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
 import { providerRequiresStrictAlternation } from '@/llm/providers';
+import { stripSignedReasoning } from '@/llm/bedrock/reasoningRetry';
 import { buildSubagentToolParams } from '@/tools/SubagentTool';
 import { initializeLangfuseTracing } from '@/instrumentation';
 import { isRunStepResumeState } from '@/tools/runStepResume';
@@ -228,7 +229,6 @@ import { createSchemaOnlyTools } from '@/tools/schema';
 import { AgentContext } from '@/agents/AgentContext';
 import { createFakeStreamingLLM } from '@/llm/fake';
 import { handoffStateAnnotation } from './handoff';
-import { stripSignedReasoning } from '@/llm/bedrock/reasoningRetry';
 import { resolveMaxSeals } from '@/llm/preempt';
 import { initializeModel } from '@/llm/init';
 import { HandlerRegistry } from '@/events';
@@ -2738,7 +2738,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     const handler = this.handlerRegistry?.getHandler(
       GraphEvents.ON_PROVIDER_OUTPUT_ITEMS
     );
-    const toolCalls = handler != null ? sliceResponsesToolRound(message) : undefined;
+    const toolCalls =
+      handler != null ? sliceResponsesToolRound(message) : undefined;
     if (handler == null || toolCalls == null) {
       return;
     }
@@ -3222,6 +3223,12 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         toolRegistry: agentContext?.toolRegistry,
         getDiscoveredToolNames: (): readonly string[] =>
           agentContext?.getDiscoveredTools() ?? [],
+        ...(agentContext != null && {
+          addToolDefinitions: (definitions: readonly t.LCTool[]): void =>
+            agentContext.addToolDefinitions(definitions),
+          getToolAdditions: (): ReadonlyMap<string, t.LCTool> =>
+            agentContext.getToolAdditions(),
+        }),
         hookRegistry: this.hookRegistry,
         humanInTheLoop: this.humanInTheLoop,
         eagerEventToolExecution: this.eagerEventToolExecution,
@@ -3489,17 +3496,24 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     provider: t.ProviderName = agentContext.provider,
     clientOptions: t.ClientOptions | undefined = agentContext.clientOptions
   ): t.GraphTools | undefined {
-    const tools = resolveLocalToolsForBinding({
-      tools: agentContext.getToolsForBinding(),
-      toolExecution: this.toolExecution,
-      toolRegistry: agentContext.toolRegistry,
-      discoveredToolNames: new Set(agentContext.getDiscoveredTools()),
-    });
+    const tools = agentContext.orderToolAdditionsLast(
+      resolveLocalToolsForBinding({
+        tools: agentContext.getToolsForBinding(),
+        toolExecution: this.toolExecution,
+        toolRegistry: agentContext.toolRegistry,
+        discoveredToolNames: new Set(agentContext.getDiscoveredTools()),
+      })
+    );
+    const isDeferred = makeIsDeferred(
+      agentContext.getEffectiveToolDefinitions()
+    );
+    const additions = agentContext.getToolAdditions();
     return prepareToolsForPromptCache({
       provider,
       clientOptions,
       tools,
-      isDeferred: makeIsDeferred(agentContext.getEffectiveToolDefinitions()),
+      /** Tools added mid-run stay behind the cache marker, like discovered deferred ones. */
+      isDeferred: (name) => additions.has(name) || isDeferred(name),
     });
   }
 
