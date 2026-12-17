@@ -7,8 +7,8 @@ import { mkdir, realpath, rm, writeFile } from 'fs/promises';
 import type { ChildProcess } from 'child_process';
 import type { WorkspaceFS } from './workspaceFS';
 import type * as t from '@/types';
+import { nodeWorkspaceFS, realpathOfPathOrAncestor } from './workspaceFS';
 import { runBashAstChecks, bashAstFindingsToErrors } from './bashAst';
-import { nodeWorkspaceFS } from './workspaceFS';
 
 const DEFAULT_TIMEOUT_MS = 60000;
 const DEFAULT_MAX_OUTPUT_CHARS = 200000;
@@ -1392,41 +1392,6 @@ async function realpathOrSelf(
 }
 
 /**
- * Resolves the realpath of `absolutePath`, falling back to the nearest
- * existing ancestor when the target itself does not yet exist (so the
- * containment check still works for `write_file` to a brand-new path).
- *
- * Codex P2 #38: takes the realpath impl as a parameter so callers
- * can route through `WorkspaceFS.realpath` when a custom engine is
- * configured. Pre-fix, host `fs/promises.realpath` would fail on a
- * remote/in-memory FS path and silently fall back to lexical
- * containment, leaving the symlink-escape clamp ineffective on
- * non-default engines.
- */
-async function realpathOfPathOrAncestor(
-  absolutePath: string,
-  realpathImpl: RealpathFn = realpath
-): Promise<string> {
-  let current = absolutePath;
-  let suffix = '';
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-  while (true) {
-    try {
-      const real = await realpathImpl(current);
-      return suffix === '' ? real : resolve(real, suffix);
-    } catch {
-      const parent = resolve(current, '..');
-      if (parent === current) {
-        return absolutePath;
-      }
-      const base = current.slice(parent.length + 1);
-      suffix = suffix === '' ? base : `${base}/${suffix}`;
-      current = parent;
-    }
-  }
-}
-
-/**
  * Resolves a workspace path AND follows any symlinks before checking
  * containment, so a symlink inside the workspace pointing outside is
  * rejected even though the lexical path looks safe. Handles paths that
@@ -1449,12 +1414,13 @@ export async function resolveWorkspacePathSafe(
   // the host-fs path gets. Codex P2 #38: pre-fix the host realpath
   // would fail on a non-default FS path and silently fall back to
   // lexical containment, leaving the clamp ineffective.
-  const fsRealpath: RealpathFn = (p) => getWorkspaceFS(config).realpath(p);
+  const fs = getWorkspaceFS(config);
+  const fsRealpath: RealpathFn = (p) => fs.realpath(p);
   const realRoots = await Promise.all(
     roots.map((r) => realpathOrSelf(r, fsRealpath))
   );
-  const realPath = await realpathOfPathOrAncestor(lexical, fsRealpath);
-  if (isInsideAnyRoot(realPath, realRoots)) {
+  const realPath = await realpathOfPathOrAncestor(lexical, fs);
+  if (realPath != null && isInsideAnyRoot(realPath, realRoots)) {
     return lexical;
   }
   throw new Error(
