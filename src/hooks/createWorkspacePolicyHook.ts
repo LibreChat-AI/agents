@@ -56,6 +56,10 @@ import type {
   PreToolUseHookOutput,
   ToolDecision,
 } from './types';
+import {
+  nodeWorkspaceFS,
+  realpathOfPathOrAncestor,
+} from '@/tools/local/workspaceFS';
 import { Constants } from '@/common';
 
 /**
@@ -214,32 +218,12 @@ async function realpathOrSelf(absolutePath: string): Promise<string> {
   }
 }
 
-async function realpathOfPathOrAncestor(absolutePath: string): Promise<string> {
-  let current = absolutePath;
-  let suffix = '';
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-  while (true) {
-    try {
-      const real = await realpath(current);
-      return suffix === '' ? real : resolve(real, suffix);
-    } catch {
-      const parent = resolve(current, '..');
-      if (parent === current) {
-        return absolutePath;
-      }
-      const base = current.slice(parent.length + 1);
-      suffix = suffix === '' ? base : `${base}/${suffix}`;
-      current = parent;
-    }
-  }
-}
-
 async function isInsideAnyRootRealpath(
   absolutePath: string,
   realRoots: readonly string[]
 ): Promise<boolean> {
-  const real = await realpathOfPathOrAncestor(absolutePath);
-  return isInsideAnyRoot(real, [...realRoots]);
+  const real = await realpathOfPathOrAncestor(absolutePath, nodeWorkspaceFS);
+  return real != null && isInsideAnyRoot(real, [...realRoots]);
 }
 
 function formatReason(

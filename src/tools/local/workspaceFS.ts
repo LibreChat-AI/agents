@@ -19,7 +19,9 @@
  * `fs/promises`.
  */
 
+import { basename, dirname, resolve } from 'path';
 import {
+  lstat as fsLstat,
   mkdir as fsMkdir,
   open as fsOpen,
   readdir as fsReaddir,
@@ -82,9 +84,40 @@ export interface WorkspaceFS {
   readdir(path: string): Promise<string[]>;
   mkdir(path: string, options?: MakeDirectoryOptions): Promise<void>;
   realpath(path: string): Promise<string>;
+  /** Distinguishes an absent path from a link whose target does not exist. */
+  lstat?(path: string): Promise<Stats>;
   unlink(path: string): Promise<void>;
   /** Open a file for low-level read access (used by binary detection). */
   open(path: string, flags: 'r'): Promise<FileHandle>;
+}
+
+/** Resolve the existing path prefix. A dangling link is not a missing component. */
+export async function realpathOfPathOrAncestor(
+  path: string,
+  fs: Pick<WorkspaceFS, 'realpath' | 'lstat'>
+): Promise<string | null> {
+  let current = path;
+  let suffix = '';
+  for (;;) {
+    try {
+      const real = await fs.realpath(current);
+      return suffix === '' ? real : resolve(real, suffix);
+    } catch {
+      if (fs.lstat != null) {
+        try {
+          await fs.lstat(current);
+          return null;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+        }
+      }
+      const parent = dirname(current);
+      if (parent === current) return fs.lstat == null ? path : null;
+      const part = basename(current);
+      suffix = suffix === '' ? part : `${part}/${suffix}`;
+      current = parent;
+    }
+  }
 }
 
 /**
@@ -110,6 +143,7 @@ export const nodeWorkspaceFS = Object.freeze<WorkspaceFS>({
     await fsMkdir(path, options);
   },
   realpath: (path) => fsRealpath(path),
+  lstat: (path) => fsLstat(path),
   unlink: (path) => fsUnlink(path),
   open: (path, flags) => fsOpen(path, flags),
 });
