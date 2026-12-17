@@ -76,6 +76,7 @@ import { createResponsesToolArgumentConverter } from './responseToolArguments';
 import { isReasoningModel, _convertMessagesToOpenAIParams } from './utils';
 import { smoothStream, resolveStreamDelay } from '@/llm/stream/smoother';
 import { INTENT_ARG, isIntentLabelProperty } from '@/tools/intentArg';
+import { responsesSummaryText } from '@/messages/reasoningTypes';
 import { dropRepeatedScalarMetadata } from './streamMetadata';
 
 // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
@@ -892,6 +893,7 @@ function isResponsesReplayOutputItem(item: unknown): boolean {
 }
 
 type ResponsesReasoningSlot = {
+  summary?: t.ChatOpenAIReasoningSummary['summary'];
   encrypted_content?: string;
   id?: string;
   status?: string;
@@ -1287,6 +1289,8 @@ async function* convertLibreChatResponsesStream(
   const seenReplayPositions = new Set<string>();
   const responsesTextBlockIndices = new Map<string, number>();
   const convertResponseEvent = createResponsesToolArgumentConverter();
+  let previousItem: string | undefined;
+  let previousIndex: number | undefined;
   try {
     for await (const event of stream) {
       options.signal?.throwIfAborted();
@@ -1302,6 +1306,31 @@ async function* convertLibreChatResponsesStream(
         continue;
       }
       const chunk = makeResponsesReplayAggregationSafe(convertedChunk);
+      const reasoning = getResponsesReasoningSlot(
+        chunk.message.additional_kwargs.reasoning
+      );
+      const item =
+        reasoning?.id ?? ('item_id' in event ? event.item_id : undefined);
+      if (item != null && reasoning?.summary != null) {
+        let text = '';
+        for (const part of reasoning.summary) {
+          if (typeof part.text !== 'string' || part.text === '') continue;
+          const newItem = previousItem != null && item !== previousItem;
+          const newIndex =
+            previousIndex != null &&
+            part.index != null &&
+            previousIndex !== part.index;
+          if (newItem || newIndex) text += '\n\n';
+          if (newItem || part.index != null) previousIndex = part.index;
+          previousItem = item;
+          text += part.text;
+        }
+        if (text !== '') {
+          Object.defineProperty(chunk.message, responsesSummaryText, {
+            value: text,
+          });
+        }
+      }
       remapResponsesTextBlockIndex(chunk, event, responsesTextBlockIndices);
       attachResponsesReplayPosition(chunk, event, seenReplayPositions);
       attachCacheWriteUsage(chunk.message);
