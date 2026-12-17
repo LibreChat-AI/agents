@@ -7,6 +7,7 @@ import {
   compactToolResultContent,
   getToolResultCharLength,
   shrinkToolResultContent,
+  toTextBlocks,
   cloneToolMessageWithContent,
   serializeStructuredValueBounded,
 } from '@/utils/toolContent';
@@ -70,14 +71,23 @@ export function boundToolResultContent(
   destination: ToolFileDestination
 ): CompactToolContentResult {
   if (readsToolFiles(content, destination)) {
-    return compactToolResultContent(content, maxChars);
+    /** Only Responses knows `input_text`; Anthropic refuses a request with it. */
+    const readable =
+      destination === 'documents' ? toTextBlocks(content) : content;
+    const bounded = compactToolResultContent(readable, maxChars);
+    return readable === content ? bounded : { ...bounded, changed: true };
+  }
+  if (
+    !hasInputFile(content) ||
+    getToolResultCharLength(content) <= maxChars
+  ) {
+    return compactToolContent(content, maxChars);
   }
   /** Here an `input_file` becomes text, which must never hold half a file. */
-  const whole =
-    hasInputFile(content) && getToolResultCharLength(content) > maxChars
-      ? shrinkToolResultContent(content, maxChars).content
-      : content;
-  return compactToolContent(whole, maxChars);
+  const shrunk = shrinkToolResultContent(content, maxChars, {
+    chars: maxChars,
+  });
+  return { ...compactToolContent(shrunk.content, maxChars), changed: true };
 }
 
 /**
@@ -171,6 +181,10 @@ function toResponsesPart(block: ToolBlock, maxChars: number): ToolBlock {
     typeof block.text === 'string'
   ) {
     return { type: 'input_text', text: block.text };
+  }
+  /** A request is projected again by its client. */
+  if (block.type === 'input_image' && typeof block.image_url === 'string') {
+    return block;
   }
   const image = getToolContentImageUrl(block);
   if (image != null) {

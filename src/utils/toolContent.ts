@@ -2851,6 +2851,15 @@ function toTextBlock(block: ToolContentBlock): ToolContentBlock {
     : block;
 }
 
+/** Turns Responses text parts into text blocks, keeping identity without any. */
+export function toTextBlocks(content: unknown): unknown {
+  if (!Array.isArray(content)) {
+    return content;
+  }
+  const blocks = content.map(toTextBlock);
+  return blocks.some((block, i) => block !== content[i]) ? blocks : content;
+}
+
 /**
  * Bounds a tool result whose files are counted apart from its text. Files stay
  * whole and in place up to `fileChars`; each one past it leaves a note.
@@ -2924,9 +2933,15 @@ export function compactToolResultContent(
       text: `[${notes - MAX_OMITTED_FILE_NOTES} more files left out]`,
     });
   }
-  return changed
-    ? { content: compacted, changed: true, originalChars }
-    : { content: source, changed: false, originalChars };
+  if (!changed) {
+    return { content: source, changed: false, originalChars };
+  }
+  /** Without a file left, every provider reads the result as ordinary text. */
+  return {
+    content: notes === files.size ? compacted.map(toTextBlock) : compacted,
+    changed: true,
+    originalChars,
+  };
 }
 
 /** The size of a tool result, however large its files are. */
@@ -2950,7 +2965,8 @@ export function getToolResultCharLength(content: unknown): number {
  */
 export function shrinkToolResultContent(
   content: unknown,
-  maxChars: number
+  maxChars: number,
+  limit: FileLimit = 'context'
 ): CompactToolContentResult {
   const files = readToolFiles(content);
   if (files == null || !Array.isArray(content)) {
@@ -2968,7 +2984,7 @@ export function shrinkToolResultContent(
     content,
     maxChars - half,
     fileChars,
-    'context'
+    limit
   );
 }
 

@@ -150,6 +150,23 @@ describe('OpenAI Responses', () => {
     ]);
   });
 
+  it('gets an image beside a file as an image', async () => {
+    const url = 'data:image/png;base64,iVBORw0KGgo=';
+    const { input } = await send(
+      Providers.OPENAI,
+      reload([{ type: 'image_url', image_url: { url } }, inputFile('a.pdf')]),
+      true
+    );
+    expect(input).toContainEqual(
+      expect.objectContaining({
+        output: [
+          { type: 'input_image', image_url: url, detail: 'auto' },
+          inputFile('a.pdf'),
+        ],
+      })
+    );
+  });
+
   it('gets a note, and no base64, for a file over the limit', async () => {
     const big = inputFile('big.pdf', MAX_TOOL_RESULT_FILE_CHARS + 4);
     const body = await send(Providers.OPENAI, history([big]), true);
@@ -174,6 +191,51 @@ describe('other providers', () => {
     );
     expect(JSON.stringify(messages)).toContain(pdfData(800_000));
     expect(JSON.stringify(messages)).toContain('"type":"document"');
+  });
+
+  it('sends Anthropic Responses text beside a shared PDF as text', async () => {
+    const { messages } = await send(
+      Providers.ANTHROPIC,
+      reload([part('before'), sharedFile('a.pdf'), part('after')])
+    );
+    expect(messages).toContainEqual(
+      expect.objectContaining({
+        content: [
+          expect.objectContaining({
+            type: 'tool_result',
+            content: [
+              expect.objectContaining(text('before')),
+              expect.objectContaining({ type: 'document' }),
+              expect.objectContaining(text('after')),
+            ],
+          }),
+        ],
+      })
+    );
+  });
+
+  it('leaves only the note of a result that was one large input_file', async () => {
+    const build = (): BaseMessage[] => reload([inputFile('a.pdf', 800_000)]);
+    for (const provider of [Providers.ANTHROPIC, Providers.OPENAI] as const) {
+      const body = JSON.stringify(await send(provider, build()));
+      expect(body).toContain('[File \\"a.pdf\\" left out: 0.6 MB');
+      expect(body).not.toContain('AAAA');
+    }
+  });
+
+  it('sends Anthropic the text around a file over the limit', async () => {
+    const body = JSON.stringify(
+      await send(
+        Providers.ANTHROPIC,
+        reload([
+          part('before'),
+          inputFile('big.pdf', MAX_TOOL_RESULT_FILE_CHARS + 4),
+        ])
+      )
+    );
+    expect(body).toContain('before');
+    expect(body).toContain('[File \\"big.pdf\\" left out: 3.76 MB');
+    expect(body).not.toContain('AAAA');
   });
 
   it('sends Anthropic an input_file as JSON text, also after a reload', async () => {
@@ -201,9 +263,12 @@ describe('other providers', () => {
         messages: reload([part('before'), inputFile('a.pdf', 800_000)]),
         provider,
       }).messages.slice(-1);
-      expect(message.content).toContain('before');
-      expect(message.content).toContain('[File \\"a.pdf\\" left out: 0.6 MB');
-      expect(message.content).not.toContain('AAAA');
+      const sent = JSON.stringify(message.content);
+      expect(sent).toContain('before');
+      expect(sent).toContain(
+        '[File \\"a.pdf\\" left out: 0.6 MB, the limit here is 0.3 MB]'
+      );
+      expect(sent).not.toContain('AAAA');
     }
   );
 
@@ -333,7 +398,7 @@ describe('context', () => {
       config: { enabled: true },
     });
     expect(messages[2].content).toEqual([
-      part('before'),
+      text('before'),
       text('[File "a.pdf" left out: 3 MB, no room left in the context]'),
     ]);
   });

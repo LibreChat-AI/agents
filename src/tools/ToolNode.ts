@@ -2271,7 +2271,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         const originalContent = toolMsg.content;
         /** Only the request knows whether its provider reads an `input_file`. */
         const compacted = hasInputFile(originalContent)
-          ? shrinkToolResultContent(originalContent, this.maxToolResultChars)
+          ? shrinkToolResultContent(originalContent, this.maxToolResultChars, {
+            chars: this.maxToolResultChars,
+          })
           : compactToolContent(originalContent, this.maxToolResultChars);
         if (compacted.changed) {
           toolMsg.content = compacted.content;
