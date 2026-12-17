@@ -19,14 +19,15 @@ import type { ContextPruningConfig } from '@/types/graph';
 import type { TokenCounter } from '@/types/run';
 import {
   cloneToolMessageWithContent,
-  compactToolContent,
   getToolContentCharLength,
   isAtomicToolContentBlock,
   isComputerCallOutputMessage,
   serializeToolContentBounded,
+  shrinkToolResultContent,
 } from '@/utils/toolContent';
 import { resolveContextPruningSettings } from './contextPruningSettings';
 import { sliceWithoutSplittingSurrogates } from '@/utils/truncation';
+import { readToolFiles } from '@/utils/toolFile';
 
 /**
  * Applies head+tail soft-trim to tool result content.
@@ -159,10 +160,14 @@ export function applyContextPruning(params: {
 
     if (
       Array.isArray(content) &&
-      content.some(isAtomicToolContentBlock) &&
+      (content.some(isAtomicToolContentBlock) ||
+        readToolFiles(content) != null) &&
       ageRatio >= settings.softTrimRatio
     ) {
-      const compacted = compactToolContent(content, settings.softTrim.maxChars);
+      const compacted = shrinkToolResultContent(
+        content,
+        settings.softTrim.maxChars
+      );
       if (compacted.changed) {
         const cloned = cloneToolMessageWithContent(
           message as ToolMessage,

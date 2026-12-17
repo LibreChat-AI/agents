@@ -42,13 +42,14 @@ import {
   setProviderMessageProvenance,
   stampSyntheticProviderMessage,
 } from './provenance';
-import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
 import {
   HARD_MAX_TOOL_RESULT_CHARS,
   HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
 } from '@/utils/truncation';
+import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
 import { isReasoningContentBlock } from './reasoningTypes';
 import { stripAnthropicCacheControl } from './cache';
+import { toResponsesToolOutput } from './toolFiles';
 import { ContentTypes, Providers } from '@/common';
 import { toLangChainContent } from './langchain';
 
@@ -2278,14 +2279,18 @@ function projectOpenAIToolMessageContentInternal(
     ) {
       continue;
     }
+    const fileOutput = nativeResponsesProjection
+      ? toResponsesToolOutput(message.content, maxChars)
+      : undefined;
     projected ??= [...messages];
     projected[i] = cloneToolMessageWithContent(
       message,
-      projectStructuredOpenAIToolContent(
-        message.content,
-        maxChars,
-        cacheControlledTextProjection
-      )
+      fileOutput ??
+        projectStructuredOpenAIToolContent(
+          message.content,
+          maxChars,
+          cacheControlledTextProjection
+        )
     );
   }
   if (pendingComputerCallIds.length > 0) {

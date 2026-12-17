@@ -38,6 +38,10 @@ import {
   isImageContentBlock,
   toOmittedImageBlock,
 } from '@/messages/vision';
+import {
+  projectToolFiles,
+  resolveToolFileDestination,
+} from '@/messages/toolFiles';
 import { createToolHistoryPreparation } from '@/messages/toolHistoryProjection';
 import { flattenLegacyContent, isLegacyConvertible } from '@/messages/content';
 import { isAnthropicLike, isGoogleLike, isOpenAILike } from '@/utils/llm';
@@ -659,10 +663,17 @@ function projectMessagesForProviderMode(
 ): BaseMessage[] {
   const providerFamily = getProviderFamily(provider);
   const nativeOpenAIResponses = projectionMode === 'openai-responses';
+  const bedrock =
+    provider === Providers.BEDROCK || providerFamily === 'bedrock';
+  const settledMessages = projectToolFiles(
+    messages,
+    resolveToolFileDestination(provider, nativeOpenAIResponses),
+    bedrock ? undefined : maxToolResultChars
+  );
   /** Images go before tool results are serialized, so none lands in them as base64 text. */
   const providerInputMessages = projectAttachmentsForProvider(
     projectToolStreamContentForProvider(
-      messages,
+      settledMessages,
       nativeOpenAIResponses ? 'native' : 'fallback',
       maxToolResultChars,
       toolHistory
@@ -706,7 +717,7 @@ function projectMessagesForProviderMode(
       )
     );
   }
-  if (provider === Providers.BEDROCK || providerFamily === 'bedrock') {
+  if (bedrock) {
     return stripAnthropicCacheControl(
       projectComputerCallOutputsToText(
         projectCacheControlledToolOutputsToText(

@@ -70,14 +70,6 @@ import {
   getToolReplayResumeStatus,
 } from '@/tools/toolBatchReplay';
 import {
-  type CallerCapabilityProjection,
-  createCallerCapabilityProjectionSnapshot,
-  isToolDefinitionActive,
-  isProgrammaticControlTool,
-  mergeCallerCapabilityDefinitions,
-  resolveCallerCapabilityProjection,
-} from '@/tools/CallerCapabilities';
-import {
   cloneToolMessageWithContent,
   compactToolContent,
   hasComputerCallOutputMarker,
@@ -85,7 +77,16 @@ import {
   isComputerCallOutputMessage,
   serializeStructuredValueBounded,
   serializeToolContentBounded,
+  shrinkToolResultContent,
 } from '@/utils/toolContent';
+import {
+  type CallerCapabilityProjection,
+  createCallerCapabilityProjectionSnapshot,
+  isToolDefinitionActive,
+  isProgrammaticControlTool,
+  mergeCallerCapabilityDefinitions,
+  resolveCallerCapabilityProjection,
+} from '@/tools/CallerCapabilities';
 import {
   attachSubagentResumeManifest,
   SUBAGENT_RESUME_MANIFEST_CONFIG_KEY,
@@ -155,6 +156,7 @@ import { ProviderTextProtectionError } from '@/protection/providerText';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { attachRunStepResumeState } from '@/tools/runStepResume';
 import { isBackgroundDenyMode } from '@/types/hitl';
+import { hasInputFile } from '@/utils/toolFile';
 import { isPauseTurn } from '@/llm/truncation';
 
 function stripToolApprovalReviewConfig(
@@ -2267,10 +2269,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           return toolMsg;
         }
         const originalContent = toolMsg.content;
-        const compacted = compactToolContent(
-          originalContent,
-          this.maxToolResultChars
-        );
+        /** Only the request knows whether its provider reads an `input_file`. */
+        const compacted = hasInputFile(originalContent)
+          ? shrinkToolResultContent(originalContent, this.maxToolResultChars)
+          : compactToolContent(originalContent, this.maxToolResultChars);
         if (compacted.changed) {
           toolMsg.content = compacted.content;
         }

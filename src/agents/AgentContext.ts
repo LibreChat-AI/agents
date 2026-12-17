@@ -80,6 +80,7 @@ import { normalizeToPythonIdentifier } from '@/tools/ProgrammaticToolCalling';
 import { createExactTokenCountCache } from '@/llm/contextPressureMeter';
 import { omitImageBlocks, omitArtifactImages } from '@/messages/vision';
 import { markProviderTextInput } from '@/protection/providerTextInput';
+import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { buildSummaryCarrierText } from '@/summarization/shared';
 import { createSchemaOnlyTools } from '@/tools/schema';
 import { apportionTokenCounts } from '@/utils/tokens';
@@ -2815,6 +2816,11 @@ export class AgentContext {
       calibrationRatio,
     } = prune({
       messages: projected,
+      toolFiles: resolveServingToolFiles({
+        messages: projected,
+        provider: this.provider,
+        clientOptions: this.clientOptions,
+      }),
       usageMetadata: undefined,
       lastCallUsage: undefined,
       totalTokensFresh: false,

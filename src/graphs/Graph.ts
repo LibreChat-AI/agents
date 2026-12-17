@@ -180,7 +180,7 @@ import {
   shouldTriggerSummarization,
 } from '@/summarization';
 import {
-  getToolContentCharLength,
+  getToolResultCharLength,
   serializeToolContentBounded,
 } from '@/utils/toolContent';
 import {
@@ -201,6 +201,10 @@ import {
   PreparedSubagentError,
 } from '@/tools/preparedSubagents';
 import {
+  projectToolFiles,
+  resolveToolFileDestination,
+} from '@/messages/toolFiles';
+import {
   createRemoveAllMessage,
   messagesStateReducer,
 } from '@/messages/reducer';
@@ -215,6 +219,7 @@ import { isFadingTier, isInformativeFadingTier } from '@/messages/fading';
 import { createContextPressureMeter } from '@/llm/contextPressureMeter';
 import { safeDispatchCustomEvent, emitAgentLog } from '@/utils/events';
 import { createCloudflareCodingToolBundle } from '@/tools/cloudflare';
+import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { calculateMaxToolCallInputChars } from '@/utils/truncation';
 import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
 import { providerRequiresStrictAlternation } from '@/llm/providers';
@@ -3787,6 +3792,14 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           effectiveInstructionTokens,
         } = agentContext.pruneMessages({
           messages: providerMessages,
+          toolFiles: resolveServingToolFiles({
+            messages: providerMessages,
+            provider: agentContext.provider,
+            clientOptions: agentContext.clientOptions,
+            override: this.overrideModel,
+            getTools: () => this.getPreparedToolsForBinding(agentContext),
+            config,
+          }),
           canonicalMessages:
             agentContext.getProviderCanonicalMessages(messages),
           canonicalPrefixStable: true,
@@ -4140,7 +4153,16 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         const history = serving?.history ?? toolHistory;
         const servingModel =
           serving?.model ?? ((this.overrideModel ?? model) as t.ChatModel);
-        let transformed = candidate;
+        let transformed = trackProviderMessageOrigins(
+          candidate,
+          projectToolFiles(
+            candidate,
+            resolveToolFileDestination(
+              provider,
+              usesNativeOpenAIResponses(servingModel, provider, callConfig)
+            )
+          )
+        );
         if (isThinkingEnabled(provider, clientOptions)) {
           /**
            * Current-run AI messages may validly omit a thinking block. The
@@ -4239,7 +4261,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           synthetic.push({
             index: i,
             message,
-            chars: getToolContentCharLength(content),
+            chars: getToolResultCharLength(content),
           });
         }
         if (synthetic.length === 0) {

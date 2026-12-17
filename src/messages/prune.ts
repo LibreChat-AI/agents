@@ -13,6 +13,7 @@ import type {
 } from '@/types/stream';
 import type { ContextPruningConfig, FadingTier } from '@/types/graph';
 import type { FadingCaps, FadingSignals } from './fading';
+import type { ToolFileDestination } from './toolFiles';
 import type { TokenCounter } from '@/types/run';
 import type { ProviderName } from '@/types';
 import {
@@ -25,10 +26,10 @@ import {
 } from '@/utils/truncation';
 import {
   cloneToolMessageWithContent,
-  compactToolContent,
   isComputerCallOutputMessage,
   serializeStructuredValueBounded,
-  serializeToolContentBounded,
+  serializeToolResultText,
+  shrinkToolResultContent,
 } from '@/utils/toolContent';
 import {
   MASKED_RESULT_MIN_CHARS,
@@ -43,6 +44,7 @@ import {
   hasNonEmptyTextContent,
 } from './core';
 import { resolveContextPruningSettings } from './contextPruningSettings';
+import { boundToolResultContent, readsToolFiles } from './toolFiles';
 import { hasUnsafeStructuredSerialization } from '@/utils/tokens';
 import { ContentTypes, Providers, Constants } from '@/common';
 import { getProviderFamily } from '@/llm/providerRegistry';
@@ -208,6 +210,8 @@ export type PruneMessagesParams = {
    */
   canonicalPrefixStable?: boolean;
   messages: BaseMessage[];
+  /** What the serving provider does with files in tool results; text by default. */
+  toolFiles?: ToolFileDestination;
   usageMetadata?: Partial<UsageMetadata>;
   startType?: ReturnType<BaseMessage['getType']>;
   /**
@@ -1194,6 +1198,13 @@ type FadingApplyParams = {
   indexTokenCountMap: Record<string, number | undefined>;
   tokenCounter: TokenCounter;
   caps: Pick<FadingCaps, 'resultChars' | 'consumedChars' | 'inputChars'>;
+  /**
+   * Who reads the files of a result. A fresh result then keeps them whole, and
+   * they weigh in through their token count.
+   */
+  toolFiles?: ToolFileDestination;
+  /** The context already overflowed: files count as text against the cap. */
+  emergency?: boolean;
   /** Whether consumed results shrink to `caps.consumedChars`. */
   masked: boolean;
   /** First index to visit for fresh results and tool-call inputs. */
@@ -1265,7 +1276,12 @@ export function applyFadingCaps(params: FadingApplyParams): FadingApplyResult {
     }
     const canonicalContent =
       params.canonicalMessages?.[i]?.content ?? message.content;
-    const compacted = compactToolContent(canonicalContent, maxChars);
+    const destination = params.toolFiles ?? 'text';
+    const compacted =
+      (consumed || params.emergency === true) &&
+      readsToolFiles(canonicalContent, destination)
+        ? shrinkToolResultContent(canonicalContent, maxChars)
+        : boundToolResultContent(canonicalContent, maxChars, destination);
     if (!compacted.changed) {
       continue;
     }
@@ -1274,7 +1290,7 @@ export function applyFadingCaps(params: FadingApplyParams): FadingApplyResult {
       params.originalContentStore &&
       !params.originalContentStore.has(i)
     ) {
-      const original = serializeToolContentBounded(
+      const original = serializeToolResultText(
         canonicalContent,
         ORIGINAL_CONTENT_MAX_CHARS
       );
@@ -1359,7 +1375,7 @@ export function maskConsumedToolResults(params: {
         MASKED_RESULT_MIN_CHARS,
         Math.floor((weight / totalWeight) * totalBudgetChars)
       );
-      const compacted = compactToolContent(message.content, maxChars);
+      const compacted = shrinkToolResultContent(message.content, maxChars);
       if (!compacted.changed) {
         continue;
       }
@@ -1367,7 +1383,7 @@ export function maskConsumedToolResults(params: {
         params.originalContentStore != null &&
         !params.originalContentStore.has(i)
       ) {
-        const original = serializeToolContentBounded(
+        const original = serializeToolResultText(
           message.content,
           ORIGINAL_CONTENT_MAX_CHARS
         );
@@ -2846,9 +2862,10 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
         continue;
       }
       if (!isComputerCallOutputMessage(message)) {
-        const normalized = compactToolContent(
+        const normalized = boundToolResultContent(
           message.content,
-          factoryParams.maxToolResultChars ?? HARD_MAX_TOOL_RESULT_CHARS
+          factoryParams.maxToolResultChars ?? HARD_MAX_TOOL_RESULT_CHARS,
+          params.toolFiles ?? 'text'
         );
         if (normalized.changed) {
           message = cloneToolMessageWithContent(
@@ -3100,6 +3117,7 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
         indexTokenCountMap,
         tokenCounter: factoryParams.tokenCounter,
         caps: resolveFadingCaps(fadingTier, factoryParams.maxToolResultChars),
+        toolFiles: params.toolFiles,
         masked: fadingTier.masked,
         originalContentStore:
           factoryParams.summarizationEnabled === true
@@ -3149,6 +3167,7 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
         indexTokenCountMap,
         tokenCounter: factoryParams.tokenCounter,
         caps: resolveFadingCaps(fadingTier, factoryParams.maxToolResultChars),
+        toolFiles: params.toolFiles,
         masked: fadingTier.masked,
         fromIndex: fadedThrough,
         maskedFromIndex: maskedThrough,
@@ -3389,6 +3408,8 @@ export function createPruneMessages(factoryParams: PruneMessagesFactoryParams) {
           indexTokenCountMap,
           tokenCounter: factoryParams.tokenCounter,
           caps: emergencyCaps,
+          toolFiles: params.toolFiles,
+          emergency: true,
           masked: emergencyTier.masked,
         });
 
