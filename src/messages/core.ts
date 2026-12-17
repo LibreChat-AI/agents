@@ -42,13 +42,14 @@ import {
   setProviderMessageProvenance,
   stampSyntheticProviderMessage,
 } from './provenance';
-import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
 import {
   HARD_MAX_TOOL_RESULT_CHARS,
   HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
 } from '@/utils/truncation';
+import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
 import { isReasoningContentBlock } from './reasoningTypes';
 import { stripAnthropicCacheControl } from './cache';
+import { projectToolFiles, toResponsesToolOutput } from './toolFiles';
 import { ContentTypes, Providers } from '@/common';
 import { toLangChainContent } from './langchain';
 
@@ -2117,12 +2118,16 @@ function projectStructuredOpenAIToolContent(
  * structured because their dedicated converter sends the media block directly.
  */
 function projectOpenAIToolMessageContentInternal(
-  messages: BaseMessage[],
+  source: BaseMessage[],
   maxChars: number,
   nativeResponsesProjection: boolean,
   cacheControlledTextProjection: CacheControlledTextProjection,
   projectAssistant?: (message: AIMessage) => AIMessage
 ): BaseMessage[] {
+  /** The client also gets here without a prepared request, so limits apply here too. */
+  const messages = nativeResponsesProjection
+    ? projectToolFiles(source, 'responses', maxChars)
+    : source;
   const pendingComputerCallIds: string[] = [];
   const seenComputerCallIds = new Set<string>();
   let projected: BaseMessage[] | undefined;
@@ -2278,14 +2283,18 @@ function projectOpenAIToolMessageContentInternal(
     ) {
       continue;
     }
+    const fileOutput = nativeResponsesProjection
+      ? toResponsesToolOutput(message.content, maxChars)
+      : undefined;
     projected ??= [...messages];
     projected[i] = cloneToolMessageWithContent(
       message,
-      projectStructuredOpenAIToolContent(
-        message.content,
-        maxChars,
-        cacheControlledTextProjection
-      )
+      fileOutput ??
+        projectStructuredOpenAIToolContent(
+          message.content,
+          maxChars,
+          cacheControlledTextProjection
+        )
     );
   }
   if (pendingComputerCallIds.length > 0) {

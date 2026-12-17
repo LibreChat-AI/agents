@@ -60,16 +60,18 @@ import {
   setProviderMessageProvenance,
 } from './provenance';
 import {
+  compactToolContent,
+  compactToolResultContent,
+  getToolContentCharLength,
+  isAtomicToolContentBlock,
+  serializeStructuredValueBounded,
+  shrinkToolResultContent,
+} from '@/utils/toolContent';
+import {
   snapshotCompactionSemanticIndex,
   getCompactionSemanticIndexProvidedEntryCount,
   setCompactionSemanticIndexProvidedEntryCount,
 } from '@/summarization/semanticIndex';
-import {
-  compactToolContent,
-  getToolContentCharLength,
-  isAtomicToolContentBlock,
-  serializeStructuredValueBounded,
-} from '@/utils/toolContent';
 import {
   createToolHistoryPreparation,
   isToolHistoryCallMirror,
@@ -81,15 +83,16 @@ import {
   Constants,
   COMPACTION_SEMANTIC_INDEX_LIMITS,
 } from '@/common';
-import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
-import { toLangChainContent, toLangChainMessageFields } from './langchain';
 import {
   restoreResponsesToolRound,
   alignProviderItemsWithCall,
 } from './responsesToolRounds';
+import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
+import { toLangChainContent, toLangChainMessageFields } from './langchain';
 import { flattenLegacyContent, isLegacyConvertible } from './content';
 import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
 import { isReasoningContentBlock } from './reasoningTypes';
+import { toResponsesFile } from './toolFiles';
 import { emitAgentLog } from '@/utils/events';
 
 interface MediaMessageParams {
@@ -1489,7 +1492,7 @@ function formatToolCallOutput(
     outputFormat === 'blocks' && typeof output === 'string'
       ? parseStoredContentBlocks(output)
       : undefined;
-  return compactToolContent(blocks ?? output, HARD_MAX_TOOL_RESULT_CHARS)
+  return compactToolResultContent(blocks ?? output, HARD_MAX_TOOL_RESULT_CHARS)
     .content;
 }
 
@@ -3849,13 +3852,16 @@ const FOLDED_CONTEXT_TRUNCATION_NOTICE =
 const syntheticProviderContextMessages = new WeakSet<BaseMessage>();
 
 type FoldContextBudget = {
+  /** OpenAI Responses reads a tool result's files from the folded user turn. */
+  keepsFiles: boolean;
   remainingChars: number;
   remainingWork: number;
   truncated: boolean;
 };
 
-function createFoldContextBudget(): FoldContextBudget {
+function createFoldContextBudget(keepsFiles = false): FoldContextBudget {
   return {
+    keepsFiles,
     remainingChars: MAX_FOLDED_CONTEXT_CHARS,
     remainingWork: MAX_FOLDED_CONTEXT_WORK,
     truncated: false,
@@ -4156,7 +4162,7 @@ export function compactSyntheticProviderContextMessage(
   message: HumanMessage,
   maxChars: number
 ): HumanMessage {
-  const compactedContent = compactToolContent(message.content, maxChars);
+  const compactedContent = shrinkToolResultContent(message.content, maxChars);
   if (!compactedContent.changed) {
     return message;
   }
@@ -4357,6 +4363,14 @@ function appendMessageContent(
         retainedContentPartIndices.add(blockIndex);
       }
     };
+    const file =
+      budget.keepsFiles && role === 'Tool' ? toResponsesFile(block) : undefined;
+    if (file != null) {
+      flushTextChunks(textChunks, parts);
+      parts.push(file);
+      retainedContentPartIndices.add(blockIndex);
+      continue;
+    }
     const blockTypeValue = readFoldedDataProperty(block, 'type');
     const blockType =
       typeof blockTypeValue === 'string' ? blockTypeValue : undefined;
@@ -4975,7 +4989,9 @@ export function foldToolBlocksForToollessAgent(
 ): BaseMessage[] {
   let result: BaseMessage[] | null = null;
   let foldedCount = 0;
-  const foldBudget = createFoldContextBudget();
+  const foldBudget = createFoldContextBudget(
+    preserveNativeOpenAIResponses
+  );
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
