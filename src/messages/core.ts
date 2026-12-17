@@ -49,7 +49,7 @@ import {
 import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
 import { isReasoningContentBlock } from './reasoningTypes';
 import { stripAnthropicCacheControl } from './cache';
-import { toResponsesToolOutput } from './toolFiles';
+import { projectToolFiles, toResponsesToolOutput } from './toolFiles';
 import { ContentTypes, Providers } from '@/common';
 import { toLangChainContent } from './langchain';
 
@@ -2118,12 +2118,16 @@ function projectStructuredOpenAIToolContent(
  * structured because their dedicated converter sends the media block directly.
  */
 function projectOpenAIToolMessageContentInternal(
-  messages: BaseMessage[],
+  source: BaseMessage[],
   maxChars: number,
   nativeResponsesProjection: boolean,
   cacheControlledTextProjection: CacheControlledTextProjection,
   projectAssistant?: (message: AIMessage) => AIMessage
 ): BaseMessage[] {
+  /** The client also gets here without a prepared request, so limits apply here too. */
+  const messages = nativeResponsesProjection
+    ? projectToolFiles(source, 'responses', maxChars)
+    : source;
   const pendingComputerCallIds: string[] = [];
   const seenComputerCallIds = new Set<string>();
   let projected: BaseMessage[] | undefined;

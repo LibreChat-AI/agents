@@ -75,7 +75,8 @@ const unused = new FakeListChatModel({ responses: [] });
 async function send(
   provider: Providers.OPENAI | Providers.ANTHROPIC,
   messages: BaseMessage[],
-  useResponsesApi = false
+  useResponsesApi = false,
+  prepared = true
 ): Promise<Body> {
   const bodies: Body[] = [];
   const fetch = async (_: unknown, init?: RequestInit): Promise<Response> => {
@@ -105,8 +106,10 @@ async function send(
           configuration: { fetch },
         },
       });
-  const request = prepareProviderRequest({ model, messages, provider });
-  await model.invoke(request.messages).catch(() => undefined);
+  const sent = prepared
+    ? prepareProviderRequest({ model, messages, provider }).messages
+    : messages;
+  await model.invoke(sent).catch(() => undefined);
   expect(bodies).toHaveLength(1);
   return bodies[0];
 }
@@ -165,6 +168,23 @@ describe('OpenAI Responses', () => {
         ],
       })
     );
+  });
+
+  it('gets bounded results when the client is called directly', async () => {
+    const body = JSON.stringify(
+      await send(
+        Providers.OPENAI,
+        history(
+          [part('x'.repeat(1_000_000)), inputFile('small.pdf')],
+          [inputFile('big.pdf', MAX_TOOL_RESULT_FILE_CHARS + 4)]
+        ),
+        true,
+        false
+      )
+    );
+    expect(body.length).toBeLessThan(450_000);
+    expect(body).toContain(JSON.stringify(inputFile('small.pdf')));
+    expect(body).toContain('[File \\"big.pdf\\" left out: 3.76 MB');
   });
 
   it('gets a note, and no base64, for a file over the limit', async () => {

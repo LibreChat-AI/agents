@@ -7,7 +7,7 @@ import {
   compactToolResultContent,
   getToolResultCharLength,
   shrinkToolResultContent,
-  toTextBlocks,
+  toSharedBlocks,
   cloneToolMessageWithContent,
   serializeStructuredValueBounded,
 } from '@/utils/toolContent';
@@ -71,9 +71,9 @@ export function boundToolResultContent(
   destination: ToolFileDestination
 ): CompactToolContentResult {
   if (readsToolFiles(content, destination)) {
-    /** Only Responses knows `input_text`; Anthropic refuses a request with it. */
+    /** Only Responses knows `input_text` and `input_image`; Anthropic refuses them. */
     const readable =
-      destination === 'documents' ? toTextBlocks(content) : content;
+      destination === 'documents' ? toSharedBlocks(content) : content;
     const bounded = compactToolResultContent(readable, maxChars);
     return readable === content ? bounded : { ...bounded, changed: true };
   }

@@ -2839,24 +2839,28 @@ export function compactToolContent(
   }
 }
 
-/** A Responses text part beside a file reads as a text block everywhere else. */
-function toTextBlock(block: ToolContentBlock): ToolContentBlock {
+/** The shared form of a Responses text or image part; any other block as it is. */
+function toSharedBlock(block: ToolContentBlock): ToolContentBlock {
   if (!isRecord(block) || isProxy(block)) {
     return block;
   }
   const type = readOwnEnumerableDataProperty(block, 'type');
   const text = readOwnEnumerableDataProperty(block, 'text');
-  return type.value === 'input_text' && typeof text.value === 'string'
-    ? { type: 'text', text: text.value }
+  if (type.value === 'input_text' && typeof text.value === 'string') {
+    return { type: 'text', text: text.value };
+  }
+  const image = readOwnEnumerableDataProperty(block, 'image_url');
+  return type.value === 'input_image' && typeof image.value === 'string'
+    ? { type: 'image_url', image_url: { url: image.value } }
     : block;
 }
 
-/** Turns Responses text parts into text blocks, keeping identity without any. */
-export function toTextBlocks(content: unknown): unknown {
+/** Turns Responses text and image parts into shared blocks, keeping identity without any. */
+export function toSharedBlocks(content: unknown): unknown {
   if (!Array.isArray(content)) {
     return content;
   }
-  const blocks = content.map(toTextBlock);
+  const blocks = content.map(toSharedBlock);
   return blocks.some((block, i) => block !== content[i]) ? blocks : content;
 }
 
@@ -2887,7 +2891,7 @@ export function compactToolResultContent(
     if (run.length === 0) {
       return;
     }
-    const plain = run.map(toTextBlock);
+    const plain = run.map(toSharedBlock);
     const bounded = compactToolContent(plain, textRoom);
     originalChars += bounded.originalChars;
     textRoom = Math.max(
@@ -2938,7 +2942,7 @@ export function compactToolResultContent(
   }
   /** Without a file left, every provider reads the result as ordinary text. */
   return {
-    content: notes === files.size ? compacted.map(toTextBlock) : compacted,
+    content: notes === files.size ? compacted.map(toSharedBlock) : compacted,
     changed: true,
     originalChars,
   };
@@ -2986,6 +2990,24 @@ export function shrinkToolResultContent(
     fileChars,
     limit
   );
+}
+
+/**
+ * The stored JSON of a tool result's blocks. The JSON itself takes room, so a
+ * result that just fit can be cut here; its files then leave a note instead.
+ */
+export function serializeToolResultBlocks(
+  content: unknown,
+  maxChars: number
+): string {
+  const serialized = serializeStructuredValueBounded(content, maxChars);
+  if (serialized.originalChars <= maxChars || readToolFiles(content) == null) {
+    return serialized.content;
+  }
+  return serializeStructuredValueBounded(
+    compactToolResultContent(content, maxChars, 0, { chars: maxChars }).content,
+    maxChars
+  ).content;
 }
 
 /** Tool-result text with a note in place of every file, never its base64. */

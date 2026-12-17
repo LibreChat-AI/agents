@@ -77,6 +77,7 @@ import {
   isComputerCallOutputMessage,
   serializeStructuredValueBounded,
   serializeToolContentBounded,
+  serializeToolResultBlocks,
   shrinkToolResultContent,
 } from '@/utils/toolContent';
 import {
@@ -3731,10 +3732,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       } else if (typeof toolMessage.content === 'string') {
         contentString = toolMessage.content;
       } else {
-        contentString = serializeStructuredValueBounded(
+        contentString = serializeToolResultBlocks(
           toolMessage.content,
           this.maxToolResultChars
-        ).content;
+        );
         outputFormat = 'blocks';
       }
 

@@ -7,6 +7,7 @@ import {
 import {
   compactToolContent,
   shrinkToolResultContent,
+  serializeToolResultBlocks,
   compactToolResultContent,
 } from './toolContent';
 
@@ -154,6 +155,19 @@ describe('compactToolResultContent', () => {
         compactToolContent(listing, limit)
       );
     }
+  });
+});
+
+describe('serializeToolResultBlocks', () => {
+  it('stores a result that fits, and a note instead of half a file', () => {
+    const content = [text('before'), inputFile('a.pdf', 900)];
+    expect(JSON.parse(serializeToolResultBlocks(content, 2_000))).toEqual(
+      content
+    );
+    expect(JSON.parse(serializeToolResultBlocks(content, 950))).toEqual([
+      text('before'),
+      text('[File "a.pdf" left out: 0.01 MB, the limit here is 0.01 MB]'),
+    ]);
   });
 });
 
