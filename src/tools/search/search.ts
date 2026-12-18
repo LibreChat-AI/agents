@@ -7,6 +7,7 @@ import {
   formatErrorForLog,
 } from './utils';
 import { createKeenableAPI } from './keenable-search';
+import { createTinyFishAPI } from './tinyfish-search';
 import { createTavilyAPI } from './tavily-search';
 import { createSearchMetrics } from './metrics';
 import { getDefaultRanking } from './rerankers';
@@ -559,6 +560,9 @@ export const createSearchAPI = (
     crwApiKey,
     crwApiUrl,
     crwSearchOptions,
+    tinyfishApiKey,
+    tinyfishSearchUrl,
+    tinyfishSearchOptions,
     httpAgent,
     httpsAgent,
   } = config;
@@ -591,9 +595,15 @@ export const createSearchAPI = (
       httpAgent: httpAgent ?? crwSearchOptions?.httpAgent,
       httpsAgent: httpsAgent ?? crwSearchOptions?.httpsAgent,
     });
+  } else if (searchProvider.toLowerCase() === 'tinyfish') {
+    return createTinyFishAPI(tinyfishApiKey, tinyfishSearchUrl, {
+      ...tinyfishSearchOptions,
+      httpAgent: httpAgent ?? tinyfishSearchOptions?.httpAgent,
+      httpsAgent: httpsAgent ?? tinyfishSearchOptions?.httpsAgent,
+    });
   } else {
     throw new Error(
-      `Invalid search provider: ${searchProvider}. Must be 'serper', 'searxng', 'tavily', 'keenable', or 'crw'`
+      `Invalid search provider: ${searchProvider}. Must be 'serper', 'searxng', 'tavily', 'keenable', 'crw', or 'tinyfish'`
     );
   }
 };

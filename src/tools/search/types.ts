@@ -25,13 +25,15 @@ export type SearchProvider =
   | 'searxng'
   | 'tavily'
   | 'keenable'
-  | 'crw';
+  | 'crw'
+  | 'tinyfish';
 export type ScraperProvider =
   | 'firecrawl'
   | 'serper'
   | 'tavily'
   | 'crw'
-  | 'keenable';
+  | 'keenable'
+  | 'tinyfish';
 export type RerankerType = 'infinity' | 'jina' | 'cohere' | 'rag-api' | 'none';
 
 export interface Highlight {
@@ -233,6 +235,9 @@ export interface SearchConfig extends HttpAgentConfig {
   crwApiKey?: string;
   crwApiUrl?: string;
   crwSearchOptions?: CrwSearchOptions;
+  tinyfishApiKey?: string;
+  tinyfishSearchUrl?: string;
+  tinyfishSearchOptions?: TinyFishSearchOptions;
 }
 
 export interface KeenableSearchOptions extends HttpAgentConfig {
@@ -289,6 +294,103 @@ export interface KeenableScrapeResponse {
     content: string;
     title?: string;
     description?: string;
+    url?: string;
+  };
+  error?: string;
+}
+
+/** TinyFish Search: GET https://api.search.tinyfish.ai with `X-API-Key`. */
+export interface TinyFishSearchOptions extends HttpAgentConfig {
+  /** Results kept per query (client-side; the API returns one page). */
+  maxResults?: number;
+  /** Result language code, e.g. "en". Sent as `language`. */
+  language?: string;
+  /** Default country code when the model does not pass one, e.g. "US". */
+  location?: string;
+  includeDomains?: string[];
+  excludeDomains?: string[];
+  timeout?: number;
+}
+
+export interface TinyFishSearchParams {
+  query: string;
+  location?: string;
+  language?: string;
+  include_domains?: string;
+  exclude_domains?: string;
+  domain_type?: 'web' | 'news' | 'research_paper';
+  recency_minutes?: number;
+}
+
+export interface TinyFishSearchResultItem {
+  position?: number;
+  site_name?: string;
+  snippet?: string;
+  title?: string;
+  url?: string;
+  date?: string;
+  publisher?: string;
+  thumbnail_url?: string;
+}
+
+export interface TinyFishSearchResponse {
+  query?: string;
+  results?: TinyFishSearchResultItem[];
+  total_results?: number;
+  page?: number;
+}
+
+/** TinyFish Fetch: POST https://api.fetch.tinyfish.ai with `X-API-Key`. */
+export interface TinyFishScraperConfig extends BaseSearchProviderConfig {
+  /** Cache freshness tolerance in seconds. Omit to accept any cached copy;
+   * 0 prefers a live fetch. */
+  ttl?: number;
+}
+
+export type TinyFishScrapeOptions = Omit<
+  TinyFishScraperConfig,
+  'apiKey' | 'apiUrl' | 'logger' | 'httpAgent' | 'httpsAgent'
+>;
+
+export interface TinyFishFetchPayload {
+  urls: string[];
+  format: 'markdown';
+  ttl?: number;
+  per_url_timeout_ms?: number;
+}
+
+export interface TinyFishFetchResult {
+  url: string;
+  final_url?: string;
+  title?: string | null;
+  description?: string | null;
+  language?: string | null;
+  author?: string | null;
+  published_date?: string | null;
+  text?: string | Record<string, unknown> | null;
+}
+
+export interface TinyFishFetchError {
+  url: string;
+  error: string;
+  status?: number;
+}
+
+export interface TinyFishFetchResponse {
+  results?: TinyFishFetchResult[];
+  errors?: TinyFishFetchError[];
+  request_id?: string;
+}
+
+export interface TinyFishScrapeResponse {
+  success: boolean;
+  data?: {
+    content: string;
+    title?: string;
+    description?: string;
+    language?: string;
+    author?: string;
+    publishedDate?: string;
     url?: string;
   };
   error?: string;
@@ -531,6 +633,10 @@ export interface SearchToolConfig
   tavilyScraperOptions?: TavilyScraperConfig;
   crwScraperOptions?: CrwScraperConfig;
   keenableScraperOptions?: KeenableScraperConfig;
+  /** TinyFish Fetch endpoint override (default https://api.fetch.tinyfish.ai;
+   * env fallback TINYFISH_FETCH_URL). The key is shared with search. */
+  tinyfishFetchUrl?: string;
+  tinyfishScraperOptions?: TinyFishScraperConfig;
   /** Max chars of highlight content this tool feeds the MODEL per search (the
    * dominant, otherwise-unbounded part of the output). Distinct from
    * `maxContentLength`, which caps scraped/reranked content per source — full
@@ -582,7 +688,8 @@ export type AnyScraperResponse =
   | SerperScrapeResponse
   | TavilyScrapeResponse
   | CrwScrapeResponse
-  | KeenableScrapeResponse;
+  | KeenableScrapeResponse
+  | TinyFishScrapeResponse;
 
 /** Base Scraper Interface */
 export interface BaseScraper {
