@@ -1697,6 +1697,7 @@ export function getFallbackOverflowCandidates(
 export async function tryFallbackProviders({
   fallbacks,
   tools,
+  getToolsForFallback,
   disableToolCalling,
   messages,
   config,
@@ -1715,6 +1716,14 @@ export async function tryFallbackProviders({
   /** Allows callers to retry or validate a completed provider attempt. */
   invokeModel?: typeof attemptInvoke;
   tools?: t.GraphTools;
+  /**
+   * Tools to bind for one fallback, prepared for its provider the same way the
+   * primary's were. Takes precedence over `tools` when given.
+   */
+  getToolsForFallback?: (
+    provider: t.ProviderName,
+    clientOptions?: t.ClientOptions
+  ) => t.GraphTools | undefined;
   disableToolCalling?: boolean;
   messages: BaseMessage[];
   config?: RunnableConfig;
@@ -1784,7 +1793,9 @@ export async function tryFallbackProviders({
       const fbModel = initializeModel({
         provider: fb.provider,
         clientOptions: fb.clientOptions,
-        tools,
+        tools: getToolsForFallback
+          ? getToolsForFallback(fb.provider, fb.clientOptions)
+          : tools,
         ...(disableToolCalling == null ? {} : {disableToolCalling}),
       });
       /**
