@@ -14,6 +14,7 @@ import {
   ToolMessage,
   isAIMessage,
   type UsageMetadata,
+  type OpenAIToolCall,
   type BaseMessageFields,
   type MessageContentComplex,
   type InvalidToolCall,
@@ -345,6 +346,72 @@ export interface ConvertMessagesOptions {
   preserveToolCacheControl?: boolean;
 }
 
+/**
+ * Where OpenAI-compatible proxies put Gemini's tool-call `thought_signature`:
+ * top level, Google's `extra_content.google`, or LiteLLM's `provider_specific_fields`.
+ */
+type ToolCallReplayFields = {
+  thought_signature?: string;
+  extra_content?: { google?: { thought_signature?: string } };
+  provider_specific_fields?: { thought_signature?: string };
+};
+
+type RawToolCall = OpenAIToolCall & ToolCallReplayFields;
+
+function getRawToolCalls(message: BaseMessage): RawToolCall[] {
+  const rawToolCalls = message.additional_kwargs.tool_calls;
+  return Array.isArray(rawToolCalls) ? rawToolCalls : [];
+}
+
+function isSignedToolCall(toolCall: RawToolCall): boolean {
+  const signature =
+    toolCall.thought_signature ??
+    toolCall.extra_content?.google?.thought_signature ??
+    toolCall.provider_specific_fields?.thought_signature;
+  return (
+    typeof toolCall.id === 'string' &&
+    typeof signature === 'string' &&
+    signature !== ''
+  );
+}
+
+/**
+ * Gemini rejects a follow-up request with 400 unless each signed tool call is
+ * echoed back with its signature in the same place the proxy returned it.
+ */
+export function hasToolCallThoughtSignatures(messages: BaseMessage[]): boolean {
+  return messages.some(
+    (message) =>
+      isAIMessage(message) && getRawToolCalls(message).some(isSignedToolCall)
+  );
+}
+
+function getToolCallReplayFields(
+  message: BaseMessage
+): Map<string, ToolCallReplayFields> {
+  return new Map(
+    getRawToolCalls(message)
+      .filter(isSignedToolCall)
+      .map(
+        ({
+          id,
+          thought_signature,
+          extra_content,
+          provider_specific_fields,
+        }) => [
+          id,
+          {
+            ...(thought_signature != null && { thought_signature }),
+            ...(extra_content != null && { extra_content }),
+            ...(provider_specific_fields != null && {
+              provider_specific_fields,
+            }),
+          },
+        ]
+      )
+  );
+}
+
 // Used in LangSmith, export is important here
 export function _convertMessagesToOpenAIParams(
   messages: BaseMessage[],
@@ -430,9 +497,12 @@ export function _convertMessagesToOpenAIParams(
     }
     if (isAIMessage(message) && !!message.tool_calls?.length) {
       messageHasToolCalls = true;
-      completionParam.tool_calls = message.tool_calls.map(
-        convertLangChainToolCallToBoundedOpenAI
-      );
+      const replayFields = getToolCallReplayFields(message);
+      completionParam.tool_calls = message.tool_calls.map((toolCall) => {
+        const openAIToolCall =
+          convertLangChainToolCallToBoundedOpenAI(toolCall);
+        return { ...openAIToolCall, ...replayFields.get(openAIToolCall.id) };
+      });
       completionParam.content = hasReasoningBlock ? content : '';
       if (
         options?.includeReasoningDetails === true &&
