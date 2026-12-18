@@ -280,6 +280,63 @@ describe('JinaReranker', () => {
         expect.objectContaining({ timeout: 2500 })
       );
     });
+
+    const expectRequestedModel = async (
+      reranker: JinaReranker,
+      model: string
+    ): Promise<void> => {
+      jest.spyOn(mockLogger, 'debug').mockImplementation(() => mockLogger);
+      const postSpy = jest.spyOn(axios, 'post').mockResolvedValueOnce({
+        data: { results: [{ index: 0, relevance_score: 0.9 }] },
+      });
+      await reranker.rerank('test query', ['document1'], 1);
+      expect(postSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ model }),
+        expect.anything()
+      );
+    };
+
+    it('should request jina-reranker-v2-base-multilingual when no model is configured', async () => {
+      const reranker = new JinaReranker({
+        apiKey: 'test-key',
+        logger: mockLogger,
+      });
+
+      await expectRequestedModel(
+        reranker,
+        'jina-reranker-v2-base-multilingual'
+      );
+    });
+
+    it('should request the configured model', async () => {
+      const reranker = new JinaReranker({
+        apiKey: 'test-key',
+        model: 'jina-reranker-m0',
+        logger: mockLogger,
+      });
+
+      await expectRequestedModel(reranker, 'jina-reranker-m0');
+    });
+
+    it('should use environment variable JINA_RERANKER_MODEL when available', async () => {
+      const originalEnv = process.env.JINA_RERANKER_MODEL;
+      process.env.JINA_RERANKER_MODEL = 'jina-reranker-m0';
+      try {
+        const reranker = new JinaReranker({
+          apiKey: 'test-key',
+          logger: mockLogger,
+        });
+
+        await expectRequestedModel(reranker, 'jina-reranker-m0');
+      } finally {
+        if (typeof originalEnv === 'string') {
+          process.env.JINA_RERANKER_MODEL = originalEnv;
+        } else {
+          delete process.env.JINA_RERANKER_MODEL;
+        }
+      }
+    });
   });
 });
 
@@ -336,6 +393,29 @@ describe('createReranker', () => {
       customUrl,
       expect.any(Object),
       expect.objectContaining({ timeout: 4000 })
+    );
+  });
+
+  it('should pass jinaRerankerModel through to the rerank request', async () => {
+    const reranker = createReranker({
+      rerankerType: 'jina',
+      jinaApiKey: 'test-key',
+      jinaRerankerModel: 'jina-reranker-m0',
+      logger: createDefaultLogger(),
+    });
+    if (!(reranker instanceof JinaReranker)) {
+      throw new Error('Expected createReranker to return a JinaReranker.');
+    }
+    const postSpy = jest.spyOn(axios, 'post').mockResolvedValueOnce({
+      data: { results: [{ index: 0, relevance_score: 0.9 }] },
+    });
+
+    await reranker.rerank('test query', ['document1'], 1);
+
+    expect(postSpy).toHaveBeenCalledWith(
+      'https://api.jina.ai/v1/rerank',
+      expect.objectContaining({ model: 'jina-reranker-m0' }),
+      expect.anything()
     );
   });
 });
