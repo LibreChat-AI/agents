@@ -22,7 +22,9 @@ import type {
   Generation,
   LLMResult,
 } from '@langchain/core/outputs';
+import type { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { PropagateAttributesParams } from '@langfuse/tracing';
+import type { Callbacks } from '@langchain/core/callbacks/manager';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { Context, SpanContext } from '@opentelemetry/api';
 import type { ToolCall } from '@langchain/core/messages/tool';
@@ -1242,6 +1244,33 @@ export function hasExplicitLangfuseConfig(
 
 export function isLangfuseCallbackHandler(value: unknown): boolean {
   return value instanceof CallbackHandler;
+}
+
+/**
+ * Callbacks for a run that starts outside LangChain's callback chain but
+ * belongs beneath the run that owns `parent`, such as a subagent's child run
+ * beneath its `subagent` tool call. The Langfuse handlers of `parent` join
+ * `handlers` under that run, so its observation parents the new run's; no
+ * other parent handler reaches the new run. Without a Langfuse handler or a
+ * run in `parent`, the new run keeps only `handlers`.
+ */
+export function withParentLangfuseRun(
+  handlers: BaseCallbackHandler[],
+  parent: Callbacks | undefined
+): Callbacks {
+  if (parent == null || Array.isArray(parent)) {
+    return handlers;
+  }
+  const parentRunId = parent.getParentRunId();
+  const tracing = parent.handlers.filter(isLangfuseCallbackHandler);
+  if (parentRunId == null || tracing.length === 0) {
+    return handlers;
+  }
+  const all = [...tracing, ...handlers];
+  return new CallbackManager(parentRunId, {
+    handlers: all,
+    inheritableHandlers: all,
+  });
 }
 
 /** Records host results using model-authored arguments, never substituted
