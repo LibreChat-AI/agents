@@ -261,6 +261,58 @@ describe('compaction request windows', () => {
     }
   );
 
+  it('summarizes the messages the prune dropped ahead of the window', async () => {
+    const { node, model } = harness();
+    const messages = history(6);
+    const prunedMessages = messages.slice(0, 2);
+    const windowMessages = messages.slice(2);
+
+    const result = await node(
+      {
+        messages,
+        summarizationRequest: {
+          agentId: 'agent',
+          remainingContextTokens: 0,
+          reason: 'trigger',
+          windowMessages,
+          prunedMessages,
+        },
+      },
+      {}
+    );
+
+    expect(model.calls).toHaveLength(1);
+    const sent = JSON.stringify(model.calls[0]);
+    expect(sent).toContain('question 0');
+    expect(sent).toContain('answer 0');
+    expect(sent).toContain('question 2');
+    expect(JSON.stringify(result.messages)).not.toContain('question 0');
+  });
+
+  it('summarizes pruned messages even when the window itself is all retained', async () => {
+    const { node, model } = harness();
+    const messages = history(3);
+    const prunedMessages = messages.slice(0, 4);
+    const windowMessages = messages.slice(4);
+
+    await node(
+      {
+        messages,
+        summarizationRequest: {
+          agentId: 'agent',
+          remainingContextTokens: 0,
+          reason: 'trigger',
+          windowMessages,
+          prunedMessages,
+        },
+      },
+      {}
+    );
+
+    expect(model.calls).toHaveLength(1);
+    expect(JSON.stringify(model.calls[0])).toContain('question 0');
+  });
+
   it.each(['trigger', 'overflow'] as const)(
     'skips %s when the entire visible window would be retained',
     async (reason) => {

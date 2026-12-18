@@ -1761,7 +1761,15 @@ export function createSummarizeNode({
           tail: windowMessages.slice(split),
         };
 
-    const messagesToRefine = compactableHead;
+    const prunedMessages = request.prunedMessages ?? [];
+    const messagesToRefine =
+      prunedMessages.length > 0
+        ? [...prunedMessages, ...compactableHead]
+        : compactableHead;
+    const summaryInputMessages =
+      prunedMessages.length > 0
+        ? [...prunedMessages, ...windowMessages]
+        : windowMessages;
 
     if (
       messagesToRefine.length === 0 ||
@@ -1971,7 +1979,7 @@ export function createSummarizeNode({
       errorCode,
     } = await executeSummarizationWithFallback({
       agentContext,
-      messages: windowMessages,
+      messages: summaryInputMessages,
       requiredHeadLength: messagesToRefine.length,
       onUsage: (attempt) => {
         attemptUsage.push(attempt);

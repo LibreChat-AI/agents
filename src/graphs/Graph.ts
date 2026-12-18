@@ -3933,6 +3933,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
               summarizationRequest: {
                 remainingContextTokens: remainingContextTokens ?? 0,
                 windowMessages: context,
+                prunedMessages: messagesToRefine,
                 agentId: agentId || agentContext.agentId,
               },
             };
