@@ -416,10 +416,12 @@ function _convertLangChainContentToPart(
     return typeof content.text === 'string' && content.text !== ''
       ? { text: content.text }
       : undefined;
-  } else if (content.type === 'executableCode') {
-    return { executableCode: content.executableCode };
-  } else if (content.type === 'codeExecutionResult') {
-    return { codeExecutionResult: content.codeExecutionResult };
+  } else if (
+    content.type === 'executableCode' ||
+    content.type === 'codeExecutionResult'
+  ) {
+    const { type: _type, ...part } = content;
+    return part as Part;
   } else if (content.type === 'image_url') {
     if (!isMultimodalModel) {
       throw new Error('This model does not support images');
@@ -477,6 +479,8 @@ function _convertLangChainContentToPart(
         data: content.data,
       },
     };
+  } else if (content.type == null && 'inlineData' in content) {
+    return content as Part;
   } else if ('functionCall' in content) {
     // No action needed here — function calls will be added later from message.tool_calls
     return undefined;
@@ -899,15 +903,9 @@ export function convertResponseContentToChatGenerationChunk(
               text: p.text,
             };
           } else if ('executableCode' in p) {
-            return {
-              type: 'executableCode',
-              executableCode: p.executableCode,
-            };
+            return { ...p, type: 'executableCode' };
           } else if ('codeExecutionResult' in p) {
-            return {
-              type: 'codeExecutionResult',
-              codeExecutionResult: p.codeExecutionResult,
-            };
+            return { ...p, type: 'codeExecutionResult' };
           }
           const serverSideToolPart = convertGoogleServerSideToolResponsePart(p);
           if (serverSideToolPart !== undefined) {
@@ -1079,15 +1077,9 @@ export function mapGenerateContentResultToChatResult(
               text: p.text,
             };
           } else if ('executableCode' in p) {
-            return {
-              type: 'executableCode',
-              executableCode: p.executableCode,
-            };
+            return { ...p, type: 'executableCode' };
           } else if ('codeExecutionResult' in p) {
-            return {
-              type: 'codeExecutionResult',
-              codeExecutionResult: p.codeExecutionResult,
-            };
+            return { ...p, type: 'codeExecutionResult' };
           }
           const serverSideToolPart = convertGoogleServerSideToolResponsePart(p);
           if (serverSideToolPart !== undefined) {
