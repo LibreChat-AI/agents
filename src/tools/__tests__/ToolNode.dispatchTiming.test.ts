@@ -4,7 +4,12 @@ import { RunnableLambda } from '@langchain/core/runnables';
 import { LangfuseOtelSpanAttributes } from '@langfuse/core';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
-import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  AIMessageChunk,
+  HumanMessage,
+  ToolMessage,
+} from '@langchain/core/messages';
 import {
   END,
   START,
@@ -21,8 +26,17 @@ import {
   LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
   redactLangfuseSpanToolOutputs,
 } from '@/langfuseToolOutputTracing';
+import {
+  DISPATCHED_TOOL_NAME_KEY,
+  rewriteDispatchedToolCalls,
+} from '../toolDispatch';
+import {
+  extractToolDiscoveries,
+  hasToolSearchInCurrentTurn,
+} from '@/messages/tools';
 import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
 import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
+import { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
 import { PreparedSubagents } from '../preparedSubagents';
 import { Constants, GraphEvents } from '@/common';
 import { createToolSearch } from '../ToolSearch';
@@ -1782,5 +1796,131 @@ describe('call_tool dispatcher', () => {
       tool_call_id: 'shared_call_id',
       content: 'echo:two',
     });
+  });
+
+  it('preserves tool_search discoveries after rewriting a streamed AIMessageChunk with a direct deferred call', () => {
+    const chunk = new AIMessageChunk({
+      id: 'ai_stream_search',
+      content: '',
+      tool_calls: [
+        {
+          id: 'call_search',
+          name: Constants.TOOL_SEARCH,
+          args: { query: 'code' },
+        },
+        { id: 'call_deferred', name: 'late_tool', args: { q: 'hi' } },
+      ],
+    });
+    const rewritten = rewriteDispatchedToolCalls(
+      chunk,
+      new Map([
+        [
+          'call_deferred',
+          {
+            name: 'call_tool',
+            args: { name: 'late_tool', arguments: '{"q":"hi"}' },
+          },
+        ],
+      ])
+    );
+    const searchResult = new ToolMessage({
+      name: Constants.TOOL_SEARCH,
+      tool_call_id: 'call_search',
+      content: 'found',
+      artifact: { tool_references: [{ tool_name: 'code_tool' }] },
+    });
+    const deferredResult = new ToolMessage({
+      name: 'call_tool',
+      tool_call_id: 'call_deferred',
+      content: 'ok',
+    });
+
+    expect(
+      hasToolSearchInCurrentTurn([rewritten, searchResult, deferredResult])
+    ).toBe(true);
+    expect(
+      extractToolDiscoveries([rewritten, searchResult, deferredResult])
+    ).toEqual(['code_tool']);
+  });
+
+  it('resolves dispatched transfer identity in MultiAgentGraph.processHandoffReception', () => {
+    const graph = new MultiAgentGraph({
+      runId: 'handoff-dispatch-test',
+      agents: [
+        {
+          agentId: 'router',
+          provider: 'openai' as never,
+          clientOptions: {},
+          instructions: 'Route tasks.',
+        },
+        {
+          agentId: 'worker',
+          provider: 'openai' as never,
+          clientOptions: {},
+          instructions: 'Do work.',
+        },
+      ],
+      edges: [{ from: 'router', to: 'worker', edgeType: 'handoff' }],
+    });
+
+    const reception = (
+      graph as unknown as {
+        processHandoffReception: (
+          messages: Array<HumanMessage | AIMessage | ToolMessage>,
+          agentId: string
+        ) => {
+          filteredMessages: Array<HumanMessage | AIMessage | ToolMessage>;
+          instructions: string | null;
+          sourceAgentName: string | null;
+        } | null;
+      }
+    ).processHandoffReception(
+      [
+        new HumanMessage('Please delegate this.'),
+        new AIMessage({
+          id: 'ai_handoff',
+          content: [
+            { type: 'text', text: 'Delegating now.' },
+            {
+              type: 'tool_use',
+              id: 'call_xfer',
+              name: 'call_tool',
+              input: {
+                name: `${Constants.LC_TRANSFER_TO_}worker`,
+                arguments: '{}',
+              },
+            },
+          ],
+          tool_calls: [
+            {
+              id: 'call_xfer',
+              name: 'call_tool',
+              args: {
+                name: `${Constants.LC_TRANSFER_TO_}worker`,
+                arguments: '{}',
+              },
+            },
+          ],
+        }),
+        new ToolMessage({
+          name: 'call_tool',
+          tool_call_id: 'call_xfer',
+          content: 'Transferred to worker.',
+          additional_kwargs: {
+            [DISPATCHED_TOOL_NAME_KEY]: `${Constants.LC_TRANSFER_TO_}worker`,
+            handoff_instructions: 'Focus on the release notes.',
+            handoff_source_name: 'Router Agent',
+          },
+        }),
+      ],
+      'worker'
+    );
+
+    expect(reception).not.toBeNull();
+    expect(reception?.instructions).toBe('Focus on the release notes.');
+    expect(reception?.sourceAgentName).toBe('Router Agent');
+    expect(
+      reception?.filteredMessages.some((m) => ToolMessage.isInstance(m))
+    ).toBe(false);
   });
 });

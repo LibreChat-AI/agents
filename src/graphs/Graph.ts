@@ -1758,6 +1758,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       if (agents.length !== 1) {
         throw new Error('Client tool delegation requires a single-agent graph');
       }
+      if (agents[0].toolDispatch != null && agents[0].toolDispatch !== false) {
+        throw new Error(
+          'Client tool delegation cannot be combined with toolDispatch'
+        );
+      }
       if (clientDelegatedToolNames.some((name) => !name.trim())) {
         throw new Error('Client delegated tool names must be nonempty');
       }

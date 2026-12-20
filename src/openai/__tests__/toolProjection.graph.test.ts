@@ -161,6 +161,7 @@ async function setup(
     noProjection?: boolean;
     clientDelegatedToolNames?: readonly string[];
     toolRegistry?: t.LCToolRegistry;
+    toolDispatch?: boolean | t.ToolDispatchOptions;
     usage?: t.EventHandler;
   } = {}
 ) {
@@ -202,6 +203,7 @@ async function setup(
       type: 'standard',
       toolEnd: options.toolEnd,
       toolRegistry: options.toolRegistry,
+      toolDispatch: options.toolDispatch,
       maxContextTokens: 100_000,
       llmConfig: {
         provider: Providers.OPENAI,
@@ -949,6 +951,18 @@ describe('graph ownership across provider and invoke boundaries', () => {
       .getRunMessages()
       ?.find((m) => m.getType() === 'tool');
     expect(String(toolResult?.content ?? '')).toContain('switched off');
+  });
+
+  it('rejects combining clientDelegatedToolNames with toolDispatch', async () => {
+    const reply = new AIMessageChunk('ok');
+    await expect(
+      setup(new InvokeModel(reply), {
+        clientDelegatedToolNames: ['lookup'],
+        toolDispatch: true,
+      })
+    ).rejects.toThrow(
+      'Client tool delegation cannot be combined with toolDispatch'
+    );
   });
 
   it('keeps a provider-owned server call and an SDK tool call off the client wire', async () => {

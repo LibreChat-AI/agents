@@ -1,6 +1,6 @@
 // src/messages/toolDiscovery.ts
-import { AIMessageChunk, ToolMessage } from '@langchain/core/messages';
-import type { BaseMessage } from '@langchain/core/messages';
+import { isAIMessage, ToolMessage } from '@langchain/core/messages';
+import type { AIMessage, BaseMessage } from '@langchain/core/messages';
 import { findLastIndex } from './core';
 import { Constants } from '@/common';
 
@@ -26,7 +26,7 @@ export function extractToolDiscoveries(messages: BaseMessage[]): string[] {
   const latestAIParentIndex = findLastIndex(
     messages,
     (msg) =>
-      (msg instanceof AIMessageChunk &&
+      (isAIMessage(msg) &&
         (msg.tool_calls?.length ?? 0) > 0 &&
         msg.tool_calls?.some((tc) => tc.id === lastMessage.tool_call_id)) ??
       false
@@ -35,7 +35,7 @@ export function extractToolDiscoveries(messages: BaseMessage[]): string[] {
   if (latestAIParentIndex === -1) return [];
 
   // Collect tool_call_ids from the AI message
-  const aiMessage = messages[latestAIParentIndex] as AIMessageChunk;
+  const aiMessage = messages[latestAIParentIndex] as AIMessage;
   const toolCallIds = new Set(aiMessage.tool_calls?.map((tc) => tc.id) ?? []);
 
   // Only process tool search results after the AI message that belong to this turn
@@ -72,7 +72,7 @@ export function hasToolSearchInCurrentTurn(messages: BaseMessage[]): boolean {
   const latestAIParentIndex = findLastIndex(
     messages,
     (msg) =>
-      (msg instanceof AIMessageChunk &&
+      (isAIMessage(msg) &&
         (msg.tool_calls?.length ?? 0) > 0 &&
         msg.tool_calls?.some((tc) => tc.id === lastMessage.tool_call_id)) ??
       false
@@ -80,7 +80,7 @@ export function hasToolSearchInCurrentTurn(messages: BaseMessage[]): boolean {
 
   if (latestAIParentIndex === -1) return false;
 
-  const aiMessage = messages[latestAIParentIndex] as AIMessageChunk;
+  const aiMessage = messages[latestAIParentIndex] as AIMessage;
   const toolCallIds = new Set(aiMessage.tool_calls?.map((tc) => tc.id) ?? []);
 
   // Check if any tool search results exist after the AI message

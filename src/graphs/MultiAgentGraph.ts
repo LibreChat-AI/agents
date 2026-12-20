@@ -32,6 +32,10 @@ import {
   calculateMaxToolResultChars,
   HARD_MAX_TOOL_RESULT_CHARS,
 } from '@/utils/truncation';
+import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+} from '@/tools/toolDispatch';
 import { withInstructionlessHandoffCue } from '@/messages/handoffCue';
 import { HandoffRouting, handoffStateAnnotation } from './handoff';
 import { serializeToolContentBounded } from '@/utils/toolContent';
@@ -123,6 +127,32 @@ function graphToolName(tool: unknown): string | undefined {
  * unmatched `tool_use`. Matched by the gathered ids AND by transfer name
  * (sibling blocks have no collectable id here). String content passes through.
  */
+function resolveDispatchedCallName(toolCall: {
+  name?: string;
+  args?: Record<string, unknown>;
+}): string | undefined {
+  if (
+    toolCall.name === TOOL_DISPATCHER_NAME &&
+    typeof toolCall.args?.name === 'string'
+  ) {
+    return toolCall.args.name;
+  }
+  return toolCall.name;
+}
+
+function resolveDispatchedToolMessageName(
+  toolMessage: ToolMessage
+): string | undefined {
+  const dispatched = toolMessage.additional_kwargs[DISPATCHED_TOOL_NAME_KEY];
+  if (
+    toolMessage.name === TOOL_DISPATCHER_NAME &&
+    typeof dispatched === 'string'
+  ) {
+    return dispatched;
+  }
+  return toolMessage.name;
+}
+
 function filterTransferToolUseBlocks(
   content: AIMessage['content'],
   transferToolCallIds: ReadonlySet<string>
@@ -141,10 +171,19 @@ function filterTransferToolUseBlocks(
       typeof block === 'object' &&
       (block as { type?: string } | null)?.type === 'tool_use'
     ) {
-      const toolUse = block as { id?: string; name?: string };
+      const toolUse = block as {
+        id?: string;
+        name?: string;
+        input?: Record<string, unknown>;
+      };
+      const resolvedName =
+        toolUse.name === TOOL_DISPATCHER_NAME &&
+        typeof toolUse.input?.name === 'string'
+          ? toolUse.input.name
+          : toolUse.name;
       if (
         (toolUse.id != null && transferToolCallIds.has(toolUse.id)) ||
-        isTransferToolName(toolUse.name)
+        isTransferToolName(resolvedName)
       ) {
         continue;
       }
@@ -1153,11 +1192,8 @@ export class MultiAgentGraph extends StandardGraph {
       if (msg.getType() === 'ai') {
         const aiMsg = msg as AIMessage | AIMessageChunk;
         for (const toolCall of aiMsg.tool_calls ?? []) {
-          if (
-            toolCall.id != null &&
-            (toolCall.name.startsWith(Constants.LC_TRANSFER_TO_) ||
-              toolCall.name === 'conditional_transfer')
-          ) {
+          const callName = resolveDispatchedCallName(toolCall);
+          if (toolCall.id != null && isTransferToolName(callName)) {
             activeTransferToolCallIds.add(toolCall.id);
           }
         }
@@ -1181,7 +1217,7 @@ export class MultiAgentGraph extends StandardGraph {
       if (msg.getType() !== 'tool') continue;
 
       const candidateMsg = msg as ToolMessage;
-      const toolName = candidateMsg.name;
+      const toolName = resolveDispatchedToolMessageName(candidateMsg);
 
       if (
         typeof toolName !== 'string' ||
@@ -1269,22 +1305,15 @@ export class MultiAgentGraph extends StandardGraph {
     for (const msg of messages) {
       if (msg.getType() === 'tool') {
         const tm = msg as ToolMessage;
-        const tName = tm.name;
-        if (
-          typeof tName === 'string' &&
-          (tName.startsWith(Constants.LC_TRANSFER_TO_) ||
-            tName === 'conditional_transfer')
-        ) {
+        const tName = resolveDispatchedToolMessageName(tm);
+        if (typeof tName === 'string' && isTransferToolName(tName)) {
           transferToolCallIds.add(tm.tool_call_id);
         }
       } else if (msg.getType() === 'ai') {
         const aiMsg = msg as AIMessage | AIMessageChunk;
         for (const toolCall of aiMsg.tool_calls ?? []) {
-          if (
-            toolCall.id != null &&
-            (toolCall.name.startsWith(Constants.LC_TRANSFER_TO_) ||
-              toolCall.name === 'conditional_transfer')
-          ) {
+          const callName = resolveDispatchedCallName(toolCall);
+          if (toolCall.id != null && isTransferToolName(callName)) {
             transferToolCallIds.add(toolCall.id);
           }
         }
