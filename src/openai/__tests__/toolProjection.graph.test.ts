@@ -160,6 +160,7 @@ async function setup(
     toolEnd?: boolean;
     noProjection?: boolean;
     clientDelegatedToolNames?: readonly string[];
+    toolRegistry?: t.LCToolRegistry;
     usage?: t.EventHandler;
   } = {}
 ) {
@@ -200,6 +201,7 @@ async function setup(
     graphConfig: {
       type: 'standard',
       toolEnd: options.toolEnd,
+      toolRegistry: options.toolRegistry,
       maxContextTokens: 100_000,
       llmConfig: {
         provider: Providers.OPENAI,
@@ -920,6 +922,33 @@ describe('graph ownership across provider and invoke boundaries', () => {
     );
     expect(fixture.executed).toHaveLength(0);
     expect(fixture.projected.size).toBe(0);
+  });
+
+  it('refuses a disabled tool instead of delegating it to the client', async () => {
+    const reply = new AIMessageChunk({
+      content: '',
+      tool_calls: [
+        { id: 'disabled-client', name: 'lookup', args: { city: 'Paris' } },
+      ],
+    });
+    const fixture = await setup(new InvokeModel(reply), {
+      clientDelegatedToolNames: ['lookup'],
+      toolRegistry: new Map([
+        ['lookup', { name: 'lookup', disabled: { reason: 'switched off' } }],
+      ]),
+      toolEnd: true,
+    });
+    await fixture.execute();
+    expect(fixture.executed).toHaveLength(0);
+    expect(fixture.accepted[0].toolCallDispositions).toEqual(['sdk']);
+    expect(fixture.projected.size).toBe(0);
+    expect(fixture.frames.every((delta) => delta.tool_calls == null)).toBe(
+      true
+    );
+    const toolResult = fixture.run
+      .getRunMessages()
+      ?.find((m) => m.getType() === 'tool');
+    expect(String(toolResult?.content ?? '')).toContain('switched off');
   });
 
   it('keeps a provider-owned server call and an SDK tool call off the client wire', async () => {

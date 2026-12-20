@@ -256,6 +256,10 @@ function getToolApprovalReplaySessionId(
     : hookSessionId;
 }
 
+type DispatcherCallEntry = ModelToolCall & { targetArgs: string };
+type DispatcherCallMap = Map<string, DispatcherCallEntry>;
+type ReadonlyDispatcherCallMap = ReadonlyMap<string, DispatcherCallEntry>;
+
 /**
  * Per-call batch context for `runTool`. Bundles every optional
  * batch-scoped value the method needs so the signature stays at
@@ -264,6 +268,8 @@ function getToolApprovalReplaySessionId(
 type RunToolBatchContext<T = unknown> = {
   /** Position of this call within the parent ToolNode batch. */
   batchIndex?: number;
+  /** Invocation-local dispatcher metadata keyed by tool call id. */
+  dispatcherCalls?: ReadonlyDispatcherCallMap;
   /** Batch turn shared across every call in the batch. */
   turn?: number;
   /** Registry partition scope (run id or anonymous batch id). */
@@ -463,6 +469,8 @@ type DispatchBatchContext = {
   preBatchSnapshot?: ToolOutputResolveView;
   /** Adds definitions this batch's results return, while the run it began in lasts. */
   addToolDefinitions?: (definitions: readonly t.LCTool[]) => void;
+  /** Invocation-local dispatcher metadata keyed by tool call id. */
+  dispatcherCalls?: ReadonlyDispatcherCallMap;
 };
 
 /**
@@ -1012,11 +1020,6 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private getToolAdditions?: () => ReadonlyMap<string, t.LCTool>;
   /** Whether the agent binds the dispatcher tool (`AgentInputs.toolDispatch`). */
   private toolDispatch: false | t.ToolDispatchOptions;
-  /** Dispatcher calls by id: everything inside the node sees the target, results leave under this call. */
-  private dispatcherCalls = new Map<
-    string,
-    ModelToolCall & { targetArgs: string }
-  >();
   /** Reference to Graph's sessions map for automatic session injection */
   private sessions?: t.ToolSessionMap;
   /** Partition within `sessions` owned by this agent's execution profile. */
@@ -1681,7 +1684,6 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   clearDirectPathTurns(): void {
     this.directPathTurns.clear();
     this.settledDirectResultsByBatch.clear();
-    this.dispatcherCalls.clear();
   }
 
   /**
@@ -1714,7 +1716,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private unwrapDispatcherCalls(
     calls: ToolCall[],
     refused: Map<ToolCall, string>,
-    rewrites: Map<string, ModelToolCall>
+    rewrites: Map<string, ModelToolCall>,
+    dispatcherCalls: DispatcherCallMap
   ): ToolCall[] {
     return calls.map((call) => {
       const resolved = resolveDispatchedCall(
@@ -1736,7 +1739,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           this.directToolNames?.has(target.name) !== true
             ? this.coerceEventToolArgs(target.name, target.args)
             : target.args;
-        this.dispatcherCalls.set(call.id, {
+        dispatcherCalls.set(call.id, {
           ...resolved.modelCall,
           targetArgs: serializeToolContentBounded(
             targetArgs,
@@ -1760,8 +1763,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     });
   }
 
-  private toModelToolCall(toolCall: t.ProcessedToolCall): t.ProcessedToolCall {
-    const call = this.dispatcherCalls.get(toolCall.id);
+  private toModelToolCall(
+    toolCall: t.ProcessedToolCall,
+    dispatcherCalls?: ReadonlyDispatcherCallMap
+  ): t.ProcessedToolCall {
+    const call = dispatcherCalls?.get(toolCall.id);
     if (call == null) {
       return toolCall;
     }
@@ -1785,11 +1791,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   }
 
   private toModelMessages(
-    outputs: (BaseMessage | Command)[]
+    outputs: (BaseMessage | Command)[],
+    dispatcherCalls?: ReadonlyDispatcherCallMap
   ): (BaseMessage | Command)[] {
+    if (dispatcherCalls == null || dispatcherCalls.size === 0) {
+      return outputs;
+    }
     for (const output of outputs) {
       if (ToolMessage.isInstance(output)) {
-        const dispatched = this.dispatcherCalls.get(output.tool_call_id);
+        const dispatched = dispatcherCalls.get(output.tool_call_id);
         if (dispatched != null) {
           const targetName = output.name;
           if (
@@ -1807,7 +1817,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       } else if (isCommand(output)) {
         const update = output.update as Record<string, unknown> | undefined;
         if (update != null && Array.isArray(update.messages)) {
-          this.toModelMessages(update.messages as (BaseMessage | Command)[]);
+          this.toModelMessages(
+            update.messages as (BaseMessage | Command)[],
+            dispatcherCalls
+          );
         }
       }
     }
@@ -2552,7 +2565,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }
       // The handler would complete a dispatched call under the target's name;
       // the completion loop reports it under the dispatcher call instead.
-      if (this.errorHandler && !this.dispatcherCalls.has(call.id ?? '')) {
+      if (
+        this.errorHandler &&
+        batchContext.dispatcherCalls?.has(call.id ?? '') !== true
+      ) {
         try {
           const dispatched = await this.errorHandler(
             {
@@ -3871,7 +3887,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       string,
       ReadonlyMap<string, string>
     >,
-    errorOwnership?: ToolErrorOwnership
+    errorOwnership?: ToolErrorOwnership,
+    dispatcherCalls?: ReadonlyDispatcherCallMap
   ): Promise<void> {
     const ownership = errorOwnership ?? this.looseErrorOwnership;
     for (let i = 0; i < calls.length; i++) {
@@ -3995,7 +4012,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             id: stepId,
             index: turn,
             type: 'tool_call' as const,
-            tool_call: this.toModelToolCall(tool_call),
+            tool_call: this.toModelToolCall(tool_call, dispatcherCalls),
             completed_at: Date.now(),
           },
         },
@@ -4402,7 +4419,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             undefined,
             undefined,
             undefined,
-            item.args
+            item.args,
+            batchContext.dispatcherCalls
           );
           if (hookRegistry?.hasHookFor('PermissionDenied', runId) === true) {
             executeHooks({
@@ -4798,7 +4816,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               entry.call.name,
               persistedArgs(entry.call.id, entry.args),
               truncatedResponse,
-              config
+              config,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              batchContext.dispatcherCalls
             );
             continue;
           }
@@ -4895,7 +4919,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         undefined,
         undefined,
         undefined,
-        rejection.additional_kwargs as t.ToolMessageRefMetadata
+        rejection.additional_kwargs as t.ToolMessageRefMetadata,
+        undefined,
+        batchContext.dispatcherCalls
       );
     }
     const injected: BaseMessage[] = [];
@@ -5053,7 +5079,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             request,
             config,
             earlyRefMeta,
-            persistedArgs(result.toolCallId, request.args)
+            persistedArgs(result.toolCallId, request.args),
+            batchContext.dispatcherCalls
           ).then(
             (dispatched) => {
               if (!dispatched) {
@@ -5420,7 +5447,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             }),
             receivedAtById.get(result.toolCallId) ?? result.received_at,
             refMeta,
-            request?.args
+            request?.args,
+            batchContext.dispatcherCalls
           );
         }
 
@@ -5754,7 +5782,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     outcome?: string,
     receivedAt?: number,
     refMeta?: t.ToolMessageRefMetadata,
-    resolvedArgs?: Record<string, unknown>
+    resolvedArgs?: Record<string, unknown>,
+    dispatcherCalls?: ReadonlyDispatcherCallMap
   ): Promise<boolean> {
     const stepId = this.toolCallStepIds?.get(toolCallId) ?? '';
     if (!stepId) {
@@ -5773,15 +5802,18 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           id: stepId,
           index: turn ?? this.toolUsageCount.get(toolName) ?? 0,
           type: 'tool_call' as const,
-          tool_call: this.toModelToolCall({
-            ...this.buildCompletionArgs(args, resolvedArgs),
-            name: toolName,
-            id: toolCallId,
-            ...buildCompletionRefFields(refMeta),
-            output,
-            progress: 1,
-            ...(outcome != null && { outcome }),
-          } as t.ProcessedToolCall),
+          tool_call: this.toModelToolCall(
+            {
+              ...this.buildCompletionArgs(args, resolvedArgs),
+              name: toolName,
+              id: toolCallId,
+              ...buildCompletionRefFields(refMeta),
+              output,
+              progress: 1,
+              ...(outcome != null && { outcome }),
+            } as t.ProcessedToolCall,
+            dispatcherCalls
+          ),
           completed_at: receivedAt ?? Date.now(),
         },
       },
@@ -5802,7 +5834,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     request: t.ToolCallRequest,
     config: RunnableConfig,
     refMeta?: t.ToolMessageRefMetadata,
-    persistedArgs?: Record<string, unknown>
+    persistedArgs?: Record<string, unknown>,
+    dispatcherCalls?: ReadonlyDispatcherCallMap
   ): Promise<boolean> {
     const output =
       result.status === 'error'
@@ -5829,7 +5862,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }),
       result.received_at,
       refMeta,
-      request.args
+      request.args,
+      dispatcherCalls
     );
   }
 
@@ -6249,7 +6283,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       config,
       batchContext
     );
-    const outputs = this.toModelMessages([...toolMessages, ...injected]);
+    const outputs = this.toModelMessages(
+      [...toolMessages, ...injected],
+      batchContext.dispatcherCalls
+    );
     return (Array.isArray(input) ? outputs : { messages: outputs }) as T;
   }
 
@@ -6361,6 +6398,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
      *  otherwise overwrite the replacement message). */
     let promotedAiMessage: AIMessage | undefined;
     let invalidCallResults: ToolMessage[] = [];
+    const dispatcherCalls: DispatcherCallMap = new Map();
+    const rewrittenDispatches = new Map<string, ModelToolCall>();
 
     if (this.isSendInput(input)) {
       const sendRefusals = new Map<ToolCall, string>();
@@ -6368,12 +6407,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       const [sendCall] = this.unwrapDispatcherCalls(
         [input.lg_tool_call],
         sendRefusals,
-        sendRewrites
+        sendRewrites,
+        dispatcherCalls
       );
       // A Send carries no assistant message to rewrite, so a direct call to a
       // deferred tool keeps the target's name in its result.
       for (const id of sendRewrites.keys()) {
-        this.dispatcherCalls.delete(id);
+        dispatcherCalls.delete(id);
       }
       const sendRefusal = sendRefusals.get(sendCall);
       if (sendRefusal != null) {
@@ -6405,6 +6445,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           batchScopeId,
           preBatchSnapshot: batchReferenceSnapshot,
           addToolDefinitions,
+          dispatcherCalls,
         });
       }
       // Same per-batch sink the message-state branches use so
@@ -6442,6 +6483,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           additionalContextsSink: directAdditionalContexts,
           replayBatchKey: sendReplayBatchKey,
           runInput: sendState as T,
+          dispatcherCalls,
         }
       );
       outputs =
@@ -6467,7 +6509,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         config,
         resolvedArgsByCallId,
         codeSessionBaselineByCallId,
-        errorOwnership
+        errorOwnership,
+        dispatcherCalls
       );
     } else {
       let messages: BaseMessage[];
@@ -6501,11 +6544,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           );
 
       const refusedDispatches = new Map<ToolCall, string>();
-      const rewrittenDispatches = new Map<string, ModelToolCall>();
       const toolCalls = this.unwrapDispatcherCalls(
         aiMessage.tool_calls ?? [],
         refusedDispatches,
-        rewrittenDispatches
+        rewrittenDispatches,
+        dispatcherCalls
       );
 
       if (this.loadRuntimeTools) {
@@ -6650,8 +6693,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           // The history keeps the direct call, so its result keeps the
           // target's name, as for a Send.
           for (const id of rewrittenDispatches.keys()) {
-            this.dispatcherCalls.delete(id);
+            dispatcherCalls.delete(id);
           }
+          rewrittenDispatches.clear();
         }
       }
 
@@ -6688,6 +6732,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             batchScopeId,
             preBatchSnapshot: batchReferenceSnapshot,
             addToolDefinitions,
+            dispatcherCalls,
           });
         }
 
@@ -6766,6 +6811,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 replayCallPositions,
                 approvalScopeCallIds,
                 runInput: input as T,
+                dispatcherCalls,
               }
             )
             : [];
@@ -6797,7 +6843,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             config,
             resolvedArgsByCallId,
             codeSessionBaselineByCallId,
-            errorOwnership
+            errorOwnership,
+            dispatcherCalls
           );
           for (let i = 0; i < directCalls.length; i++) {
             const settled = settledDirectResults?.get(
@@ -6821,6 +6868,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               preResolvedArgs: preResolvedEventArgs,
               preBatchSnapshot,
               addToolDefinitions,
+              dispatcherCalls,
             })
             : {
               toolMessages: [] as ToolMessage[],
@@ -6879,6 +6927,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             replayCallPositions,
             approvalScopeCallIds,
             runInput: input as T,
+            dispatcherCalls,
           }
         );
         await this.handleRunToolCompletions(
@@ -6887,7 +6936,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           config,
           resolvedArgsByCallId,
           codeSessionBaselineByCallId,
-          errorOwnership
+          errorOwnership,
+          dispatcherCalls
         );
         // Append accumulated additionalContexts as a single
         // HumanMessage so the next model turn sees them. Codex P2 #39.
@@ -6936,7 +6986,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }
     }
 
-    outputs = this.toModelMessages(outputs);
+    outputs = this.toModelMessages(outputs, dispatcherCalls);
 
     if (!outputs.some(isCommand)) {
       if (replayBatchKey != null) {
@@ -6946,14 +6996,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     }
 
     /**
-     * Carry the invalid-call promotion into handoff commands. A handoff
-     * tool's Command snapshots `update.messages` from the PRE-promotion
-     * state (MultiAgentGraph builds a filtered same-id copy of the original
-     * AI message), and commands apply after the sibling reducer updates —
-     * so the stale copy would overwrite the replacement message, and a
-     * Send handoff's child state could omit the synthesized results
-     * entirely. Patch each command's same-id AI message with the promotion
-     * and append any missing synthesized results.
+     * Carry the invalid-call promotion and direct-call dispatcher rewrites into
+     * handoff commands. A handoff tool's Command snapshots `update.messages`
+     * from the PRE-promotion state (MultiAgentGraph builds a filtered same-id
+     * copy of the original AI message), and commands apply after the sibling
+     * reducer updates, so the stale copy would overwrite the replacement
+     * message, and a Send handoff's child state could omit the synthesized
+     * results entirely. Patch each command's same-id AI message with the
+     * rewrite/promotion and append any missing synthesized results.
      */
     if (promotedAiMessage != null) {
       outputs = outputs.map((output) =>
@@ -6961,7 +7011,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           ? patchCommandUpdateForPromotedInvalidCalls(
             output,
               promotedAiMessage!,
-              invalidCallResults
+              invalidCallResults,
+              rewrittenDispatches
           )
           : output
       );
@@ -7274,14 +7325,15 @@ function normalizeInvalidCallName(name: string | undefined | null): string {
 function patchCommandUpdateForPromotedInvalidCalls(
   command: Command,
   promoted: AIMessage,
-  invalidResults: ToolMessage[]
+  invalidResults: ToolMessage[],
+  rewrittenDispatches: ReadonlyMap<string, ModelToolCall> = new Map()
 ): Command {
   const update = command.update as { messages?: BaseMessage[] } | undefined;
   const messages = update?.messages;
   if (
     !Array.isArray(messages) ||
     promoted.id == null ||
-    invalidResults.length === 0
+    (invalidResults.length === 0 && rewrittenDispatches.size === 0)
   ) {
     return command;
   }
@@ -7295,7 +7347,14 @@ function patchCommandUpdateForPromotedInvalidCalls(
     if (!isAIMessage(msg) || msg.id !== promoted.id) {
       return msg;
     }
-    const existingIds = new Set((msg.tool_calls ?? []).map((call) => call.id));
+    const base =
+      rewrittenDispatches.size > 0
+        ? rewriteDispatchedToolCalls(msg, rewrittenDispatches)
+        : msg;
+    if (invalidResults.length === 0) {
+      return base;
+    }
+    const existingIds = new Set((base.tool_calls ?? []).map((call) => call.id));
     const promotedEntries = invalidResults
       .filter((result) => !existingIds.has(result.tool_call_id))
       .map((result) => ({
@@ -7305,13 +7364,13 @@ function patchCommandUpdateForPromotedInvalidCalls(
         type: 'tool_call' as const,
       }));
     return new AIMessage({
-      id: msg.id,
+      id: base.id,
       content: promoted.content,
-      name: msg.name,
-      additional_kwargs: msg.additional_kwargs,
-      response_metadata: msg.response_metadata,
-      usage_metadata: msg.usage_metadata,
-      tool_calls: [...(msg.tool_calls ?? []), ...promotedEntries],
+      name: base.name,
+      additional_kwargs: base.additional_kwargs,
+      response_metadata: base.response_metadata,
+      usage_metadata: base.usage_metadata,
+      tool_calls: [...(base.tool_calls ?? []), ...promotedEntries],
       invalid_tool_calls: promoted.invalid_tool_calls,
     });
   });

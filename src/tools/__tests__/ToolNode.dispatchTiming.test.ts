@@ -1658,4 +1658,129 @@ describe('call_tool dispatcher', () => {
       }),
     });
   });
+
+  it('rewrites assistant snapshots carried inside Command.update.messages for direct deferred calls', async () => {
+    const cmdTool = tool(
+      async (_input, runtime) => {
+        const state = (
+          runtime as { state?: { messages?: Array<AIMessage | ToolMessage> } }
+        ).state;
+        const prior = state?.messages ?? [];
+        return new Command({
+          update: {
+            messages: [
+              ...prior,
+              new ToolMessage({
+                content: 'command-ok',
+                name: 'cmd_target',
+                tool_call_id: 'call_cmd_direct',
+              }),
+            ],
+          },
+        });
+      },
+      {
+        name: 'cmd_target',
+        description: 'Returns a Command with state snapshot',
+        schema: z.object({}),
+      }
+    ) as StructuredToolInterface;
+
+    const node = new ToolNode({
+      tools: [cmdTool],
+      toolDefinitions: new Map([
+        ['cmd_target', { name: 'cmd_target', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          id: 'ai_cmd_snap',
+          content: '',
+          tool_calls: [{ id: 'call_cmd_direct', name: 'cmd_target', args: {} }],
+        }),
+      ],
+    })) as Array<{ messages?: Array<AIMessage | ToolMessage> } | Command>;
+
+    const cmd = (Array.isArray(result) ? result : [result]).find(
+      (item): item is Command => item instanceof Command
+    )!;
+    expect(cmd).toBeDefined();
+    const msgs = (cmd.update as { messages: Array<AIMessage | ToolMessage> })
+      .messages;
+    const aiSnapshot = msgs.find((m) => m.id === 'ai_cmd_snap') as AIMessage;
+    const toolMsg = msgs.find((m) => ToolMessage.isInstance(m)) as ToolMessage;
+    expect(aiSnapshot.tool_calls?.[0]).toMatchObject({
+      id: 'call_cmd_direct',
+      name: 'call_tool',
+      args: { name: 'cmd_target', arguments: '{}' },
+    });
+    expect(toolMsg).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_cmd_direct',
+      additional_kwargs: expect.objectContaining({
+        dispatched_tool_name: 'cmd_target',
+      }),
+    });
+  });
+
+  it('keeps dispatcher metadata invocation-local so reused tool call IDs do not leak across calls', async () => {
+    const echoTool = tool(async ({ q }: { q: string }) => `echo:${q}`, {
+      name: 'echo_tool',
+      description: 'Echoes text',
+      schema: z.object({ q: z.string() }),
+    }) as StructuredToolInterface;
+    const lateTool = tool(async ({ q }: { q: string }) => `late:${q}`, {
+      name: 'late_tool',
+      description: 'Deferred tool',
+      schema: z.object({ q: z.string() }),
+    }) as StructuredToolInterface;
+
+    const node = new ToolNode({
+      tools: [echoTool, lateTool],
+      toolDefinitions: new Map([
+        ['echo_tool', { name: 'echo_tool' }],
+        ['late_tool', { name: 'late_tool', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const first = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'shared_call_id',
+              name: 'call_tool',
+              args: { name: 'late_tool', arguments: '{"q":"one"}' },
+            },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+    expect(first.messages[0]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'shared_call_id',
+      content: 'late:one',
+    });
+
+    const second = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            { id: 'shared_call_id', name: 'echo_tool', args: { q: 'two' } },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+    expect(second.messages[0]).toMatchObject({
+      name: 'echo_tool',
+      tool_call_id: 'shared_call_id',
+      content: 'echo:two',
+    });
+  });
 });

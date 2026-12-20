@@ -1768,7 +1768,12 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       ) {
         throw new ToolResultProtectionError('unsupported');
       }
-      this.clientDelegatedToolNames = new Set(clientDelegatedToolNames);
+      const activeDelegated = clientDelegatedToolNames.filter(
+        (name) => !this.isAgentToolDisabled(agents[0], name)
+      );
+      if (activeDelegated.length > 0) {
+        this.clientDelegatedToolNames = new Set(activeDelegated);
+      }
     }
 
     if (agents.length === 0) {
@@ -1834,6 +1839,44 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       ...result,
       messages: [createRemoveAllMessage(), ...result.messages],
     };
+  }
+
+  private isAgentToolDisabled(
+    agent:
+      | Pick<t.AgentInputs, 'toolDefinitions' | 'toolRegistry'>
+      | AgentContext
+      | undefined,
+    name: string
+  ): boolean {
+    if (agent == null) {
+      return false;
+    }
+    const registryDef = agent.toolRegistry?.get(name);
+    if (registryDef?.disabled != null) {
+      return true;
+    }
+    return (
+      agent.toolDefinitions?.some(
+        (def) => def.name === name && def.disabled != null
+      ) === true
+    );
+  }
+
+  private getEffectiveClientDelegatedToolNames(
+    agentContext: AgentContext | undefined
+  ): ReadonlySet<string> | undefined {
+    const delegated = this.clientDelegatedToolNames;
+    if (delegated == null || delegated.size === 0) {
+      return undefined;
+    }
+    let filtered: Set<string> | undefined;
+    for (const name of delegated) {
+      if (this.isAgentToolDisabled(agentContext, name)) {
+        filtered ??= new Set(delegated);
+        filtered.delete(name);
+      }
+    }
+    return filtered ?? delegated;
   }
 
   /** Rotates the Langfuse identities that must never cross fresh executions. */
@@ -5569,7 +5612,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             v4(),
             agentId,
             this.invokedToolIds,
-            this.clientDelegatedToolNames
+            this.getEffectiveClientDelegatedToolNames(agentContext)
           );
           // Awaited, registry-only: no trace replay, usage recording or side effects.
           // Detached calls prevent a consumer from changing tools about to execute.
@@ -6073,7 +6116,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       if (this.summarizeOnlyAgentId != null) {
         return END;
       }
-      const delegatedNames = this.clientDelegatedToolNames;
+      const delegatedNames =
+        this.getEffectiveClientDelegatedToolNames(agentContext);
       if (delegatedNames != null && delegatedNames.size > 0) {
         const { messages } = state as t.BaseGraphState;
         const last = messages[messages.length - 1] as
