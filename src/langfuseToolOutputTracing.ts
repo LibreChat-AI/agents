@@ -26,6 +26,11 @@ import {
   shouldDropLangfuseSpan,
 } from '@/langfuseTraceShaping';
 import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+  extractDispatchedToolName,
+} from '@/tools/toolDispatch';
+import {
   resolveToolOutputTracingConfigForSpan,
   resolveLangfuseConfigForSpan,
 } from '@/langfuseRuntimeScope';
@@ -209,6 +214,42 @@ function getSerializedToolCallId(
   );
 }
 
+function getDispatchedToolNameFromValue(
+  value: Record<string, unknown>
+): string | undefined {
+  const fromKwargs =
+    getNestedStringField(
+      value,
+      'additional_kwargs',
+      DISPATCHED_TOOL_NAME_KEY
+    ) ??
+    getNestedStringField(value, 'kwargs', DISPATCHED_TOOL_NAME_KEY) ??
+    (isRecord(value.kwargs)
+      ? getNestedStringField(
+        value.kwargs,
+        'additional_kwargs',
+        DISPATCHED_TOOL_NAME_KEY
+      )
+      : undefined) ??
+    (isRecord(value.data)
+      ? getNestedStringField(
+        value.data,
+        'additional_kwargs',
+        DISPATCHED_TOOL_NAME_KEY
+      )
+      : undefined);
+  if (fromKwargs != null) {
+    return fromKwargs;
+  }
+  const fn = isRecord(value.function) ? value.function : undefined;
+  return (
+    extractDispatchedToolName(value.args) ??
+    extractDispatchedToolName(value.input) ??
+    extractDispatchedToolName(value.arguments) ??
+    extractDispatchedToolName(fn?.arguments)
+  );
+}
+
 function getSerializedToolName(
   value: Record<string, unknown>,
   redactionContext?: RedactionContext
@@ -222,6 +263,22 @@ function getSerializedToolName(
     getNestedStringField(value, 'additional_kwargs', 'name') ??
     getNestedStringField(value, 'data', 'name') ??
     (role != null && role.toLowerCase() !== 'tool' ? role : undefined);
+
+  if (explicitName === TOOL_DISPATCHER_NAME) {
+    const dispatchedTarget = getDispatchedToolNameFromValue(value);
+    if (dispatchedTarget != null) {
+      return dispatchedTarget;
+    }
+    const toolCallId = getSerializedToolCallId(value);
+    const mapped =
+      toolCallId != null
+        ? redactionContext?.toolNamesByCallId.get(toolCallId)
+        : undefined;
+    if (mapped != null) {
+      return mapped;
+    }
+    return explicitName;
+  }
 
   if (explicitName != null) {
     return explicitName;
@@ -571,7 +628,13 @@ function collectRedactionContext(
   const toolCallId = getSerializedToolCallId(value);
   const toolName = getSerializedToolName(value);
   if (toolCallId != null && toolName != null) {
-    redactionContext.toolNamesByCallId.set(toolCallId, toolName);
+    const existing = redactionContext.toolNamesByCallId.get(toolCallId);
+    if (
+      existing == null ||
+      (existing === TOOL_DISPATCHER_NAME && toolName !== TOOL_DISPATCHER_NAME)
+    ) {
+      redactionContext.toolNamesByCallId.set(toolCallId, toolName);
+    }
   }
 
   if (getStringField(value, 'type') === 'image_generation_call') {

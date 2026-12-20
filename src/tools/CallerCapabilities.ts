@@ -59,6 +59,7 @@ export function applyCallerCapabilityDefinitionOverrides(
       ...toolDef,
       allowed_callers: override.allowed_callers,
       defer_loading: override.defer_loading,
+      ...(override.disabled !== undefined && { disabled: override.disabled }),
     };
   });
 }
@@ -122,7 +123,8 @@ export function resolveCallerCapabilityProjection(
       continue;
     }
     const allowsDirect = allowsToolCaller(toolDef, 'direct');
-    const allowsCodeExecution = allowsToolCaller(toolDef, 'code_execution');
+    const allowsCodeExecution =
+      allowsToolCaller(toolDef, 'code_execution') && toolDef.disabled == null;
     if (allowsDirect) {
       directTools.push(toolDef);
     }

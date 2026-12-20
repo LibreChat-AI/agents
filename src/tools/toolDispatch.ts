@@ -7,6 +7,39 @@ import { allowsToolCaller } from './CallerCapabilities';
 
 export const TOOL_DISPATCHER_NAME = 'call_tool';
 
+/** Non-wire metadata key on a dispatched ToolMessage preserving the executed target for tracing/redaction. */
+export const DISPATCHED_TOOL_NAME_KEY = 'dispatched_tool_name';
+
+/** Extracts the dispatched target tool name from dispatcher call args (object or JSON string). */
+export function extractDispatchedToolName(args: unknown): string | undefined {
+  if (args == null) {
+    return undefined;
+  }
+  let record: Record<string, unknown> | undefined;
+  if (typeof args === 'object' && !Array.isArray(args)) {
+    record = args as Record<string, unknown>;
+  } else if (typeof args === 'string' && args.trim() !== '') {
+    try {
+      const parsed: unknown = JSON.parse(args);
+      if (
+        parsed != null &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed)
+      ) {
+        record = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  const target = record?.name;
+  return typeof target === 'string' &&
+    target !== '' &&
+    target !== TOOL_DISPATCHER_NAME
+    ? target
+    : undefined;
+}
+
 /** Normalizes `AgentInputs.toolDispatch`; `false` when the host did not opt in. */
 export function resolveToolDispatch(
   config: boolean | t.ToolDispatchOptions | undefined

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { tool } from '@langchain/core/tools';
 import { RunnableLambda } from '@langchain/core/runnables';
+import { LangfuseOtelSpanAttributes } from '@langfuse/core';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
@@ -13,8 +14,13 @@ import {
   MessagesAnnotation,
 } from '@langchain/langgraph';
 import type { StructuredToolInterface } from '@langchain/core/tools';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import type { PreToolUseHookOutput } from '@/hooks';
 import type * as t from '@/types';
+import {
+  LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
+  redactLangfuseSpanToolOutputs,
+} from '@/langfuseToolOutputTracing';
 import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
 import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
 import * as events from '@/utils/events';
@@ -1167,5 +1173,154 @@ describe('call_tool dispatcher', () => {
       name: 'call_tool',
       dispatched: { name: 'dynamic_late_tool', args: '{"q":"dyn"}' },
     });
+  });
+
+  it('enforces toolRegistry caller overrides when resolving dispatched targets', async () => {
+    const requests: t.ToolCallRequest[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          requests.push(...(data as t.ToolExecuteBatchRequest).toolCalls);
+        }
+      });
+    const node = new ToolNode({
+      tools: [],
+      eventDrivenMode: true,
+      toolDefinitions: new Map([
+        ['code_only_tool', { name: 'code_only_tool', defer_loading: true }],
+      ]),
+      toolRegistry: new Map([
+        [
+          'code_only_tool',
+          {
+            name: 'code_only_tool',
+            defer_loading: true,
+            allowed_callers: ['code_execution'],
+          },
+        ],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_code_only',
+              name: 'call_tool',
+              args: { name: 'code_only_tool', arguments: '{}' },
+            },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    expect(requests).toEqual([]);
+    expect(result.messages[0]).toMatchObject({
+      name: 'call_tool',
+      status: 'error',
+    });
+  });
+
+  it('excludes disabled tools from programmatic inner tool execution', () => {
+    const disabledTool = makeTool('off_ptc_tool');
+    const activeTool = makeTool('on_ptc_tool');
+    const node = new ToolNode({
+      tools: [disabledTool, activeTool],
+      toolRegistry: new Map([
+        [
+          'off_ptc_tool',
+          {
+            name: 'off_ptc_tool',
+            allowed_callers: ['direct', 'code_execution'],
+            disabled: { reason: 'switched off' },
+          },
+        ],
+        [
+          'on_ptc_tool',
+          {
+            name: 'on_ptc_tool',
+            allowed_callers: ['direct', 'code_execution'],
+          },
+        ],
+      ]),
+    });
+
+    const programmatic = (
+      node as unknown as {
+        getProgrammaticTools: () => t.ProgrammaticCache;
+      }
+    ).getProgrammaticTools();
+
+    expect(programmatic.toolMap.has('off_ptc_tool')).toBe(false);
+    expect(programmatic.toolMap.has('on_ptc_tool')).toBe(true);
+    expect(programmatic.disallowedToolDefs?.map((d) => d.name)).toContain(
+      'off_ptc_tool'
+    );
+  });
+
+  it('preserves dispatched target identity for per-tool Langfuse output redaction', async () => {
+    const node = new ToolNode({
+      tools: [makeTool('secret_lookup', async () => 'TOP_SECRET_VALUE')],
+      toolDefinitions: new Map([
+        ['secret_lookup', { name: 'secret_lookup', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const aiMessage = new AIMessage({
+      content: '',
+      tool_calls: [
+        {
+          id: 'call_secret',
+          name: 'call_tool',
+          args: { name: 'secret_lookup', arguments: '{}' },
+        },
+      ],
+    });
+    const result = (await node.invoke({
+      messages: [aiMessage],
+    })) as { messages: ToolMessage[] };
+
+    const toolMsg = result.messages[0];
+    expect(toolMsg.name).toBe('call_tool');
+    expect(toolMsg.additional_kwargs.dispatched_tool_name).toBe(
+      'secret_lookup'
+    );
+
+    const span = {
+      name: 'ChatAnthropic',
+      attributes: {
+        [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: JSON.stringify([
+          {
+            role: 'assistant',
+            tool_calls: aiMessage.tool_calls,
+          },
+          {
+            role: 'tool',
+            name: toolMsg.name,
+            tool_call_id: toolMsg.tool_call_id,
+            content: toolMsg.content,
+            additional_kwargs: toolMsg.additional_kwargs,
+          },
+        ]),
+      },
+    } as unknown as ReadableSpan;
+
+    redactLangfuseSpanToolOutputs(span, {
+      enabled: true,
+      redactedToolNames: new Set(['secret_lookup']),
+      redactedToolNameMatchMode: 'exact',
+      redactionText: LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
+    });
+
+    const serialized = String(
+      span.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+    );
+    expect(serialized).not.toContain('TOP_SECRET_VALUE');
+    expect(serialized).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
   });
 });

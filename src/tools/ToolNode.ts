@@ -83,6 +83,7 @@ import {
 } from '@/utils/toolContent';
 import {
   type CallerCapabilityProjection,
+  allowsToolCaller,
   createCallerCapabilityProjectionSnapshot,
   isToolDefinitionActive,
   isProgrammaticControlTool,
@@ -119,18 +120,19 @@ import {
   ToolOutputReferenceRegistry,
 } from '@/tools/toolOutputReferences';
 import {
+  DISPATCHED_TOOL_NAME_KEY,
+  canRewriteToolCalls,
+  resolveDispatchedCall,
+  resolveToolDispatch,
+  rewriteDispatchedToolCalls,
+} from '@/tools/toolDispatch';
+import {
   INTENT_ARG,
   readOutcomeFields,
   resolveToolOutcome,
   isIntentLabelProperty,
   outcomeFieldsFromResult,
 } from '@/tools/intentArg';
-import {
-  canRewriteToolCalls,
-  resolveDispatchedCall,
-  resolveToolDispatch,
-  rewriteDispatchedToolCalls,
-} from '@/tools/toolDispatch';
 import {
   inspectToolExecuteResult,
   createToolResultGate,
@@ -1683,6 +1685,27 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   }
 
   /**
+   * Resolves a tool's effective definition by merging schema-only `toolDefinitions`
+   * with runtime `toolRegistry` metadata overrides (`allowed_callers`, `defer_loading`,
+   * `disabled`), falling back to runtime `toolAdditions`.
+   */
+  private getEffectiveToolDefinition(name: string): t.LCTool | undefined {
+    const schemaDef = this.toolDefinitions?.get(name);
+    const registryDef = this.toolRegistry?.get(name);
+    if (schemaDef != null && registryDef != null) {
+      return {
+        ...schemaDef,
+        allowed_callers: registryDef.allowed_callers,
+        defer_loading: registryDef.defer_loading,
+        ...(registryDef.disabled !== undefined && {
+          disabled: registryDef.disabled,
+        }),
+      };
+    }
+    return schemaDef ?? registryDef ?? this.getToolAdditions?.().get(name);
+  }
+
+  /**
    * Replaces dispatched calls with their targets. A call that cannot be
    * resolved stays as is and its error is recorded in `refused`; `rewrites`
    * collects direct calls to deferred tools with the dispatcher call that
@@ -1699,10 +1722,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }
       const resolved = resolveDispatchedCall(
         call,
-        (name) =>
-          this.toolDefinitions?.get(name) ??
-          this.toolRegistry?.get(name) ??
-          this.getToolAdditions?.().get(name),
+        (name) => this.getEffectiveToolDefinition(name),
         this.toolDispatch
       );
       if ('error' in resolved) {
@@ -1772,8 +1792,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   ): (BaseMessage | Command)[] {
     for (const output of outputs) {
       if (ToolMessage.isInstance(output)) {
-        output.name =
-          this.dispatcherCalls.get(output.tool_call_id)?.name ?? output.name;
+        const dispatched = this.dispatcherCalls.get(output.tool_call_id);
+        if (dispatched != null) {
+          const targetName = output.name;
+          if (
+            targetName != null &&
+            targetName !== '' &&
+            targetName !== dispatched.name
+          ) {
+            output.additional_kwargs = {
+              ...output.additional_kwargs,
+              [DISPATCHED_TOOL_NAME_KEY]: targetName,
+            };
+          }
+          output.name = dispatched.name;
+        }
       }
     }
     return outputs;
@@ -1837,11 +1870,25 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const toolMap: t.ToolMap = new Map();
     const toolDefs: t.LCTool[] = [];
     const discoveredToolNames = new Set(this.getDiscoveredToolNames?.() ?? []);
+    const mergedDefs = mergeCallerCapabilityDefinitions(
+      this.toolDefinitions?.values(),
+      this.getRunToolRegistry()?.values()
+    );
     const executableCapabilities = resolveCallerCapabilityProjection(
-      this.toolRegistry?.values() ?? [],
+      mergedDefs,
       (toolDef) => isToolDefinitionActive(toolDef, discoveredToolNames)
     );
     const protectedToolDefs: t.LCTool[] = [];
+    const disabledToolDefs: t.LCTool[] = [];
+    for (const toolDef of mergedDefs) {
+      if (
+        toolDef.disabled != null &&
+        allowsToolCaller(toolDef, 'code_execution') &&
+        isToolDefinitionActive(toolDef, discoveredToolNames)
+      ) {
+        disabledToolDefs.push({ name: toolDef.name });
+      }
+    }
     for (const toolDef of executableCapabilities.codeExecutionTools) {
       if (this.protectedResultGate(toolDef.name) != null) {
         protectedToolDefs.push({ name: toolDef.name });
@@ -1862,13 +1909,25 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     }
     const activeCapabilities = this.getCallerCapabilityProjection();
 
+    const disallowedNames = new Set<string>();
+    const disallowedToolDefs: t.LCTool[] = [];
+    for (const toolDef of [
+      ...activeCapabilities.directOnlyTools.filter(
+        (def) => !isProgrammaticControlTool(def.name)
+      ),
+      ...protectedToolDefs,
+      ...disabledToolDefs,
+    ]) {
+      if (!disallowedNames.has(toolDef.name)) {
+        disallowedNames.add(toolDef.name);
+        disallowedToolDefs.push({ name: toolDef.name });
+      }
+    }
+
     return {
       toolMap,
       toolDefs,
-      disallowedToolDefs: activeCapabilities.directOnlyTools
-        .filter((toolDef) => !isProgrammaticControlTool(toolDef.name))
-        .map((toolDef) => ({ name: toolDef.name }))
-        .concat(protectedToolDefs),
+      disallowedToolDefs,
     };
   }
 
