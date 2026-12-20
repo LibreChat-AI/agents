@@ -2183,6 +2183,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           hookContext: {
             registry: this.hookRegistry,
             failClosedOnHookError: isBackgroundDenyMode(this.humanInTheLoop),
+            denyOnHookError: this.humanInTheLoop?.enabled === true,
             runId: (config.configurable?.run_id as string | undefined) ?? '',
             threadId: config.configurable?.thread_id as string | undefined,
             agentId: this.agentId,
