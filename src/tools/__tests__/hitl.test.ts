@@ -820,6 +820,71 @@ describe('ToolNode HITL — background deny policy', () => {
   });
 });
 
+describe('ToolNode HITL — foreground hook failure fails closed', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const failingHooks = (): HookRegistry => {
+    const hooks = new HookRegistry();
+    hooks.register('PreToolUse', {
+      internal: true,
+      hooks: [
+        async () => { throw new Error('classifier down'); },
+        async () => ({ decision: 'allow' }),
+      ],
+    });
+    return hooks;
+  };
+
+  it('asks for approval instead of dispatching an event tool', async () => {
+    mockEventDispatch([]);
+    const dispatch = jest.spyOn(events, 'safeDispatchCustomEvent');
+    const node = new ToolNode({
+      tools: [createSchemaStub('write_file')],
+      eventDrivenMode: true,
+      agentId: 'agent-x',
+      hookRegistry: failingHooks(),
+      humanInTheLoop: { enabled: true },
+    });
+    const graph = buildHITLGraph(node, [
+      { id: 'call_failed', name: 'write_file', args: { command: 'write' } },
+    ]);
+
+    const result = await graph.invoke({ messages: [] }, {
+      configurable: { thread_id: 'foreground-hook-failure-event' },
+    });
+
+    expect(isInterrupted<t.HumanInterruptPayload>(result)).toBe(true);
+    expect(dispatch.mock.calls.filter(([event]) => event === 'on_tool_execute')).toHaveLength(0);
+  });
+
+  it('asks for approval instead of running a direct tool', async () => {
+    const execute = jest.fn(async () => 'should not run');
+    const writeTool = tool(execute, {
+      name: 'write_file',
+      description: 'Writes files',
+      schema: z.object({ command: z.string() }),
+    });
+    const node = new ToolNode({
+      tools: [writeTool],
+      toolMap: new Map([['write_file', writeTool]]),
+      hookRegistry: failingHooks(),
+      humanInTheLoop: { enabled: true },
+    });
+    const graph = buildHITLGraph(node, [
+      { id: 'call_failed', name: 'write_file', args: { command: 'write' } },
+    ]);
+
+    const result = await graph.invoke({ messages: [] }, {
+      configurable: { thread_id: 'foreground-hook-failure-direct' },
+    });
+
+    expect(isInterrupted<t.HumanInterruptPayload>(result)).toBe(true);
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
 describe('ToolNode HITL — opt-out (`humanInTheLoop: { enabled: false }`) is fail-closed', () => {
   afterEach(() => {
     jest.restoreAllMocks();

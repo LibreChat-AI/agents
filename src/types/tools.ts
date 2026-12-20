@@ -1309,6 +1309,11 @@ export type ProgrammaticHookContext = {
   registry: import('@/hooks').HookRegistry | undefined;
   /** A detached HITL child must never execute an inner tool if its policy hook fails. */
   failClosedOnHookError?: boolean;
+  /**
+   * Foreground approval is on, so an inner call whose policy hook fails must be denied: the
+   * bridge cannot raise the approval prompt a direct call would get.
+   */
+  denyOnHookError?: boolean;
   runId: string;
   threadId?: string;
   agentId?: string;
