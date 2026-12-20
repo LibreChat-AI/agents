@@ -67,6 +67,7 @@ import { getGoogleGroundingMetadata } from '@/tools/search/google';
 import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { responsesSummaryText } from '@/messages/reasoningTypes';
+import { TOOL_DISPATCHER_NAME } from '@/tools/toolDispatch';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { applyTextEdits } from '@/tools/search/citations';
 import { isReasoningContentBlock } from '@/messages/core';
@@ -189,6 +190,7 @@ function hasAnthropicServerToolId(toolCall: ToolCall): boolean {
 function isEagerExecutionExcludedTool(
   name: string,
   graph: StandardGraph,
+  toolDefinitions: ReadonlyMap<string, t.LCTool>,
   agentContext?: AgentContext
 ): boolean {
   if (name === '') {
@@ -201,6 +203,18 @@ function isEagerExecutionExcludedTool(
   // A protected result must be inspected before its completion is published,
   // which only the committed ToolNode path guarantees.
   if (graph.toolResultProtection?.toolNames.includes(name) === true) {
+    return true;
+  }
+  // ToolNode unwraps dispatched calls and refuses disabled tools; a prestart
+  // would run them before that happens.
+  const toolDef =
+    toolDefinitions.get(name) ?? agentContext?.toolRegistry?.get(name);
+  const dispatch = (agentContext?.toolDispatch ?? false) !== false;
+  if (
+    (dispatch && name === TOOL_DISPATCHER_NAME) ||
+    toolDef?.disabled != null ||
+    (dispatch && toolDef?.defer_loading === true)
+  ) {
     return true;
   }
   // Run-scoped circuit breaker: once a prestart for this tool diverged from
@@ -845,20 +859,22 @@ function createEagerToolExecutionPlan(args: {
   // ToolNode execution; siblings may still eager-execute. Provider-executed
   // server tool calls (`srvtoolu_`, e.g. Anthropic web_search) already ran on
   // the provider side, so they are never dispatched to the host.
+  const toolDefinitions = new Map(
+    agentContext?.toolDefinitions?.map((def) => [def.name, def])
+  );
   const candidateToolCalls = unstartedToolCalls.filter(
     (toolCall) =>
       !hasAnthropicServerToolId(toolCall) &&
-      !isEagerExecutionExcludedTool(toolCall.name, graph, agentContext)
+      !isEagerExecutionExcludedTool(
+        toolCall.name,
+        graph,
+        toolDefinitions,
+        agentContext
+      )
   );
   if (candidateToolCalls.length === 0) {
     return [];
   }
-  const toolSchemas = new Map(
-    agentContext?.toolDefinitions?.map(({ name, parameters }) => [
-      name,
-      parameters,
-    ])
-  );
 
   // Eager execution must preserve ToolNode batch semantics exactly for every
   // unstarted call. If any candidate cannot be planned, fall back for that
@@ -897,7 +913,7 @@ function createEagerToolExecutionPlan(args: {
       ),
     })),
     usageCount: graph.getEagerEventToolUsageCount(agentContext?.agentId),
-    getToolSchema: (toolName) => toolSchemas.get(toolName),
+    getToolSchema: (toolName) => toolDefinitions.get(toolName)?.parameters,
   });
   if (plan == null) {
     return undefined;
@@ -1577,7 +1593,8 @@ export function getChunkContent({
       responsesSummaryText in chunk &&
       typeof chunk[responsesSummaryText] === 'string' &&
       (chunk.content === '' ||
-        (Array.isArray(chunk.content) && chunk.content.every(isReasoningContentBlock)))
+        (Array.isArray(chunk.content) &&
+          chunk.content.every(isReasoningContentBlock)))
     ) {
       return chunk[responsesSummaryText];
     }
@@ -2927,9 +2944,13 @@ export function createContentAggregator(): t.ContentAggregatorResult {
         }
       }
 
+      const dispatched = finalUpdate
+        ? (contentPart.tool_call as t.ToolCallPart).dispatched
+        : undefined;
       contentParts[index] = {
         type: ContentTypes.TOOL_CALL,
-        tool_call: newToolCall,
+        tool_call:
+          dispatched != null ? { ...newToolCall, dispatched } : newToolCall,
       };
       indexContentPart(index, contentParts[index]);
       indexedContentLength = Math.max(indexedContentLength, index + 1);
