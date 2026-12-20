@@ -4206,5 +4206,16 @@ describe('AgentContext', () => {
         ordered.map((tool) => ('name' in tool ? String(tool.name) : ''))
       ).toEqual(['bound_tool', 'call_tool', 'extra_tool']);
     });
+
+    it('rejects a configured tool named call_tool when toolDispatch is enabled', () => {
+      expect(() =>
+        createBasicContext({
+          agentConfig: {
+            toolDefinitions: [{ name: 'call_tool' }],
+            toolDispatch: true,
+          },
+        })
+      ).toThrow(/call_tool.*reserved/);
+    });
   });
 });

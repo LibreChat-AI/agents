@@ -393,6 +393,7 @@ export class AgentContext {
           | undefined) ?? []),
       ] as t.GraphTools;
     }
+    agentContext.assertNoDispatcherNameCollision();
     if (providerReasoningReplay === true) {
       agentContext.providerReasoningReplay = true;
       if (provider === Providers.ANTHROPIC) {
@@ -3070,7 +3071,25 @@ export class AgentContext {
    * 2. Discovered tools (from tool search)
    * @returns Array of tools to bind to model
    */
+  private assertNoDispatcherNameCollision(): void {
+    if (this.toolDispatch === false) {
+      return;
+    }
+    const collides =
+      (this.toolDefinitions?.some((def) => def.name === TOOL_DISPATCHER_NAME) ??
+        false) ||
+      [...(this.tools ?? []), ...(this.graphTools ?? [])].some((tool) =>
+        bindableToolNames(tool).includes(TOOL_DISPATCHER_NAME)
+      );
+    if (collides) {
+      throw new Error(
+        `Tool "${TOOL_DISPATCHER_NAME}" is reserved when toolDispatch is enabled.`
+      );
+    }
+  }
+
   getToolsForBinding(): t.GraphTools | undefined {
+    this.assertNoDispatcherNameCollision();
     const tools = this.getToolsWithoutDispatcher();
     if (this.toolDispatch === false) {
       return tools;
