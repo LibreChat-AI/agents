@@ -2082,6 +2082,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     capacity: number
   ): void {
     const runId = (config.configurable?.run_id as string | undefined) ?? '';
+    const effectiveDef = this.getEffectiveToolDefinition(call.name);
     if (
       call.name !== Constants.SUBAGENT ||
       call.id == null ||
@@ -2091,7 +2092,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       this.hookRegistry?.hasResultAlteringHooks(runId) === true ||
       this.eagerEventToolExecution?.excludeToolNames?.includes(call.name) ===
         true ||
-      this.getEffectiveToolDefinition(call.name)?.disabled != null ||
+      effectiveDef?.disabled != null ||
+      (this.toolDispatch !== false && effectiveDef?.defer_loading === true) ||
       this.protectedResultGate(call.name) != null
     ) {
       return;
@@ -6223,11 +6225,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       readFileIndices.forEach((origIdx, k) => {
         orderedToolMessages[origIdx] = readFileResult.toolMessages[k];
       });
-      const outputs: BaseMessage[] = [
+      const outputs = this.toModelMessages([
         ...orderedToolMessages,
         ...primaryResult.injected,
         ...readFileResult.injected,
-      ];
+      ]);
       return (Array.isArray(input) ? outputs : { messages: outputs }) as T;
     }
 

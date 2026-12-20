@@ -1551,11 +1551,14 @@ function startPreparedSubagents(
       toolCallIds: new Set(calls.map((call) => call.id!)),
     });
   }
+  const dispatchEnabled = (agentContext?.toolDispatch ?? false) !== false;
   for (const call of calls) {
+    const subagentDef = agentContext?.toolRegistry?.get(call.name);
     if (
       call.name === Constants.SUBAGENT &&
       graph.clientDelegatedToolNames?.has(call.name) !== true &&
-      agentContext?.toolRegistry?.get(call.name)?.disabled == null &&
+      subagentDef?.disabled == null &&
+      !(dispatchEnabled && subagentDef?.defer_loading === true) &&
       typeof call.args === 'object' &&
       !Array.isArray(call.args) &&
       !hasToolOutputReference(call.args)

@@ -1459,4 +1459,90 @@ describe('call_tool dispatcher', () => {
     expect(parsed.call_with).toBeUndefined();
     expect(parsed.next).toBeDefined();
   });
+
+  it('refuses prepared subagent prestart when subagent is deferred under toolDispatch', () => {
+    const invoked = jest.fn(async (): Promise<string> => 'ran');
+    const prepared = new PreparedSubagents();
+    prepared.begin('attempt-deferred');
+    const node = new ToolNode({
+      tools: [makeTool(Constants.SUBAGENT, invoked)],
+      toolDefinitions: new Map([
+        [Constants.SUBAGENT, { name: Constants.SUBAGENT, defer_loading: true }],
+      ]),
+      toolDispatch: { canDispatch: () => false },
+      preparedSubagents: prepared,
+    });
+
+    node.prestartSubagent(
+      {
+        id: 'call_sub_def',
+        name: Constants.SUBAGENT,
+        args: { description: 'Research', subagent_type: 'researcher' },
+      },
+      'attempt-deferred',
+      { configurable: { run_id: 'run-1' } },
+      2
+    );
+
+    expect(invoked).not.toHaveBeenCalled();
+  });
+
+  it('normalizes dispatched read_file ToolMessage name to call_tool on two-phase event batches', async () => {
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          const batch = data as t.ToolExecuteBatchRequest;
+          batch.resolve(
+            batch.toolCalls.map((tc) => ({
+              toolCallId: tc.id,
+              content: `ok:${tc.name}`,
+              status: 'success' as const,
+            }))
+          );
+        }
+      });
+
+    const node = new ToolNode({
+      tools: [],
+      eventDrivenMode: true,
+      toolDefinitions: new Map([
+        ['execute_code', { name: 'execute_code' }],
+        ['read_file', { name: 'read_file', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+      toolCallStepIds: new Map([
+        ['call_exec', 'step_exec'],
+        ['call_read', 'step_read'],
+      ]),
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            { id: 'call_exec', name: 'execute_code', args: { code: '1+1' } },
+            {
+              id: 'call_read',
+              name: 'call_tool',
+              args: { name: 'read_file', arguments: '{"path":"a.txt"}' },
+            },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    expect(result.messages[0]).toMatchObject({
+      name: 'execute_code',
+      tool_call_id: 'call_exec',
+    });
+    expect(result.messages[1]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_read',
+      additional_kwargs: expect.objectContaining({
+        dispatched_tool_name: 'read_file',
+      }),
+    });
+  });
 });

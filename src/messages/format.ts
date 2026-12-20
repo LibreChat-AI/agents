@@ -578,9 +578,9 @@ function getReplayBlocks(
         const { reasoningText, redactedContent } = block;
         if (
           reasoningText?.text != null &&
-          reasoningText.text !== '' &&
-          reasoningText.signature != null &&
-          reasoningText.signature !== ''
+            reasoningText.text !== '' &&
+            reasoningText.signature != null &&
+            reasoningText.signature !== ''
         ) {
           return [
             {
@@ -1882,9 +1882,7 @@ function formatAssistantMessage(
    * extra message after the tool results. Replayed signed reasoning among
    * that text keeps its order with it.
    */
-  const foldRoundText = (
-    aiMessage: RoleBearingMessage<AIMessage>
-  ): boolean => {
+  const foldRoundText = (aiMessage: RoleBearingMessage<AIMessage>): boolean => {
     const preserve = preserveTextContent === true;
     const text = joinTextParts(currentContent, preserve);
     if (
@@ -2127,13 +2125,14 @@ function formatAssistantMessage(
           ref,
           unresolved_refs,
           resolved_args: _resolvedArgs,
+          dispatched: _dispatched,
           output,
           outputFormat,
           roundId,
           providerItems,
           args: _args,
           ..._tool_call
-        } = part.tool_call as ToolCallPart;
+        } = part.tool_call as ToolCallPart & { dispatched?: unknown };
 
         // Skip invalid tool calls that have no name AND no output
         if (
@@ -2422,7 +2421,11 @@ function formatAssistantMessage(
       ) {
         continue;
       } else {
-        if (part.type === ContentTypes.TEXT && !preserveTextContent && !getTextContent(part).trim()) {
+        if (
+          part.type === ContentTypes.TEXT &&
+          !preserveTextContent &&
+          !getTextContent(part).trim()
+        ) {
           continue;
         }
         currentContent.push(part);
@@ -2457,11 +2460,17 @@ function formatAssistantMessage(
       appendAIMessage(content, currentContentProvenance);
     }
   } else if (currentContent.length > 0) {
-    const content = preserveTextContent && currentContent.every((part) => part.type === ContentTypes.TEXT)
-      ? currentContent.map(getTextContent).join('')
-      : toLangChainContent(currentContent);
+    const content =
+      preserveTextContent &&
+      currentContent.every((part) => part.type === ContentTypes.TEXT)
+        ? currentContent.map(getTextContent).join('')
+        : toLangChainContent(currentContent);
     appendAIMessage(content, currentContentProvenance);
-  } else if (preserveTextContent && shouldPreserveReasoningContent && pendingReasoningContent !== '') {
+  } else if (
+    preserveTextContent &&
+    shouldPreserveReasoningContent &&
+    pendingReasoningContent !== ''
+  ) {
     appendAIMessage('', currentContentProvenance);
   }
 
@@ -3144,7 +3153,10 @@ function findReplayStart(
   const [carrierIndex, carrierContentIndex] =
     summaryBoundary?.mode === 'coverage'
       ? [summaryBoundary.carrierIndex, summaryBoundary.carrierContentIndex]
-      : [summaryBoundary?.messageIndex ?? 0, summaryBoundary?.contentIndex ?? -1];
+      : [
+        summaryBoundary?.messageIndex ?? 0,
+        summaryBoundary?.contentIndex ?? -1,
+      ];
   /** Walked from the end: the last unreplayable message ends the walk. */
   for (let i = payload.length - 1; i >= carrierIndex; i--) {
     const message = payload[i];
@@ -3277,7 +3289,11 @@ export const formatAgentMessages = (
   const { boundary: summaryBoundary } = scanSummaryBlocks(payload);
   const replayStart =
     options?.replayProviderReasoning != null
-      ? findReplayStart(payload, options.replayProviderReasoning, summaryBoundary)
+      ? findReplayStart(
+        payload,
+        options.replayProviderReasoning,
+        summaryBoundary
+      )
       : { messageIndex: 0, afterContentIndex: -1 };
 
   // Summary metadata is returned to the caller so it can be forwarded to the
@@ -4088,9 +4104,7 @@ function getSyntheticProviderContextProvenanceParts(
     }
     for (const attribution of source.additionalAttributions ?? []) {
       const sourceMessageId =
-        sourceMessageIds.length === 1
-          ? sourceMessageIds[0]
-          : undefined;
+        sourceMessageIds.length === 1 ? sourceMessageIds[0] : undefined;
       const retainedSourceId =
         retainedSourceIds.size === 1
           ? retainedSourceIds.values().next().value
@@ -4989,9 +5003,7 @@ export function foldToolBlocksForToollessAgent(
 ): BaseMessage[] {
   let result: BaseMessage[] | null = null;
   let foldedCount = 0;
-  const foldBudget = createFoldContextBudget(
-    preserveNativeOpenAIResponses
-  );
+  const foldBudget = createFoldContextBudget(preserveNativeOpenAIResponses);
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
