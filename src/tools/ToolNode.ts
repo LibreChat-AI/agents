@@ -2828,7 +2828,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         templateArgs !== resolvedArgs && hasReferencePlaceholder(templateArgs)
           ? serializeForComparison(resolvedArgs)
           : undefined;
-      const preResult: AggregatedHookResult | undefined =
+      const rawPreResult: AggregatedHookResult | undefined =
         hookRegistry == null
           ? {
             additionalContexts: [],
@@ -2871,6 +2871,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 errors: [],
               }
           );
+
+      const preResult =
+        rawPreResult == null
+          ? undefined
+          : this.askOnHookFailure(rawPreResult);
 
       if (
         beforeHook != null &&
@@ -3395,6 +3400,28 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
    * deny path looks identical whether the block came from `'deny'` or
    * from a fail-closed/`'reject'`/policy-violation path.
    */
+  /**
+   * A foreground PreToolUse hook that threw or timed out leaves no decision, which would run
+   * the tool unguarded. Coerce that to `ask` so the approval prompt (or the no-channel block)
+   * decides. Background deny runs block on `hasHookFailures` before reaching this.
+   */
+  private askOnHookFailure(result: AggregatedHookResult): AggregatedHookResult {
+    if (
+      result.hasHookFailures !== true ||
+      result.decision === 'deny' ||
+      result.decision === 'ask' ||
+      this.humanInTheLoop?.enabled !== true ||
+      isBackgroundDenyMode(this.humanInTheLoop)
+    ) {
+      return result;
+    }
+    return {
+      ...result,
+      decision: 'ask',
+      reason: 'Approval policy could not be evaluated',
+    };
+  }
+
   private blockDirectCall(args: {
     call: ToolCall;
     resolvedArgs: Record<string, unknown>;
@@ -4279,7 +4306,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }> = [];
 
       for (let i = 0; i < preToolCalls.length; i++) {
-        const hookResult = preResults[i];
+        const hookResult = this.askOnHookFailure(preResults[i]);
         const entry = preToolCalls[i];
 
         for (const ctx of hookResult.additionalContexts) {
