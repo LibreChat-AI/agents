@@ -905,14 +905,23 @@ function formatSearchResults(
   /** Found deferred tools stay out of the tool list: `call_with` replaces "call these directly". */
   let dispatched = false;
   let hasCodeOnly = false;
+  let hasAlreadyLoaded = false;
   const tools = [];
   for (const ref of tool_references) {
-    const status = loadedStatusByTool?.get(ref.tool_name) ?? 'loaded';
+    const toolDef = dispatch?.toolRegistry.get(ref.tool_name);
+    const isDeferred = toolDef?.defer_loading === true;
+    const rawStatus = loadedStatusByTool?.get(ref.tool_name) ?? 'loaded';
+    const status =
+      dispatch != null && toolDef != null && !isDeferred
+        ? 'already_loaded'
+        : rawStatus;
     const codeOnly = isCodeOnly(ref.tool_name);
-    /** Code-only tools are not dispatcher targets: they keep running from code execution. */
-    const isDispatched = dispatch != null && status === 'loaded' && !codeOnly;
+    /** Code-only and already-bound non-deferred tools are not dispatcher targets. */
+    const isDispatched =
+      dispatch != null && status === 'loaded' && !codeOnly && isDeferred;
     dispatched ||= isDispatched;
     hasCodeOnly ||= codeOnly;
+    hasAlreadyLoaded ||= status === 'already_loaded';
     tools.push({
       name: useFullName ? ref.tool_name : getBaseToolName(ref.tool_name),
       score: Number(ref.match_score.toFixed(2)),
@@ -921,7 +930,7 @@ function formatSearchResults(
       status,
       ...(codeOnly ? { callable_from: 'code_execution' as const } : {}),
       ...(isDispatched && {
-        parameters: dispatch.toolRegistry.get(ref.tool_name)?.parameters ?? {
+        parameters: toolDef.parameters ?? {
           type: 'object',
         },
       }),
@@ -941,6 +950,10 @@ function formatSearchResults(
     ...(dispatch != null &&
       dispatched && {
       call_with: `Tools with status "loaded" are not in your tool list. Call one with ${dispatch.name}: "name" is the tool name, "arguments" its arguments as a JSON object string following "parameters".${
+        hasAlreadyLoaded
+          ? ' Tools with status "already_loaded" are already in your tool list and can be called directly.'
+          : ''
+      }${
         hasCodeOnly
           ? ' Tools marked callable_from: code_execution only run from code execution.'
           : ''
@@ -1495,7 +1508,12 @@ ${mcpNote}${toolsListSection}
           }
           if (!seenNames.has(ref.tool_name)) {
             seenNames.add(ref.tool_name);
-            loadedStatusByTool.set(ref.tool_name, 'loaded');
+            const isDeferred =
+              toolRegistry.get(ref.tool_name)?.defer_loading === true;
+            loadedStatusByTool.set(
+              ref.tool_name,
+              dispatch != null && !isDeferred ? 'already_loaded' : 'loaded'
+            );
             displayReferences.push(ref);
           }
         }

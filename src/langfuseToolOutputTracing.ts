@@ -67,7 +67,7 @@ type RedactionResult = {
 type RedactionContext = {
   generatedImageData: Set<string>;
   generatedImageIds: Set<string>;
-  toolNamesByCallId: Map<string, string>;
+  toolNamesByCallId: Map<string, Set<string>>;
 };
 
 const TOOL_OUTPUT_FIELD_KEYS = ['content', 'artifact'];
@@ -180,6 +180,16 @@ export function shouldRedactTool(
   return config.enabled === false || toolNameMatches(toolName, config);
 }
 
+function shouldRedactAnyTool(
+  toolNames: readonly string[],
+  config: ResolvedLangfuseToolOutputTracingConfig
+): boolean {
+  if (config.enabled === false) {
+    return true;
+  }
+  return toolNames.some((name) => toolNameMatches(name, config));
+}
+
 function getStringField(
   value: Record<string, unknown>,
   key: string
@@ -250,10 +260,10 @@ function getDispatchedToolNameFromValue(
   );
 }
 
-function getSerializedToolName(
+function getSerializedToolNames(
   value: Record<string, unknown>,
   redactionContext?: RedactionContext
-): string | undefined {
+): string[] {
   const role = getStringField(value, 'role');
   const explicitName =
     getStringField(value, 'name') ??
@@ -264,10 +274,15 @@ function getSerializedToolName(
     getNestedStringField(value, 'data', 'name') ??
     (role != null && role.toLowerCase() !== 'tool' ? role : undefined);
 
+  const names = new Set<string>();
+  if (explicitName != null) {
+    names.add(explicitName);
+  }
+
   if (explicitName === TOOL_DISPATCHER_NAME) {
     const dispatchedTarget = getDispatchedToolNameFromValue(value);
     if (dispatchedTarget != null) {
-      return dispatchedTarget;
+      names.add(dispatchedTarget);
     }
     const toolCallId = getSerializedToolCallId(value);
     const mapped =
@@ -275,19 +290,24 @@ function getSerializedToolName(
         ? redactionContext?.toolNamesByCallId.get(toolCallId)
         : undefined;
     if (mapped != null) {
-      return mapped;
+      for (const name of mapped) {
+        names.add(name);
+      }
     }
-    return explicitName;
+  } else if (explicitName == null) {
+    const toolCallId = getSerializedToolCallId(value);
+    const mapped =
+      toolCallId != null
+        ? redactionContext?.toolNamesByCallId.get(toolCallId)
+        : undefined;
+    if (mapped != null) {
+      for (const name of mapped) {
+        names.add(name);
+      }
+    }
   }
 
-  if (explicitName != null) {
-    return explicitName;
-  }
-
-  const toolCallId = getSerializedToolCallId(value);
-  return toolCallId != null
-    ? redactionContext?.toolNamesByCallId.get(toolCallId)
-    : undefined;
+  return Array.from(names);
 }
 
 function hasToolMessageIdentity(value: Record<string, unknown>): boolean {
@@ -407,13 +427,15 @@ function redactResponsesReplayOutput(
   if (!hasDirectOutput && !hasNestedOutput) {
     return undefined;
   }
-  let toolName = descriptor.toolName;
+  let toolNames: string[] =
+    descriptor.toolName != null ? [descriptor.toolName] : [];
   if (descriptor.resolveToolNameFromCallId === true) {
-    toolName = getSerializedToolName(value, redactionContext);
+    toolNames = getSerializedToolNames(value, redactionContext);
   } else if (type === 'mcp_call') {
-    toolName = getStringField(value, 'name') ?? descriptor.toolName;
+    const mcpName = getStringField(value, 'name') ?? descriptor.toolName;
+    toolNames = mcpName != null ? [mcpName] : [];
   }
-  if (!shouldRedactTool(toolName, config)) {
+  if (!shouldRedactAnyTool(toolNames, config)) {
     return undefined;
   }
   const redacted = { ...value };
@@ -454,10 +476,12 @@ function redactStandardServerToolResult(
   ) {
     return undefined;
   }
-  const toolName =
-    getNestedStringField(value, 'extras', 'name') ??
-    getSerializedToolName(value, redactionContext);
-  if (!shouldRedactTool(toolName, config)) {
+  const extraName = getNestedStringField(value, 'extras', 'name');
+  const toolNames =
+    extraName != null
+      ? [extraName]
+      : getSerializedToolNames(value, redactionContext);
+  if (!shouldRedactAnyTool(toolNames, config)) {
     return undefined;
   }
   return {
@@ -626,14 +650,15 @@ function collectRedactionContext(
   }
 
   const toolCallId = getSerializedToolCallId(value);
-  const toolName = getSerializedToolName(value);
-  if (toolCallId != null && toolName != null) {
-    const existing = redactionContext.toolNamesByCallId.get(toolCallId);
-    if (
-      existing == null ||
-      (existing === TOOL_DISPATCHER_NAME && toolName !== TOOL_DISPATCHER_NAME)
-    ) {
-      redactionContext.toolNamesByCallId.set(toolCallId, toolName);
+  const toolNames = getSerializedToolNames(value);
+  if (toolCallId != null && toolNames.length > 0) {
+    let existing = redactionContext.toolNamesByCallId.get(toolCallId);
+    if (existing == null) {
+      existing = new Set<string>();
+      redactionContext.toolNamesByCallId.set(toolCallId, existing);
+    }
+    for (const name of toolNames) {
+      existing.add(name);
     }
   }
 
@@ -722,8 +747,8 @@ function redactValue(
     return generatedImageBlock;
   }
 
-  const toolName = getSerializedToolName(value, redactionContext);
-  if (hasToolMessageIdentity(value) && shouldRedactTool(toolName, config)) {
+  const toolNames = getSerializedToolNames(value, redactionContext);
+  if (hasToolMessageIdentity(value) && shouldRedactAnyTool(toolNames, config)) {
     return {
       value: redactToolContentFields(value, config),
       changed: true,

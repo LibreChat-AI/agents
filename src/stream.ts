@@ -1555,6 +1555,7 @@ function startPreparedSubagents(
     if (
       call.name === Constants.SUBAGENT &&
       graph.clientDelegatedToolNames?.has(call.name) !== true &&
+      agentContext?.toolRegistry?.get(call.name)?.disabled == null &&
       typeof call.args === 'object' &&
       !Array.isArray(call.args) &&
       !hasToolOutputReference(call.args)

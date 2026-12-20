@@ -1713,23 +1713,20 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
    */
   private unwrapDispatcherCalls(
     calls: ToolCall[],
-    refused: Map<string, string>,
+    refused: Map<ToolCall, string>,
     rewrites: Map<string, ModelToolCall>
   ): ToolCall[] {
     return calls.map((call) => {
-      if (call.id == null) {
-        return call;
-      }
       const resolved = resolveDispatchedCall(
         call,
         (name) => this.getEffectiveToolDefinition(name),
         this.toolDispatch
       );
       if ('error' in resolved) {
-        refused.set(call.id, resolved.error);
+        refused.set(call, resolved.error);
         return call;
       }
-      if (resolved.modelCall != null) {
+      if (resolved.modelCall != null && call.id != null && call.id !== '') {
         const target = resolved.call;
         // The args a completion reports for an unedited call (the event path
         // coerces them to the schema), serialized before any hook runs, so an
@@ -1759,7 +1756,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       status: 'error',
       content: formatToolErrorContent(error, this.maxToolResultChars),
       name: call.name,
-      tool_call_id: call.id!,
+      tool_call_id: call.id ?? '',
     });
   }
 
@@ -2094,6 +2091,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       this.hookRegistry?.hasResultAlteringHooks(runId) === true ||
       this.eagerEventToolExecution?.excludeToolNames?.includes(call.name) ===
         true ||
+      this.getEffectiveToolDefinition(call.name)?.disabled != null ||
       this.protectedResultGate(call.name) != null
     ) {
       return;
@@ -6352,7 +6350,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     let invalidCallResults: ToolMessage[] = [];
 
     if (this.isSendInput(input)) {
-      const sendRefusals = new Map<string, string>();
+      const sendRefusals = new Map<ToolCall, string>();
       const sendRewrites = new Map<string, ModelToolCall>();
       const [sendCall] = this.unwrapDispatcherCalls(
         [input.lg_tool_call],
@@ -6364,15 +6362,18 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       for (const id of sendRewrites.keys()) {
         this.dispatcherCalls.delete(id);
       }
-      const sendRefusal = sendRefusals.get(sendCall.id ?? '');
+      const sendRefusal = sendRefusals.get(sendCall);
       if (sendRefusal != null) {
         const refusedOutput = this.createRefusedToolMessage(
           sendCall,
           sendRefusal
         );
-        if ((this.toolCallStepIds?.get(sendCall.id!) ?? '') !== '') {
+        if (
+          sendCall.id != null &&
+          (this.toolCallStepIds?.get(sendCall.id) ?? '') !== ''
+        ) {
           await this.dispatchStepCompleted(
-            sendCall.id!,
+            sendCall.id,
             sendCall.name,
             sendCall.args,
             refusedOutput.content as string,
@@ -6486,7 +6487,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             getToolBatchReplayScope(config)
           );
 
-      const refusedDispatches = new Map<string, string>();
+      const refusedDispatches = new Map<ToolCall, string>();
       const rewrittenDispatches = new Map<string, ModelToolCall>();
       const toolCalls = this.unwrapDispatcherCalls(
         aiMessage.tool_calls ?? [],
@@ -6504,7 +6505,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       const replayCallPositions = new Map(
         toolCalls.map((call, i) => [call, i])
       );
-      const refusedCalls = new Map<string, ToolCall>();
+      const refusedCalls: ToolCall[] = [];
+      const refusedCallsById = new Map<string, ToolCall>();
       const filteredCalls = toolCalls.filter((call) => {
         /**
          * Filter out:
@@ -6518,8 +6520,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           !(
             call.id?.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ?? false
           );
-        if (pending && refusedDispatches.has(call.id ?? '')) {
-          refusedCalls.set(call.id!, call);
+        if (pending && refusedDispatches.has(call)) {
+          refusedCalls.push(call);
+          if (call.id != null && call.id !== '') {
+            refusedCallsById.set(call.id, call);
+          }
           return false;
         }
         return pending;
@@ -6576,9 +6581,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             tool_call_id: call.id!,
           })
       );
-      for (const [id, call] of refusedCalls) {
+      for (const call of refusedCalls) {
         invalidCallResults.push(
-          this.createRefusedToolMessage(call, refusedDispatches.get(id) ?? '')
+          this.createRefusedToolMessage(call, refusedDispatches.get(call) ?? '')
         );
       }
 
@@ -6911,7 +6916,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         await this.dispatchStepCompleted(
           result.tool_call_id,
           result.name ?? 'unknown',
-          refusedCalls.get(result.tool_call_id)?.args ?? {},
+          refusedCallsById.get(result.tool_call_id)?.args ?? {},
           typeof result.content === 'string' ? result.content : '',
           config
         );

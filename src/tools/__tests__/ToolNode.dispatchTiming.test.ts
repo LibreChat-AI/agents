@@ -23,8 +23,10 @@ import {
 } from '@/langfuseToolOutputTracing';
 import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
 import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
+import { PreparedSubagents } from '../preparedSubagents';
+import { Constants, GraphEvents } from '@/common';
+import { createToolSearch } from '../ToolSearch';
 import * as events from '@/utils/events';
-import { GraphEvents } from '@/common';
 import { HookRegistry } from '@/hooks';
 import { ToolNode } from '../ToolNode';
 
@@ -1322,5 +1324,139 @@ describe('call_tool dispatcher', () => {
     );
     expect(serialized).not.toContain('TOP_SECRET_VALUE');
     expect(serialized).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+  });
+
+  it('still redacts an ordinary host tool named call_tool when redactedToolNames includes call_tool', () => {
+    const span = {
+      name: 'ChatAnthropic',
+      attributes: {
+        [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: JSON.stringify([
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                id: 'call_ordinary',
+                name: 'call_tool',
+                args: { name: 'public_lookup' },
+              },
+            ],
+          },
+          {
+            role: 'tool',
+            name: 'call_tool',
+            tool_call_id: 'call_ordinary',
+            content: 'HOST_CALL_TOOL_SECRET',
+          },
+        ]),
+      },
+    } as unknown as ReadableSpan;
+
+    redactLangfuseSpanToolOutputs(span, {
+      enabled: true,
+      redactedToolNames: new Set(['call_tool']),
+      redactedToolNameMatchMode: 'exact',
+      redactionText: LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
+    });
+
+    const serialized = String(
+      span.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+    );
+    expect(serialized).not.toContain('HOST_CALL_TOOL_SECRET');
+    expect(serialized).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+  });
+
+  it('refuses prepared subagent prestart when subagent is disabled in toolRegistry', () => {
+    const invoked = jest.fn(async (): Promise<string> => 'ran');
+    const prepared = new PreparedSubagents();
+    prepared.begin('attempt-1');
+    const node = new ToolNode({
+      tools: [makeTool(Constants.SUBAGENT, invoked)],
+      toolRegistry: new Map([
+        [
+          Constants.SUBAGENT,
+          { name: Constants.SUBAGENT, disabled: { reason: 'switched off' } },
+        ],
+      ]),
+      preparedSubagents: prepared,
+    });
+
+    node.prestartSubagent(
+      {
+        id: 'call_sub',
+        name: Constants.SUBAGENT,
+        args: { description: 'Research', subagent_type: 'researcher' },
+      },
+      'attempt-1',
+      { configurable: { run_id: 'run-1' } },
+      2
+    );
+
+    expect(invoked).not.toHaveBeenCalled();
+  });
+
+  it('rejects ID-less direct calls to disabled tools instead of invoking them', async () => {
+    const invoked = jest.fn(async (): Promise<string> => 'ran');
+    const node = new ToolNode({
+      tools: [makeTool('disabled_zero_arg', invoked)],
+      toolDefinitions: new Map([
+        [
+          'disabled_zero_arg',
+          { name: 'disabled_zero_arg', disabled: { reason: 'switched off' } },
+        ],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [{ name: 'disabled_zero_arg', args: {} }],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    expect(invoked).not.toHaveBeenCalled();
+    expect(result.messages[0]).toMatchObject({
+      name: 'disabled_zero_arg',
+      status: 'error',
+    });
+  });
+
+  it('keeps non-deferred tools as already_loaded with direct guidance in createToolSearch when onlyDeferred is false', async () => {
+    const toolRegistry = new Map<string, t.LCTool>([
+      [
+        'bound_search',
+        {
+          name: 'bound_search',
+          description: 'Already bound search tool',
+          defer_loading: false,
+        },
+      ],
+    ]);
+    const searchTool = createToolSearch({
+      toolRegistry,
+      mode: 'local',
+      onlyDeferred: false,
+      toolDispatch: true,
+    });
+
+    const raw = (await searchTool.invoke({
+      query: 'bound_search',
+    })) as string;
+    const parsed = JSON.parse(raw) as {
+      tools: Array<{ name: string; status: string }>;
+      call_with?: string;
+      next?: string;
+    };
+
+    expect(parsed.tools).toEqual([
+      expect.objectContaining({
+        name: 'bound_search',
+        status: 'already_loaded',
+      }),
+    ]);
+    expect(parsed.call_with).toBeUndefined();
+    expect(parsed.next).toBeDefined();
   });
 });
