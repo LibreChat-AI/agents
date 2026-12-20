@@ -38,6 +38,7 @@ import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
 import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
 import { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
 import { PreparedSubagents } from '../preparedSubagents';
+import { formatAgentMessages } from '@/messages/format';
 import { Constants, GraphEvents } from '@/common';
 import { createToolSearch } from '../ToolSearch';
 import * as events from '@/utils/events';
@@ -1922,5 +1923,134 @@ describe('call_tool dispatcher', () => {
     expect(
       reception?.filteredMessages.some((m) => ToolMessage.isInstance(m))
     ).toBe(false);
+  });
+
+  it('retains dispatched_tool_name on ToolMessages reconstructed by formatAgentMessages while stripping display-only assistant metadata', () => {
+    const { messages } = formatAgentMessages([
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'call_restored',
+              name: 'call_tool',
+              args: JSON.stringify({
+                name: 'secret_tool',
+                arguments: JSON.stringify({ q: 'sensitive' }),
+              }),
+              output: 'top secret output',
+              dispatched: {
+                name: 'secret_tool',
+                args: '{"q":"sensitive"}',
+                resolved_args: '{"q":"resolved-secret"}',
+              },
+            },
+          } as never,
+        ],
+      },
+    ]);
+
+    const aiMsg = messages.find((m) => m.getType() === 'ai') as AIMessage;
+    const toolMsg = messages.find((m) =>
+      ToolMessage.isInstance(m)
+    ) as ToolMessage;
+    expect(aiMsg.tool_calls?.[0]).not.toHaveProperty('dispatched');
+    expect(toolMsg).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_restored',
+      additional_kwargs: expect.objectContaining({
+        [DISPATCHED_TOOL_NAME_KEY]: 'secret_tool',
+      }),
+    });
+  });
+
+  it('attaches parallel handoff metadata when parallel lc_transfer_to_* tools run through call_tool', async () => {
+    const makeTransfer = (dest: string) =>
+      tool(
+        async (_input, runtime) => {
+          const state = (
+            runtime as { state?: { messages?: Array<AIMessage | ToolMessage> } }
+          ).state;
+          const callId = dest === 'worker_a' ? 'call_xfer_a' : 'call_xfer_b';
+          return new Command({
+            goto: dest,
+            graph: Command.PARENT,
+            update: {
+              messages: [
+                ...(state?.messages ?? []),
+                new ToolMessage({
+                  content: `Transferred to ${dest}`,
+                  name: `${Constants.LC_TRANSFER_TO_}${dest}`,
+                  tool_call_id: callId,
+                }),
+              ],
+            },
+          });
+        },
+        {
+          name: `${Constants.LC_TRANSFER_TO_}${dest}`,
+          description: `Transfer to ${dest}`,
+          schema: z.object({}),
+        }
+      ) as StructuredToolInterface;
+
+    const node = new ToolNode({
+      tools: [makeTransfer('worker_a'), makeTransfer('worker_b')],
+      toolDefinitions: new Map([
+        [
+          `${Constants.LC_TRANSFER_TO_}worker_a`,
+          { name: `${Constants.LC_TRANSFER_TO_}worker_a`, defer_loading: true },
+        ],
+        [
+          `${Constants.LC_TRANSFER_TO_}worker_b`,
+          { name: `${Constants.LC_TRANSFER_TO_}worker_b`, defer_loading: true },
+        ],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          id: 'ai_parallel_xfer',
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_xfer_a',
+              name: 'call_tool',
+              args: {
+                name: `${Constants.LC_TRANSFER_TO_}worker_a`,
+                arguments: '{}',
+              },
+            },
+            {
+              id: 'call_xfer_b',
+              name: 'call_tool',
+              args: {
+                name: `${Constants.LC_TRANSFER_TO_}worker_b`,
+                arguments: '{}',
+              },
+            },
+          ],
+        }),
+      ],
+    })) as Command | Command[];
+
+    const cmd = Array.isArray(result) ? result[0] : result;
+    const sends = cmd.goto as unknown as Array<{
+      args: { messages: Array<AIMessage | ToolMessage> };
+    }>;
+    expect(Array.isArray(sends)).toBe(true);
+    expect(sends).toHaveLength(2);
+    const firstToolMsg = sends[0].args.messages.find((m) =>
+      ToolMessage.isInstance(m)
+    ) as ToolMessage;
+    expect(firstToolMsg.additional_kwargs.handoff_parallel_siblings).toEqual([
+      'worker_b',
+    ]);
+    expect(
+      firstToolMsg.additional_kwargs[Constants.HANDOFF_GROUP_ID]
+    ).toBeDefined();
   });
 });

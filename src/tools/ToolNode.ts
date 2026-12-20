@@ -105,6 +105,14 @@ import {
   TOOL_APPROVAL_REVIEW_CONFIG_KEY,
 } from '@/hitl/approvalReview';
 import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+  canRewriteToolCalls,
+  resolveDispatchedCall,
+  resolveToolDispatch,
+  rewriteDispatchedToolCalls,
+} from '@/tools/toolDispatch';
+import {
   buildToolExecutionRequestPlan,
   coerceArgsForSchema,
   coerceRecordArgs,
@@ -119,13 +127,6 @@ import {
   hasReferencePlaceholder,
   ToolOutputReferenceRegistry,
 } from '@/tools/toolOutputReferences';
-import {
-  DISPATCHED_TOOL_NAME_KEY,
-  canRewriteToolCalls,
-  resolveDispatchedCall,
-  resolveToolDispatch,
-  rewriteDispatchedToolCalls,
-} from '@/tools/toolDispatch';
 import {
   INTENT_ARG,
   readOutcomeFields,
@@ -507,10 +508,16 @@ function findHandoffMessage(
       continue;
     }
     const toolMessage = message as ToolMessage;
+    const dispatched = toolMessage.additional_kwargs[DISPATCHED_TOOL_NAME_KEY];
+    const resolvedName =
+      toolMessage.name === TOOL_DISPATCHER_NAME &&
+      typeof dispatched === 'string'
+        ? dispatched
+        : toolMessage.name;
     const isStandardHandoff =
-      toolMessage.name === `${Constants.LC_TRANSFER_TO_}${destination}`;
+      resolvedName === `${Constants.LC_TRANSFER_TO_}${destination}`;
     const isConditionalHandoff =
-      toolMessage.name === 'conditional_transfer' &&
+      resolvedName === 'conditional_transfer' &&
       toolMessage.additional_kwargs.handoff_destination === destination;
     if (isStandardHandoff || isConditionalHandoff) {
       return toolMessage;

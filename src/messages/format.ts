@@ -87,6 +87,10 @@ import {
   restoreResponsesToolRound,
   alignProviderItemsWithCall,
 } from './responsesToolRounds';
+import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+} from '@/tools/toolDispatch';
 import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
 import { toLangChainContent, toLangChainMessageFields } from './langchain';
 import { flattenLegacyContent, isLegacyConvertible } from './content';
@@ -2125,14 +2129,23 @@ function formatAssistantMessage(
           ref,
           unresolved_refs,
           resolved_args: _resolvedArgs,
-          dispatched: _dispatched,
+          dispatched,
           output,
           outputFormat,
           roundId,
           providerItems,
           args: _args,
           ..._tool_call
-        } = part.tool_call as ToolCallPart & { dispatched?: unknown };
+        } = part.tool_call as ToolCallPart & {
+          dispatched?: { name?: unknown };
+        };
+        const dispatchedToolName =
+          _tool_call.name === TOOL_DISPATCHER_NAME &&
+          typeof dispatched?.name === 'string' &&
+          dispatched.name !== '' &&
+          dispatched.name !== TOOL_DISPATCHER_NAME
+            ? dispatched.name
+            : undefined;
 
         // Skip invalid tool calls that have no name AND no output
         if (
@@ -2288,11 +2301,16 @@ function formatAssistantMessage(
           withMessageRole(
             new ToolMessage({
               tool_call_id: tool_call.id ?? '',
-              ...((ref != null || unresolved_refs != null) && {
+              ...((ref != null ||
+                unresolved_refs != null ||
+                dispatchedToolName != null) && {
                 additional_kwargs: {
                   ...(ref != null && { _refKey: ref }),
                   ...(unresolved_refs != null && {
                     _unresolvedRefs: unresolved_refs,
+                  }),
+                  ...(dispatchedToolName != null && {
+                    [DISPATCHED_TOOL_NAME_KEY]: dispatchedToolName,
                   }),
                 },
               }),
