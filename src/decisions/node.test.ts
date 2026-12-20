@@ -1022,7 +1022,7 @@ describe('commandToken', () => {
   });
 
   it('starts a fresh run for a call made after a breaker reset instead of joining one from before it', async () => {
-    const flag = path.join(dir, 'logged-in');
+    const refuse = path.join(dir, 'refuse');
     const breaker = createBreaker();
     const fetch: DecisionFetch = async () =>
       new Response(answered, { status: 200 });
@@ -1032,8 +1032,10 @@ describe('commandToken', () => {
         apiKey: commandToken(
           await script(
             [
-              `if (fs.existsSync(${JSON.stringify(flag)})) process.stdout.write("token-" + n + "\\n");`,
-              'else setTimeout(() => process.exit(1), 600);',
+              'if (n === 1) process.exit(1);',
+              'if (n > 2) process.stdout.write("token-" + n + "\\n");',
+              /** The second run stays in flight until the test lets it fail (or cleans up). */
+              `else setInterval(() => { if (fs.existsSync(${JSON.stringify(refuse)}) || !fs.existsSync(counter)) process.exit(1); }, 20);`,
             ].join('\n')
           ),
           { breaker }
@@ -1054,15 +1056,21 @@ describe('commandToken', () => {
     while ((await runs()) < 2) {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    /** The operator logs in while the run from before this reset is still failing. */
-    await writeFile(flag, '');
+    /** The operator logs in while the run from before this reset is still going. */
     breaker.reset();
     const after = model.decide(request);
+    await writeFile(refuse, '');
 
-    expect(await rejection(inFlight)).toMatchObject({
-      failure: 'unauthorized',
+    /** Both settle before anything is asserted, so a failure here cannot reach the next test. */
+    const [before, fresh] = await Promise.allSettled([inFlight, after]);
+    expect(before).toMatchObject({
+      status: 'rejected',
+      reason: { failure: 'unauthorized' },
     });
-    await expect(after).resolves.toMatchObject({ model: 'jev-1.13.0' });
+    expect(fresh).toMatchObject({
+      status: 'fulfilled',
+      value: { model: 'jev-1.13.0' },
+    });
     expect(breaker.open).toBe(false);
     expect(await runs()).toBe(3);
   });
