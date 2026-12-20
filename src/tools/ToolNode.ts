@@ -2857,7 +2857,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           }).catch((): AggregatedHookResult | undefined =>
             approvalReviewEvidence == null &&
               !isBackgroundDenyMode(this.humanInTheLoop)
-              ? undefined
+              ? {
+                hasHookFailures: true,
+                additionalContexts: [],
+                injectedMessages: [],
+                errors: [],
+              }
               : {
                 decision: 'deny',
                 reason: isBackgroundDenyMode(this.humanInTheLoop)
@@ -2873,9 +2878,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           );
 
       const preResult =
-        rawPreResult == null
-          ? undefined
-          : this.askOnHookFailure(rawPreResult);
+        rawPreResult == null ? undefined : this.askOnHookFailure(rawPreResult);
 
       if (
         beforeHook != null &&
@@ -4124,10 +4127,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 onceReplayKey: approvalReplayKey,
                 onceReplaySessionId: approvalReplaySessionId,
               }).catch(
-                (): AggregatedHookResult =>
-                  isBackgroundDenyMode(this.humanInTheLoop)
-                    ? { ...HOOK_FALLBACK, hasHookFailures: true }
-                    : HOOK_FALLBACK
+                (): AggregatedHookResult => ({
+                  ...HOOK_FALLBACK,
+                  hasHookFailures: true,
+                })
               );
             })
           );
