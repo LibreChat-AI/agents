@@ -2053,4 +2053,48 @@ describe('call_tool dispatcher', () => {
       firstToolMsg.additional_kwargs[Constants.HANDOFF_GROUP_ID]
     ).toBeDefined();
   });
+
+  it('preserves completed dispatched calls when formatAgentMessages filters history by allowed tools', () => {
+    const { messages } = formatAgentMessages(
+      [
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_call',
+              tool_call: {
+                id: 'call_echo_disp',
+                name: 'call_tool',
+                args: JSON.stringify({
+                  name: 'echo',
+                  arguments: JSON.stringify({ text: 'hello' }),
+                }),
+                output: 'hello',
+                dispatched: {
+                  name: 'echo',
+                  args: '{"text":"hello"}',
+                },
+              },
+            } as never,
+          ],
+        },
+      ],
+      undefined,
+      new Set(['echo'])
+    );
+
+    const aiMsg = messages.find((m) => m.getType() === 'ai') as AIMessage;
+    const toolMsg = messages.find((m) =>
+      ToolMessage.isInstance(m)
+    ) as ToolMessage;
+    expect(aiMsg.tool_calls?.[0]).toMatchObject({
+      id: 'call_echo_disp',
+      name: 'call_tool',
+    });
+    expect(toolMsg).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_echo_disp',
+      content: 'hello',
+    });
+  });
 });

@@ -1214,15 +1214,30 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             : (assistantBatch?.message.tool_calls ?? []);
           const trustedParentCallIds = new Set(
             calls
-              .filter(
-                (call) =>
-                  call.name === Constants.SUBAGENT &&
+              .filter((call) => {
+                const resolved =
+                  call.name === TOOL_DISPATCHER_NAME &&
+                  this.toolDispatch !== false &&
+                  typeof call.args.name === 'string'
+                    ? resolveDispatchedCall(
+                      call,
+                      (name) => this.getEffectiveToolDefinition(name),
+                      this.toolDispatch
+                    )
+                    : undefined;
+                const targetName =
+                  resolved != null && !('error' in resolved)
+                    ? resolved.call.name
+                    : call.name;
+                return (
+                  targetName === Constants.SUBAGENT &&
                   (
-                    this.toolMap.get(call.name) as
+                    this.toolMap.get(targetName) as
                       | ReplayableSubagentTool
                       | undefined
                   )?.[SUBAGENT_REPLAY_CONTROLLER] != null
-              )
+                );
+              })
               .map((call) => call.id ?? '')
           );
           isChildReplay =

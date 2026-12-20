@@ -3448,7 +3448,39 @@ export const formatAgentMessages = (
             continue;
           }
 
-          const toolName = part.tool_call.name;
+          const dispatchedRecord = (
+            part.tool_call as ToolCallPart & {
+              dispatched?: { name?: unknown; args?: unknown };
+            }
+          ).dispatched;
+          let dispatchedName =
+            part.tool_call.name === TOOL_DISPATCHER_NAME &&
+            typeof dispatchedRecord?.name === 'string' &&
+            dispatchedRecord.name !== '' &&
+            dispatchedRecord.name !== TOOL_DISPATCHER_NAME
+              ? dispatchedRecord.name
+              : undefined;
+          if (
+            dispatchedName == null &&
+            part.tool_call.name === TOOL_DISPATCHER_NAME &&
+            typeof part.tool_call.args === 'string'
+          ) {
+            try {
+              const parsed = JSON.parse(part.tool_call.args) as {
+                name?: unknown;
+              };
+              if (
+                typeof parsed.name === 'string' &&
+                parsed.name !== '' &&
+                parsed.name !== TOOL_DISPATCHER_NAME
+              ) {
+                dispatchedName = parsed.name;
+              }
+            } catch {
+              // Malformed args fall back to the outer name.
+            }
+          }
+          const toolName = dispatchedName ?? part.tool_call.name;
 
           /**
            * If this is a tool_search result with output, extract discovered tool names
@@ -3475,7 +3507,11 @@ export const formatAgentMessages = (
               skills?.size != null &&
               skills.size > 0
             ) {
-              const skillName = extractSkillName(part.tool_call.args) ?? '';
+              const skillArgs =
+                dispatchedName != null && dispatchedRecord?.args != null
+                  ? dispatchedRecord.args
+                  : part.tool_call.args;
+              const skillName = extractSkillName(skillArgs) ?? '';
               if (skillName) {
                 (pendingSkillNames ??= new Set()).add(skillName);
               }
