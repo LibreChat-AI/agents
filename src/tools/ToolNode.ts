@@ -1804,6 +1804,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           }
           output.name = dispatched.name;
         }
+      } else if (isCommand(output)) {
+        const update = output.update as Record<string, unknown> | undefined;
+        if (update != null && Array.isArray(update.messages)) {
+          this.toModelMessages(update.messages as (BaseMessage | Command)[]);
+        }
       }
     }
     return outputs;
@@ -6184,13 +6189,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
    * captured locally by the caller. Both are threaded so concurrent
    * invocations cannot race on shared mutable state.
    */
-  private async executeViaEvent(
+  private async executeEventBatch(
     toolCalls: ToolCall[],
     config: RunnableConfig,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    input: any,
     batchContext: DispatchBatchContext = {}
-  ): Promise<T> {
+  ): Promise<{ toolMessages: ToolMessage[]; injected: BaseMessage[] }> {
     if (this.canDeferReadFile(toolCalls, config)) {
       const primaryIndices: number[] = [];
       const readFileIndices: number[] = [];
@@ -6218,22 +6221,30 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         config,
         sliceBatchContext(readFileIndices)
       );
-      const orderedToolMessages: BaseMessage[] = new Array(toolCalls.length);
+      const orderedToolMessages: ToolMessage[] = new Array(toolCalls.length);
       primaryIndices.forEach((origIdx, k) => {
         orderedToolMessages[origIdx] = primaryResult.toolMessages[k];
       });
       readFileIndices.forEach((origIdx, k) => {
         orderedToolMessages[origIdx] = readFileResult.toolMessages[k];
       });
-      const outputs = this.toModelMessages([
-        ...orderedToolMessages,
-        ...primaryResult.injected,
-        ...readFileResult.injected,
-      ]);
-      return (Array.isArray(input) ? outputs : { messages: outputs }) as T;
+      return {
+        toolMessages: orderedToolMessages,
+        injected: [...primaryResult.injected, ...readFileResult.injected],
+      };
     }
 
-    const { toolMessages, injected } = await this.dispatchToolEvents(
+    return this.dispatchToolEvents(toolCalls, config, batchContext);
+  }
+
+  private async executeViaEvent(
+    toolCalls: ToolCall[],
+    config: RunnableConfig,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    input: any,
+    batchContext: DispatchBatchContext = {}
+  ): Promise<T> {
+    const { toolMessages, injected } = await this.executeEventBatch(
       toolCalls,
       config,
       batchContext
@@ -6803,7 +6814,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
 
         const eventResult =
           eventCalls.length > 0
-            ? await this.dispatchToolEvents(eventCalls, config, {
+            ? await this.executeEventBatch(eventCalls, config, {
               batchIndices: eventIndices,
               turn,
               batchScopeId,

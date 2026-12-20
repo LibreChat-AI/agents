@@ -1545,4 +1545,117 @@ describe('call_tool dispatcher', () => {
       }),
     });
   });
+
+  it('normalizes dispatched ToolMessages inside Command update.messages', async () => {
+    const cmdTool = tool(
+      async (_args, config) =>
+        new Command({
+          update: {
+            messages: [
+              new ToolMessage({
+                content: 'command result',
+                name: 'cmd_target',
+                tool_call_id:
+                  (config as { toolCall?: { id?: string } }).toolCall?.id ??
+                  'call_cmd',
+              }),
+            ],
+          },
+        }),
+      {
+        name: 'cmd_target',
+        description: 'Returns a Command with a ToolMessage',
+        schema: z.object({}).passthrough(),
+      }
+    ) as StructuredToolInterface;
+
+    const node = new ToolNode({
+      tools: [cmdTool],
+      toolDefinitions: new Map([
+        ['cmd_target', { name: 'cmd_target', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_cmd',
+              name: 'call_tool',
+              args: { name: 'cmd_target', arguments: '{}' },
+            },
+          ],
+        }),
+      ],
+    })) as Command[];
+
+    const cmd = Array.isArray(result) ? result[0] : result;
+    const msgs = (cmd.update as { messages: ToolMessage[] }).messages;
+    expect(msgs[0]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_cmd',
+      additional_kwargs: expect.objectContaining({
+        dispatched_tool_name: 'cmd_target',
+      }),
+    });
+  });
+
+  it('preserves two-phase read_file ordering when rewriting a direct deferred call with an ID-bearing AI message', async () => {
+    const batches: string[][] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          const batch = data as t.ToolExecuteBatchRequest;
+          batches.push(batch.toolCalls.map((tc) => tc.name));
+          batch.resolve(
+            batch.toolCalls.map((tc) => ({
+              toolCallId: tc.id,
+              content: `ok:${tc.name}`,
+              status: 'success' as const,
+            }))
+          );
+        }
+      });
+
+    const node = new ToolNode({
+      tools: [],
+      eventDrivenMode: true,
+      toolDefinitions: new Map([
+        ['execute_code', { name: 'execute_code' }],
+        ['read_file', { name: 'read_file', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+      toolCallStepIds: new Map([
+        ['call_exec', 'step_exec'],
+        ['call_read', 'step_read'],
+      ]),
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          id: 'ai_with_id',
+          content: '',
+          tool_calls: [
+            { id: 'call_exec', name: 'execute_code', args: { code: '1+1' } },
+            { id: 'call_read', name: 'read_file', args: { path: 'a.txt' } },
+          ],
+        }),
+      ],
+    })) as { messages: Array<AIMessage | ToolMessage> };
+
+    expect(batches).toEqual([['execute_code'], ['read_file']]);
+    const toolMsgs = result.messages.filter((m) => ToolMessage.isInstance(m));
+    expect(toolMsgs[1]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_read',
+      additional_kwargs: expect.objectContaining({
+        dispatched_tool_name: 'read_file',
+      }),
+    });
+  });
 });
