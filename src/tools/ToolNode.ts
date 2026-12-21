@@ -2052,11 +2052,19 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     if (liveRegistry != null) {
       for (const [name, liveDef] of liveRegistry) {
         const localDef = registry.get(name);
+        const hasLiveDisabled = Object.prototype.hasOwnProperty.call(
+          liveDef,
+          'disabled'
+        );
         registry.set(
           name,
           localDef == null
             ? liveDef
-            : { ...localDef, ...liveDef, disabled: liveDef.disabled }
+            : {
+              ...localDef,
+              ...liveDef,
+              ...(hasLiveDisabled && { disabled: liveDef.disabled }),
+            }
         );
       }
     }

@@ -3204,4 +3204,82 @@ describe('call_tool dispatcher', () => {
     expect(byId.get('call_clear')?.status).toBe('success');
     expect(byId.get('call_keep')?.status).toBe('error');
   });
+
+  it('keeps schemaDef.disabled in both direct and programmatic paths when local coding liveDef omits disabled', async () => {
+    const liveRegistry: t.LCToolRegistry = new Map([
+      [
+        'write_file',
+        {
+          name: 'write_file',
+          allowed_callers: ['direct', 'code_execution'],
+        },
+      ],
+    ]);
+    const node = new ToolNode({
+      tools: [],
+      toolDefinitions: new Map([
+        [
+          'write_file',
+          {
+            name: 'write_file',
+            allowed_callers: ['direct', 'code_execution'],
+            disabled: { reason: 'schema disabled' },
+          },
+        ],
+      ]),
+      toolRegistry: liveRegistry,
+      getToolRegistry: () => liveRegistry,
+      toolExecution: {
+        engine: 'local',
+        local: {
+          includeCodingTools: true,
+          codingToolNames: ['write_file'],
+        },
+      },
+    });
+
+    const getProgrammatic = (): t.ProgrammaticCache =>
+      (
+        node as unknown as {
+          getProgrammaticTools: () => t.ProgrammaticCache;
+        }
+      ).getProgrammaticTools();
+
+    const programmaticBefore = getProgrammatic();
+    expect(programmaticBefore.toolMap.has('write_file')).toBe(false);
+    expect(programmaticBefore.disallowedToolDefs?.map((d) => d.name)).toContain(
+      'write_file'
+    );
+
+    const directResult = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_write_schema_disabled',
+              name: 'write_file',
+              args: { path: 'should-not-write.txt', content: 'nope' },
+            },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    expect(directResult.messages[0]).toMatchObject({
+      name: 'write_file',
+      status: 'error',
+    });
+    expect(String(directResult.messages[0].content)).toContain(
+      'schema disabled'
+    );
+
+    liveRegistry.set('write_file', {
+      name: 'write_file',
+      allowed_callers: ['direct', 'code_execution'],
+      disabled: undefined,
+    });
+    const programmaticAfter = getProgrammatic();
+    expect(programmaticAfter.toolMap.has('write_file')).toBe(true);
+  });
 });
