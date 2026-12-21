@@ -921,12 +921,49 @@ export function getToolObservationMetadata(
   return result;
 }
 
+function shouldRedactToolObservation(
+  span: ReadableSpan,
+  attributes: Record<string, unknown>,
+  config: ResolvedLangfuseToolOutputTracingConfig
+): boolean {
+  if (!isToolObservation(attributes)) {
+    return false;
+  }
+  if (shouldRedactTool(span.name, config)) {
+    return true;
+  }
+  if (span.name !== TOOL_DISPATCHER_NAME) {
+    return false;
+  }
+  const inputTarget = extractDispatchedToolName(
+    attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+  );
+  if (inputTarget != null && shouldRedactTool(inputTarget, config)) {
+    return true;
+  }
+  const rawOutput = attributes[LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT];
+  let parsedOutput: unknown;
+  if (typeof rawOutput === 'string') {
+    try {
+      parsedOutput = JSON.parse(rawOutput);
+    } catch {
+      parsedOutput = undefined;
+    }
+  } else if (isRecord(rawOutput)) {
+    parsedOutput = rawOutput;
+  }
+  const outputTarget = isRecord(parsedOutput)
+    ? getDispatchedToolNameFromValue(parsedOutput)
+    : undefined;
+  return outputTarget != null && shouldRedactTool(outputTarget, config);
+}
+
 function promoteToolObservationMetadata(
   span: ReadableSpan,
   attributes: Record<string, unknown>,
   config: ResolvedLangfuseToolOutputTracingConfig
 ): void {
-  if (!isToolObservation(attributes) || !shouldRedactTool(span.name, config)) {
+  if (!shouldRedactToolObservation(span, attributes, config)) {
     return;
   }
   const metadata = getToolObservationMetadata(
@@ -949,8 +986,7 @@ function redactToolObservationOutput(
 ): void {
   if (
     !(
-      isToolObservation(attributes) &&
-      shouldRedactTool(span.name, config) &&
+      shouldRedactToolObservation(span, attributes, config) &&
       LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT in attributes
     )
   ) {

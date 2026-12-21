@@ -38,6 +38,10 @@ import {
   redactLangfuseSpanToolOutputs,
 } from '@/langfuseToolOutputTracing';
 import {
+  buildActivityLabelPrompt,
+  buildActivityPhaseLabelPrompt,
+} from '@/prompts/activityLabel';
+import {
   extractToolDiscoveries,
   hasToolSearchInCurrentTurn,
 } from '@/messages/tools';
@@ -3748,5 +3752,47 @@ describe('call_tool dispatcher', () => {
     const names = bound.flatMap((entry) => bindableToolNames(entry));
     expect(names).not.toContain('computer');
     expect(names).toContain('call_tool');
+  });
+
+  it('redacts dispatched target outputs in activity and phase label prompts while preserving ordinary call_tool', () => {
+    const redaction = {
+      enabled: true,
+      redactedToolNames: new Set(['secret_lookup']),
+      redactedToolNameMatchMode: 'exact' as const,
+      redactionText: LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
+    };
+    const dispatchedEntry = {
+      toolName: 'call_tool',
+      toolInput: { name: 'secret_lookup', arguments: '{}' },
+      toolOutput: 'SECRET_PAYLOAD',
+      status: 'success' as const,
+    };
+    const ordinaryEntry = {
+      toolName: 'call_tool',
+      toolInput: { name: 'secret_lookup' },
+      toolOutput: 'ORDINARY_PAYLOAD',
+      status: 'success' as const,
+    };
+
+    const activityPrompt = buildActivityLabelPrompt({
+      entries: [dispatchedEntry, ordinaryEntry],
+      charLimit: 200,
+      redaction,
+    });
+    expect(activityPrompt).not.toContain('SECRET_PAYLOAD');
+    expect(activityPrompt).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+    expect(activityPrompt).toContain('ORDINARY_PAYLOAD');
+
+    const phasePrompt = buildActivityPhaseLabelPrompt({
+      activities: [
+        { status: 'success', entries: [dispatchedEntry] },
+        { status: 'success', entries: [ordinaryEntry] },
+      ],
+      charLimit: 200,
+      redaction,
+    });
+    expect(phasePrompt).not.toContain('SECRET_PAYLOAD');
+    expect(phasePrompt).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+    expect(phasePrompt).toContain('ORDINARY_PAYLOAD');
   });
 });

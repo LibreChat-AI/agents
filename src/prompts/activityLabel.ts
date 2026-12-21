@@ -3,7 +3,30 @@ import type {
   ActivityPhaseEntry,
 } from '@/types/activityLabel';
 import type { ResolvedLangfuseToolOutputTracingConfig } from '@/langfuseRuntimeContext';
+import {
+  TOOL_DISPATCHER_NAME,
+  extractDispatchedToolName,
+} from '@/tools/toolDispatch';
 import { shouldRedactTool } from '@/langfuseToolOutputTracing';
+
+function shouldRedactActivityEntry(
+  entry: ActivityLabelToolEntry,
+  redaction: ResolvedLangfuseToolOutputTracingConfig
+): boolean {
+  if (shouldRedactTool(entry.toolName, redaction)) {
+    return true;
+  }
+  if (entry.toolName === TOOL_DISPATCHER_NAME) {
+    const dispatchedTarget = extractDispatchedToolName(entry.toolInput);
+    if (
+      dispatchedTarget != null &&
+      shouldRedactTool(dispatchedTarget, redaction)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Default system prompt for fast-model activity labeling.
@@ -244,7 +267,7 @@ export function buildActivityLabelPrompt({
               charLimit
             );
             const redacted =
-              redaction != null && shouldRedactTool(entry.toolName, redaction);
+              redaction != null && shouldRedactActivityEntry(entry, redaction);
             let outcome: string;
             if (redacted) {
               outcome = redaction.redactionText;
@@ -353,7 +376,7 @@ export function buildActivityPhaseLabelPrompt({
         evidence.push(
           ...activity.entries.slice(0, MAX_PHASE_TOOL_ENTRIES).map((entry) => {
             const entryRedacted =
-              redaction != null && shouldRedactTool(entry.toolName, redaction);
+              redaction != null && shouldRedactActivityEntry(entry, redaction);
             const input = truncateForLabel(
               serializeForLabel(entry.toolInput, charLimit),
               charLimit
