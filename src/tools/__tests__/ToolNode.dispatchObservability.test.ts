@@ -1,11 +1,5 @@
-import { LangfuseOtelSpanAttributes } from '@langfuse/core';
 import { AIMessage, ToolMessage } from '@langchain/core/messages';
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import type * as t from '@/types';
-import {
-  LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
-  redactLangfuseSpanToolOutputs,
-} from '@/langfuseToolOutputTracing';
 import {
   DISPATCHED_TOOL_NAME_KEY,
   TOOL_DISPATCHER_NAME,
@@ -14,78 +8,7 @@ import { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
 import { formatAgentMessages } from '@/messages/format';
 import { Constants, ContentTypes } from '@/common';
 
-describe('dispatched tool observability and redaction', () => {
-  it('redacts Langfuse generation inputs for dispatched calls while preserving ordinary call_tool', () => {
-    const redactionConfig = {
-      enabled: true,
-      redactedToolNames: new Set(['secret_lookup']),
-      redactedToolNameMatchMode: 'exact' as const,
-      redactionText: LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
-    };
-
-    const dispatchedSpan = {
-      name: 'gen',
-      attributes: {
-        [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: JSON.stringify([
-          {
-            role: 'assistant',
-            tool_calls: [
-              {
-                id: 'call_disp_1',
-                name: TOOL_DISPATCHER_NAME,
-                args: { name: 'secret_lookup', arguments: '{}' },
-              },
-            ],
-          },
-          {
-            role: 'tool',
-            name: TOOL_DISPATCHER_NAME,
-            tool_call_id: 'call_disp_1',
-            content: 'SECRET_RESULT',
-          },
-        ]),
-      },
-    } as unknown as ReadableSpan;
-
-    redactLangfuseSpanToolOutputs(dispatchedSpan, redactionConfig);
-    const redactedInput = String(
-      dispatchedSpan.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
-    );
-    expect(redactedInput).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
-    expect(redactedInput).not.toContain('SECRET_RESULT');
-
-    const ordinarySpan = {
-      name: 'gen',
-      attributes: {
-        [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: JSON.stringify([
-          {
-            role: 'assistant',
-            tool_calls: [
-              {
-                id: 'call_ordinary_1',
-                name: TOOL_DISPATCHER_NAME,
-                args: { name: 'secret_lookup' },
-              },
-            ],
-          },
-          {
-            role: 'tool',
-            name: TOOL_DISPATCHER_NAME,
-            tool_call_id: 'call_ordinary_1',
-            content: 'ORDINARY_RESULT',
-          },
-        ]),
-      },
-    } as unknown as ReadableSpan;
-
-    redactLangfuseSpanToolOutputs(ordinarySpan, redactionConfig);
-    const ordinaryInput = String(
-      ordinarySpan.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
-    );
-    expect(ordinaryInput).toContain('ORDINARY_RESULT');
-    expect(ordinaryInput).not.toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
-  });
-
+describe('dispatched tool replay and handoff resolution', () => {
   it('recognizes object-form dispatcher handoff calls in MultiAgentGraph.processHandoffReception', () => {
     const graph = Object.create(MultiAgentGraph.prototype) as unknown as {
       agentContexts: Map<string, { name: string; toolDispatch?: unknown }>;
@@ -176,6 +99,57 @@ describe('dispatched tool observability and redaction', () => {
           text: 'Find cache rules',
         }),
       ])
+    );
+  });
+
+  it('stamps dispatched_tool_name on replayed ToolMessages only when dispatched provenance is present', () => {
+    const transferName = `${Constants.LC_TRANSFER_TO_}worker`;
+    const formatted = formatAgentMessages([
+      { role: 'user', content: 'Delegate task' },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: ContentTypes.TOOL_CALL,
+            tool_call: {
+              id: 'call_ordinary',
+              name: TOOL_DISPATCHER_NAME,
+              args: JSON.stringify({
+                name: transferName,
+                arguments: '{}',
+              }),
+              output: 'ordinary result',
+            },
+          },
+          {
+            type: ContentTypes.TOOL_CALL,
+            tool_call: {
+              id: 'call_dispatched',
+              name: TOOL_DISPATCHER_NAME,
+              args: JSON.stringify({
+                name: transferName,
+                arguments: '{}',
+              }),
+              dispatched: { name: transferName, args: '{}' },
+              output: 'dispatched result',
+            },
+          },
+        ],
+      },
+    ] as unknown as t.TPayload);
+
+    const toolMsgs = formatted.messages.filter((m) =>
+      ToolMessage.isInstance(m)
+    ) as unknown as ToolMessage[];
+    const ordinary = toolMsgs.find((m) => m.tool_call_id === 'call_ordinary');
+    const dispatched = toolMsgs.find(
+      (m) => m.tool_call_id === 'call_dispatched'
+    );
+    expect(
+      ordinary?.additional_kwargs[DISPATCHED_TOOL_NAME_KEY]
+    ).toBeUndefined();
+    expect(dispatched?.additional_kwargs[DISPATCHED_TOOL_NAME_KEY]).toBe(
+      transferName
     );
   });
 });

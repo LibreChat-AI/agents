@@ -2144,6 +2144,7 @@ function formatAssistantMessage(
         const {
           toolName: resolvedDispatchedName,
           args: resolvedDispatchedArgs,
+          hasDispatchedMeta,
         } = resolveDispatchedToolCallPart({
           ..._tool_call,
           args: _args,
@@ -2152,6 +2153,7 @@ function formatAssistantMessage(
           dispatched?: { name?: unknown; args?: unknown };
         });
         const dispatchedToolName =
+          hasDispatchedMeta &&
           _tool_call.name === TOOL_DISPATCHER_NAME &&
           resolvedDispatchedName != null &&
           resolvedDispatchedName !== '' &&
