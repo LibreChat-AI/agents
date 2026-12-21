@@ -1236,7 +1236,8 @@ function collectCompactionSemanticEntriesFromPart(
   retainedSourceContentStart: number,
   retainedSourceContentEnd: number,
   intentToolNames?: ReadonlySet<string>,
-  parsedToolInput?: ToolCallPart['args']
+  parsedToolInput?: ToolCallPart['args'],
+  resolvedToolName?: string
 ): void {
   if (
     sourceMessageId.length > COMPACTION_SEMANTIC_INDEX_LIMITS.maxIdentityChars
@@ -1261,9 +1262,10 @@ function collectCompactionSemanticEntriesFromPart(
     ) {
       return;
     }
+    const effectiveToolName = resolvedToolName ?? toolCall.name;
     if (
-      typeof toolCall.name === 'string' &&
-      intentToolNames?.has(toolCall.name) === true
+      typeof effectiveToolName === 'string' &&
+      intentToolNames?.has(effectiveToolName) === true
     ) {
       const intent =
         parsedToolInput != null &&
@@ -2139,14 +2141,16 @@ function formatAssistantMessage(
         } = part.tool_call as ToolCallPart & {
           dispatched?: { name?: unknown };
         };
-        const { toolName: resolvedDispatchedName } =
-          resolveDispatchedToolCallPart({
-            ..._tool_call,
-            args: _args,
-            dispatched,
-          } as ToolCallPart & {
-            dispatched?: { name?: unknown; args?: unknown };
-          });
+        const {
+          toolName: resolvedDispatchedName,
+          args: resolvedDispatchedArgs,
+        } = resolveDispatchedToolCallPart({
+          ..._tool_call,
+          args: _args,
+          dispatched,
+        } as ToolCallPart & {
+          dispatched?: { name?: unknown; args?: unknown };
+        });
         const dispatchedToolName =
           _tool_call.name === TOOL_DISPATCHER_NAME &&
           resolvedDispatchedName != null &&
@@ -2275,6 +2279,12 @@ function formatAssistantMessage(
           semanticSourceMessageId != null &&
           typeof sourcePartIndices === 'number'
         ) {
+          const semanticToolInput =
+            dispatchedToolName != null
+              ? parseServerToolInput(
+                  resolvedDispatchedArgs as ToolCallPart['args']
+              )
+              : args;
           collectCompactionSemanticEntriesFromPart(
             compactionSemanticIndex,
             part,
@@ -2283,7 +2293,8 @@ function formatAssistantMessage(
             retainedSourceContentStart,
             retainedSourceContentEnd,
             options?.intentToolNames,
-            args
+            semanticToolInput,
+            dispatchedToolName ?? tool_call.name
           );
         }
         if (
@@ -3166,19 +3177,6 @@ function resolveDispatchedToolCallPart(
       hasDispatchedMeta: false,
     };
   }
-  const dispatched = toolCall.dispatched;
-  if (
-    typeof dispatched?.name === 'string' &&
-    dispatched.name !== '' &&
-    dispatched.name !== TOOL_DISPATCHER_NAME
-  ) {
-    const dispatchedArgs: unknown = dispatched.args;
-    return {
-      toolName: dispatched.name,
-      args: dispatchedArgs != null ? dispatchedArgs : toolCall.args,
-      hasDispatchedMeta: true,
-    };
-  }
   let parsed: { name?: unknown; arguments?: unknown } | undefined;
   if (typeof toolCall.args === 'string') {
     try {
@@ -3192,15 +3190,35 @@ function resolveDispatchedToolCallPart(
   } else if (typeof toolCall.args === 'object') {
     parsed = toolCall.args as { name?: unknown; arguments?: unknown };
   }
+  const unwrappedArgs =
+    typeof parsed?.arguments === 'string' ||
+    (parsed?.arguments != null &&
+      typeof parsed.arguments === 'object' &&
+      !Array.isArray(parsed.arguments))
+      ? parsed.arguments
+      : undefined;
+  const dispatched = toolCall.dispatched;
+  if (
+    typeof dispatched?.name === 'string' &&
+    dispatched.name !== '' &&
+    dispatched.name !== TOOL_DISPATCHER_NAME
+  ) {
+    const dispatchedArgs: unknown = dispatched.args;
+    return {
+      toolName: dispatched.name,
+      args: dispatchedArgs ?? unwrappedArgs ?? toolCall.args,
+      hasDispatchedMeta: true,
+    };
+  }
   if (
     typeof parsed?.name === 'string' &&
     parsed.name !== '' &&
     parsed.name !== TOOL_DISPATCHER_NAME &&
-    typeof parsed.arguments === 'string'
+    unwrappedArgs !== undefined
   ) {
     return {
       toolName: parsed.name,
-      args: parsed.arguments,
+      args: unwrappedArgs,
       hasDispatchedMeta: false,
     };
   }

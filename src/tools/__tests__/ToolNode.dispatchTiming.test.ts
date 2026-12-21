@@ -3541,4 +3541,92 @@ describe('call_tool dispatcher', () => {
     });
     expect(canRewriteToolCalls(unsignedGemini)).toBe(false);
   });
+
+  it('derives compaction semantic tool_intent from dispatched target name and args', () => {
+    const formatted = formatAgentMessages(
+      [
+        {
+          role: 'user',
+          content: 'Check the docs',
+        },
+        {
+          role: 'assistant',
+          messageId: 'msg_intent_1',
+          content: [
+            {
+              type: ContentTypes.TOOL_CALL,
+              tool_call: {
+                id: 'call_intent_1',
+                name: 'call_tool',
+                args: JSON.stringify({
+                  name: 'search_docs',
+                  arguments: JSON.stringify({ intent: 'Find cache rules' }),
+                }),
+                dispatched: {
+                  name: 'search_docs',
+                  args: JSON.stringify({ intent: 'Find cache rules' }),
+                },
+                output: 'found docs',
+              },
+            },
+          ],
+        },
+      ] as unknown as t.TPayload,
+      undefined,
+      undefined,
+      undefined,
+      {
+        compactionSemanticIndex: {
+          intentToolNames: new Set(['search_docs']),
+        },
+      }
+    );
+    expect(formatted.compactionSemanticIndex).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'tool_intent',
+          toolCallId: 'call_intent_1',
+          text: 'Find cache rules',
+        }),
+      ])
+    );
+  });
+
+  it('does not redact an ordinary host call_tool with a bare name arg when only the business value is redacted', () => {
+    const span = {
+      name: 'gen',
+      attributes: {
+        [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: JSON.stringify([
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                id: 'call_ordinary_1',
+                name: 'call_tool',
+                args: { name: 'secret_lookup' },
+              },
+            ],
+          },
+          {
+            role: 'tool',
+            name: 'call_tool',
+            tool_call_id: 'call_ordinary_1',
+            content: 'ORDINARY_RESULT',
+          },
+        ]),
+      },
+    } as unknown as ReadableSpan;
+
+    redactLangfuseSpanToolOutputs(span, {
+      enabled: true,
+      redactedToolNames: new Set(['secret_lookup']),
+      redactedToolNameMatchMode: 'exact',
+      redactionText: LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
+    });
+    const input = String(
+      span.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+    );
+    expect(input).toContain('ORDINARY_RESULT');
+    expect(input).not.toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+  });
 });

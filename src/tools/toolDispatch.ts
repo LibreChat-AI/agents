@@ -33,7 +33,14 @@ export function extractDispatchedToolName(args: unknown): string | undefined {
     }
   }
   const target = record?.name;
-  return typeof target === 'string' &&
+  const hasDispatcherArgs =
+    record != null &&
+    (typeof record.arguments === 'string' ||
+      (record.arguments != null &&
+        typeof record.arguments === 'object' &&
+        !Array.isArray(record.arguments)));
+  return hasDispatcherArgs &&
+    typeof target === 'string' &&
     target !== '' &&
     target !== TOOL_DISPATCHER_NAME
     ? target
