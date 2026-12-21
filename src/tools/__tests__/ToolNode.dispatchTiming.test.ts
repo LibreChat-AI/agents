@@ -12,6 +12,7 @@ import {
 } from '@langchain/core/messages';
 import {
   END,
+  Send,
   START,
   Command,
   StateGraph,
@@ -35,12 +36,13 @@ import {
   extractToolDiscoveries,
   hasToolSearchInCurrentTurn,
 } from '@/messages/tools';
+import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
 import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
 import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
-import { Constants, ContentTypes, GraphEvents } from '@/common';
 import { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
 import { PreparedSubagents } from '../preparedSubagents';
 import { formatAgentMessages } from '@/messages/format';
+import { AgentContext } from '@/agents/AgentContext';
 import { createToolSearch } from '../ToolSearch';
 import * as events from '@/utils/events';
 import { HookRegistry } from '@/hooks';
@@ -2405,5 +2407,108 @@ describe('call_tool dispatcher', () => {
     );
     expect(serialized).not.toContain('PRIVATE_DISABLE_REASON');
     expect(serialized).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+  });
+
+  it('normalizes dispatched ToolMessages carried inside Command goto Send payloads', async () => {
+    const sendCmdTool = tool(
+      async (_args, config) =>
+        new Command({
+          goto: [
+            new Send('next_agent', {
+              messages: [
+                new ToolMessage({
+                  content: 'handoff-payload',
+                  name: 'send_target',
+                  tool_call_id:
+                    (config as { toolCall?: { id?: string } }).toolCall?.id ??
+                    'call_send_cmd',
+                }),
+              ],
+            }),
+          ],
+          graph: Command.PARENT,
+        }),
+      {
+        name: 'send_target',
+        description: 'Returns a parent Command with a Send payload',
+        schema: z.object({}).passthrough(),
+      }
+    ) as StructuredToolInterface;
+
+    const node = new ToolNode({
+      tools: [sendCmdTool],
+      toolDefinitions: new Map([
+        ['send_target', { name: 'send_target', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_send_cmd',
+              name: 'call_tool',
+              args: { name: 'send_target', arguments: '{}' },
+            },
+          ],
+        }),
+      ],
+    })) as Command | Command[];
+
+    const cmd = Array.isArray(result) ? result[0] : result;
+    const goto = Array.isArray(cmd.goto) ? cmd.goto : [cmd.goto];
+    const send = goto[0] as Send;
+    const msgs = (send.args as { messages: ToolMessage[] }).messages;
+    expect(msgs[0]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_send_cmd',
+      additional_kwargs: expect.objectContaining({
+        [DISPATCHED_TOOL_NAME_KEY]: 'send_target',
+      }),
+    });
+  });
+
+  it('excludes deferred native tools and graphTools from getToolsForBinding when toolDispatch is enabled', () => {
+    const boundSchema: t.LCTool = {
+      name: 'bound_event_tool',
+      description: 'Bound event tool',
+      parameters: { type: 'object', properties: {} },
+    };
+    const deferredNativeDef: t.LCTool = {
+      name: 'deferred_native',
+      description: 'Deferred native tool',
+      defer_loading: true,
+    };
+    const deferredGraphDef: t.LCTool = {
+      name: 'deferred_graph',
+      description: 'Deferred graph tool',
+      defer_loading: true,
+    };
+    const ctx = AgentContext.fromConfig({
+      agentId: 'test-agent',
+      provider: Providers.ANTHROPIC,
+      tools: [makeTool('deferred_native'), makeTool('direct_native')],
+      graphTools: [makeTool('deferred_graph'), makeTool('direct_graph')],
+      toolDefinitions: [boundSchema],
+      toolRegistry: new Map([
+        [boundSchema.name, boundSchema],
+        [deferredNativeDef.name, deferredNativeDef],
+        [deferredGraphDef.name, deferredGraphDef],
+      ]),
+      toolDispatch: { canDispatch: () => false },
+    });
+
+    const names = (ctx.getToolsForBinding() ?? []).map(
+      (item) => (item as { name?: string }).name
+    );
+    expect(names).toContain('bound_event_tool');
+    expect(names).toContain('direct_native');
+    expect(names).toContain('direct_graph');
+    expect(names).toContain('call_tool');
+    expect(names).not.toContain('deferred_native');
+    expect(names).not.toContain('deferred_graph');
   });
 });

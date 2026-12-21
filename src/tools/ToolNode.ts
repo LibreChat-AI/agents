@@ -1870,6 +1870,27 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             dispatcherCalls
           );
         }
+        let gotoTargets: unknown[] = [];
+        if (Array.isArray(output.goto)) {
+          gotoTargets = output.goto;
+        } else if (output.goto != null) {
+          gotoTargets = [output.goto];
+        }
+        for (const target of gotoTargets) {
+          if (
+            isSend(target) &&
+            target.args != null &&
+            typeof target.args === 'object'
+          ) {
+            const sendArgs = target.args as Record<string, unknown>;
+            if (Array.isArray(sendArgs.messages)) {
+              this.toModelMessages(
+                sendArgs.messages as (BaseMessage | Command)[],
+                dispatcherCalls
+              );
+            }
+          }
+        }
       }
     }
     return outputs;
@@ -7371,26 +7392,17 @@ function normalizeInvalidCallName(name: string | undefined | null): string {
  * copy's own `tool_calls` narrowing (parallel handoffs filter to a single
  * call) is preserved. Commands without a same-id AI message pass through.
  */
-function patchCommandUpdateForPromotedInvalidCalls(
-  command: Command,
+function patchMessageListForPromotedInvalidCalls(
+  messages: BaseMessage[],
   promoted: AIMessage,
   invalidResults: ToolMessage[],
-  rewrittenDispatches: ReadonlyMap<string, ModelToolCall> = new Map()
-): Command {
-  const update = command.update as { messages?: BaseMessage[] } | undefined;
-  const messages = update?.messages;
-  if (
-    !Array.isArray(messages) ||
-    promoted.id == null ||
-    (invalidResults.length === 0 && rewrittenDispatches.size === 0)
-  ) {
-    return command;
-  }
+  rewrittenDispatches: ReadonlyMap<string, ModelToolCall>
+): BaseMessage[] | undefined {
   const hasSameIdAiMessage = messages.some(
     (msg) => isAIMessage(msg) && msg.id === promoted.id
   );
   if (!hasSameIdAiMessage) {
-    return command;
+    return undefined;
   }
   const next: BaseMessage[] = messages.map((msg) => {
     if (!isAIMessage(msg) || msg.id !== promoted.id) {
@@ -7431,11 +7443,87 @@ function patchCommandUpdateForPromotedInvalidCalls(
   const missingResults = invalidResults.filter(
     (result) => !presentResultIds.has(result.tool_call_id)
   );
+  return [...next, ...missingResults];
+}
+
+function patchCommandUpdateForPromotedInvalidCalls(
+  command: Command,
+  promoted: AIMessage,
+  invalidResults: ToolMessage[],
+  rewrittenDispatches: ReadonlyMap<string, ModelToolCall> = new Map()
+): Command {
+  if (
+    promoted.id == null ||
+    (invalidResults.length === 0 && rewrittenDispatches.size === 0)
+  ) {
+    return command;
+  }
+  const update = command.update as { messages?: BaseMessage[] } | undefined;
+  const patchedUpdateMessages = Array.isArray(update?.messages)
+    ? patchMessageListForPromotedInvalidCalls(
+      update.messages,
+      promoted,
+      invalidResults,
+      rewrittenDispatches
+    )
+    : undefined;
+  const patchGotoTarget = (
+    target: unknown
+  ): { target: unknown; changed: boolean } => {
+    if (
+      !isSend(target) ||
+      target.args == null ||
+      typeof target.args !== 'object'
+    ) {
+      return { target, changed: false };
+    }
+    const sendArgs = target.args as { messages?: BaseMessage[] };
+    if (!Array.isArray(sendArgs.messages)) {
+      return { target, changed: false };
+    }
+    const patchedSendMessages = patchMessageListForPromotedInvalidCalls(
+      sendArgs.messages,
+      promoted,
+      invalidResults,
+      rewrittenDispatches
+    );
+    if (patchedSendMessages == null) {
+      return { target, changed: false };
+    }
+    return {
+      target: new Send(target.node, {
+        ...sendArgs,
+        messages: patchedSendMessages,
+      }),
+      changed: true,
+    };
+  };
+  let gotoChanged = false;
+  let nextGoto = command.goto;
+  if (Array.isArray(command.goto)) {
+    const mapped = command.goto.map(patchGotoTarget);
+    if (mapped.some((entry) => entry.changed)) {
+      gotoChanged = true;
+      nextGoto = mapped.map((entry) => entry.target) as Command['goto'];
+    }
+  } else if (command.goto != null) {
+    const mapped = patchGotoTarget(command.goto);
+    if (mapped.changed) {
+      gotoChanged = true;
+      nextGoto = mapped.target as Command['goto'];
+    }
+  }
+  if (patchedUpdateMessages == null && !gotoChanged) {
+    return command;
+  }
   return new Command({
     graph: command.graph,
-    goto: command.goto,
+    goto: nextGoto,
     resume: command.resume,
-    update: { ...update, messages: [...next, ...missingResults] },
+    update:
+      patchedUpdateMessages != null
+        ? { ...update, messages: patchedUpdateMessages }
+        : command.update,
   });
 }
 

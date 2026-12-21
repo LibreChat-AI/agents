@@ -1975,10 +1975,24 @@ export class AgentContext {
       return undefined;
     }
     const isEventDriven = (this.toolDefinitions?.length ?? 0) > 0;
-    if (isEventDriven || !this.toolRegistry) {
+    const hasFilterSource =
+      this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
+    if ((isEventDriven && this.toolDispatch === false) || !hasFilterSource) {
       return this.tools;
     }
     return this.filterToolsForBinding(this.tools);
+  }
+
+  private getEffectiveGraphTools(): t.GraphTools {
+    if (!this.graphTools || this.graphTools.length === 0) {
+      return [];
+    }
+    const hasFilterSource =
+      this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
+    if (this.toolDispatch === false || !hasFilterSource) {
+      return this.graphTools;
+    }
+    return this.filterToolsForBinding(this.graphTools);
   }
 
   /**
@@ -2012,7 +2026,7 @@ export class AgentContext {
     const instanceTools: t.GraphTools = [
       ...((this.getEffectiveInstanceTools() as t.GenericTool[] | undefined) ??
         []),
-      ...((this.graphTools as t.GenericTool[] | undefined) ?? []),
+      ...(this.getEffectiveGraphTools() as t.GenericTool[]),
     ];
 
     if (instanceTools.length > 0) {
@@ -3108,9 +3122,10 @@ export class AgentContext {
     }
 
     const filtered = this.getEffectiveInstanceTools();
+    const graphTools = this.getEffectiveGraphTools();
 
-    if (this.graphTools && this.graphTools.length > 0) {
-      return [...(filtered ?? []), ...this.graphTools];
+    if (graphTools.length > 0) {
+      return [...(filtered ?? []), ...graphTools];
     }
 
     return filtered;
@@ -3118,8 +3133,9 @@ export class AgentContext {
 
   /** Creates schema-only tools from toolDefinitions for event-driven mode, merged with native tools */
   private getEventDrivenToolsForBinding(): t.GraphTools {
+    const graphTools = this.getEffectiveGraphTools();
     if (!this.toolDefinitions) {
-      return this.graphTools ?? [];
+      return graphTools;
     }
 
     const schemaTools = createSchemaOnlyTools(
@@ -3128,8 +3144,8 @@ export class AgentContext {
 
     const allTools = [...schemaTools];
 
-    if (this.graphTools && this.graphTools.length > 0) {
-      allTools.push(...this.graphTools);
+    if (graphTools.length > 0) {
+      allTools.push(...graphTools);
     }
 
     const instanceTools = this.getEffectiveInstanceTools();
@@ -3147,7 +3163,9 @@ export class AgentContext {
         return true;
       }
 
-      const toolDef = this.toolRegistry?.get(tool.name);
+      const toolDef =
+        this.toolRegistry?.get(tool.name) ??
+        this.toolDefinitions?.find((def) => def.name === tool.name);
       if (!toolDef) {
         return true;
       }
