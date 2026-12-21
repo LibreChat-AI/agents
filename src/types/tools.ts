@@ -154,6 +154,8 @@ export type ToolNodeOptions = {
   openToolAdditions?: () => (definitions: readonly LCTool[]) => void;
   /** Returns the definitions added to the owning agent during this run, by name. */
   getToolAdditions?: () => ReadonlyMap<string, LCTool>;
+  /** The agent binds the dispatcher tool; its calls are unwrapped to their target before anything else reads them. */
+  toolDispatch?: boolean | ToolDispatchOptions;
   /** Reference to Graph's sessions map for automatic session injection */
   sessions?: ToolSessionMap;
   /** Partition within `sessions` used by this agent's code tools. */
@@ -1346,6 +1348,13 @@ export type ToolSearchParams = {
   mcpServer?: string | string[];
   /** Format for MCP tool names: 'full' (tool_mcp_server) or 'base' (tool only). Default: 'full' */
   mcpNameFormat?: McpNameFormat;
+  /**
+   * The agent's `AgentInputs.toolDispatch`. Results then carry full names and
+   * parameter schemas and tell the model to call found tools through the
+   * dispatcher; a deferred tool `canDispatch` rejects is offered only to code
+   * execution when it allows that caller, else not at all.
+   */
+  toolDispatch?: boolean | ToolDispatchOptions;
 };
 
 /** Simplified tool metadata for search purposes */
@@ -1558,3 +1567,9 @@ export type ToolSessionContext = CodeSessionContext;
  * Keys are tool constants (e.g., Constants.EXECUTE_CODE, Constants.PROGRAMMATIC_TOOL_CALLING).
  */
 export type ToolSessionMap = Map<string, ToolSessionContext>;
+
+/** Host policy for the `call_tool` dispatcher. */
+export type ToolDispatchOptions = {
+  /** Deferred tools the dispatcher may reach; a rejected target is answered with an error before hooks and execution. All when unset. */
+  canDispatch?: (toolName: string) => boolean;
+};

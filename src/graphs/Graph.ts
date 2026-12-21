@@ -1759,6 +1759,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       if (agents.length !== 1) {
         throw new Error('Client tool delegation requires a single-agent graph');
       }
+      if (agents[0].toolDispatch != null && agents[0].toolDispatch !== false) {
+        throw new Error(
+          'Client tool delegation cannot be combined with toolDispatch'
+        );
+      }
       if (clientDelegatedToolNames.some((name) => !name.trim())) {
         throw new Error('Client delegated tool names must be nonempty');
       }
@@ -3271,6 +3276,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           getToolAdditions: (): ReadonlyMap<string, t.LCTool> =>
             agentContext.getToolAdditions(),
         }),
+        toolDispatch: agentContext?.toolDispatch,
         hookRegistry: this.hookRegistry,
         humanInTheLoop: this.humanInTheLoop,
         eagerEventToolExecution: this.eagerEventToolExecution,
@@ -3363,6 +3369,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         agentContext?.toolRegistry,
       getDiscoveredToolNames: (): readonly string[] =>
         agentContext?.getDiscoveredTools() ?? [],
+      toolDispatch: agentContext?.toolDispatch,
       sessions: this.sessions,
       codeSessionKey: agentContext?.codeSessionKey,
       toolExecution: this.toolExecution,
@@ -3545,7 +3552,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         tools: agentContext.getToolsForBinding(),
         toolExecution: this.toolExecution,
         toolRegistry: agentContext.toolRegistry,
-        discoveredToolNames: new Set(agentContext.getDiscoveredTools()),
+        discoveredToolNames:
+          agentContext.toolDispatch !== false
+            ? new Set()
+            : new Set(agentContext.getDiscoveredTools()),
       })
     );
     const isDeferred = makeIsDeferred(
