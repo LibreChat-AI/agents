@@ -4,8 +4,8 @@ import {
   DISPATCHED_TOOL_NAME_KEY,
   TOOL_DISPATCHER_NAME,
 } from '@/tools/toolDispatch';
+import { formatAgentMessages, labelContentByAgent } from '@/messages/format';
 import { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
-import { formatAgentMessages } from '@/messages/format';
 import { Constants, ContentTypes } from '@/common';
 
 describe('dispatched tool replay and handoff resolution', () => {
@@ -151,5 +151,59 @@ describe('dispatched tool replay and handoff resolution', () => {
     expect(dispatched?.additional_kwargs[DISPATCHED_TOOL_NAME_KEY]).toBe(
       transferName
     );
+  });
+
+  it('does not treat ordinary call_tool without dispatched provenance as transfer content in labelContentByAgent', () => {
+    const transferName = `${Constants.LC_TRANSFER_TO_}worker`;
+    const labeled = labelContentByAgent(
+      [
+        {
+          type: ContentTypes.TOOL_CALL,
+          agentId: 'supervisor',
+          tool_call: {
+            id: 'call_ordinary_transfer_arg',
+            name: TOOL_DISPATCHER_NAME,
+            args: JSON.stringify({ name: transferName, arguments: '{}' }),
+            output: 'ordinary result',
+          },
+        },
+        {
+          type: ContentTypes.TEXT,
+          agentId: 'supervisor',
+          text: 'Kept standalone text',
+        },
+      ] as unknown as t.MessageContentComplex[],
+      { 0: 'supervisor', 1: 'supervisor' }
+    );
+    expect(JSON.stringify(labeled)).toContain('Kept standalone text');
+    expect(JSON.stringify(labeled)).toContain('ordinary result');
+  });
+
+  it('exits in O(1) without scanning earlier history when no handoff is pending', () => {
+    const graph = Object.create(MultiAgentGraph.prototype) as unknown as {
+      agentContexts: Map<string, { name: string; toolDispatch?: unknown }>;
+      handoffPromptLabels: Map<string, string>;
+      processHandoffReception: (
+        messages: Array<AIMessage | ToolMessage>,
+        agentId: string
+      ) => unknown;
+    };
+    graph.agentContexts = new Map([
+      ['supervisor', { name: 'Supervisor', toolDispatch: false }],
+    ]);
+    graph.handoffPromptLabels = new Map();
+
+    let earlierReads = 0;
+    const oldMsg = new AIMessage({ content: 'old' });
+    jest.spyOn(oldMsg, 'getType').mockImplementation(() => {
+      earlierReads += 1;
+      return 'ai';
+    });
+    const tailMsg = new AIMessage({ content: 'final answer' });
+
+    expect(
+      graph.processHandoffReception([oldMsg, tailMsg], 'worker')
+    ).toBeNull();
+    expect(earlierReads).toBe(0);
   });
 });

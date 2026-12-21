@@ -1186,52 +1186,54 @@ export class MultiAgentGraph extends StandardGraph {
      */
     const activeTransferToolCallIds = new Set<string>();
     let activeToolMessageStartIndex = messages.length;
-    const contexts = this.agentContexts as
-      | Map<string, { toolDispatch?: unknown }>
-      | undefined;
-    const toolMessagesById = new Map<string, ToolMessage>();
-    for (const msg of messages) {
-      if (msg.getType() === 'tool') {
-        const tm = msg as ToolMessage;
-        toolMessagesById.set(tm.tool_call_id, tm);
-      }
-    }
     const isDispatchedToolMessage = (tm: ToolMessage): boolean =>
       tm.name === TOOL_DISPATCHER_NAME &&
       typeof tm.additional_kwargs[DISPATCHED_TOOL_NAME_KEY] === 'string';
-    const hasDispatchedToolMessage = Array.from(toolMessagesById.values()).some(
-      isDispatchedToolMessage
-    );
-    const allowDispatcherFallback =
-      hasDispatchedToolMessage ||
-      contexts == null ||
-      contexts.size === 0 ||
-      Array.from(contexts.values()).some((ctx) => ctx.toolDispatch !== false);
-    const isDispatchedCallForId = (
-      id: string | undefined,
-      fallback: boolean
-    ): boolean => {
-      if (id != null && toolMessagesById.has(id)) {
-        return isDispatchedToolMessage(toolMessagesById.get(id)!);
-      }
-      return fallback;
-    };
+    const roundToolMessagesById = new Map<string, ToolMessage>();
+    let roundHasDispatchedToolMessage = false;
     for (let i = messages.length - 1; i >= 0; i--) {
       const msg = messages[i];
-      if (msg.getType() === 'tool') continue;
-
-      if (msg.getType() === 'ai') {
-        const aiMsg = msg as AIMessage | AIMessageChunk;
-        for (const toolCall of aiMsg.tool_calls ?? []) {
-          const callName = resolveDispatchedCallName(
-            toolCall,
-            isDispatchedCallForId(toolCall.id, allowDispatcherFallback)
-          );
-          if (toolCall.id != null && isTransferToolName(callName)) {
-            activeTransferToolCallIds.add(toolCall.id);
-          }
+      const msgType = msg.getType();
+      if (msgType === 'tool') {
+        const tm = msg as ToolMessage;
+        roundToolMessagesById.set(tm.tool_call_id, tm);
+        if (isDispatchedToolMessage(tm)) {
+          roundHasDispatchedToolMessage = true;
         }
-        activeToolMessageStartIndex = i + 1;
+        continue;
+      }
+
+      if (msgType === 'ai') {
+        const aiMsg = msg as AIMessage | AIMessageChunk;
+        const toolCalls = aiMsg.tool_calls;
+        if (toolCalls != null && toolCalls.length > 0) {
+          const contexts = this.agentContexts as
+            | Map<string, { toolDispatch?: unknown }>
+            | undefined;
+          const allowDispatcherFallback =
+            roundHasDispatchedToolMessage ||
+            contexts == null ||
+            contexts.size === 0 ||
+            Array.from(contexts.values()).some(
+              (ctx) => ctx.toolDispatch !== false
+            );
+          for (const toolCall of toolCalls) {
+            const roundTm =
+              toolCall.id != null
+                ? roundToolMessagesById.get(toolCall.id)
+                : undefined;
+            const callName = resolveDispatchedCallName(
+              toolCall,
+              roundTm != null
+                ? isDispatchedToolMessage(roundTm)
+                : allowDispatcherFallback
+            );
+            if (toolCall.id != null && isTransferToolName(callName)) {
+              activeTransferToolCallIds.add(toolCall.id);
+            }
+          }
+          activeToolMessageStartIndex = i + 1;
+        }
       }
       break;
     }
@@ -1337,17 +1339,26 @@ export class MultiAgentGraph extends StandardGraph {
      * to give the receiving agent a clean context without handoff noise.
      */
     const handoffUsedDispatcher = isDispatchedToolMessage(toolMessage);
-    const isTransferDispatchedCall = (id: string | undefined): boolean =>
-      isDispatchedCallForId(id, handoffUsedDispatcher);
+    const toolMessagesById = new Map<string, ToolMessage>();
     const transferToolCallIds = new Set<string>([toolCallId]);
     for (const msg of messages) {
       if (msg.getType() === 'tool') {
         const tm = msg as ToolMessage;
+        toolMessagesById.set(tm.tool_call_id, tm);
         const tName = resolveDispatchedToolMessageName(tm);
         if (typeof tName === 'string' && isTransferToolName(tName)) {
           transferToolCallIds.add(tm.tool_call_id);
         }
-      } else if (msg.getType() === 'ai') {
+      }
+    }
+    const isTransferDispatchedCall = (id: string | undefined): boolean => {
+      if (id != null && toolMessagesById.has(id)) {
+        return isDispatchedToolMessage(toolMessagesById.get(id)!);
+      }
+      return handoffUsedDispatcher;
+    };
+    for (const msg of messages) {
+      if (msg.getType() === 'ai') {
         const aiMsg = msg as AIMessage | AIMessageChunk;
         for (const toolCall of aiMsg.tool_calls ?? []) {
           const callName = resolveDispatchedCallName(

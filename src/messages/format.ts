@@ -3179,49 +3179,37 @@ function resolveDispatchedToolCallPart(
       hasDispatchedMeta: false,
     };
   }
-  let parsed: { name?: unknown; arguments?: unknown } | undefined;
-  if (typeof toolCall.args === 'string') {
-    try {
-      parsed = JSON.parse(toolCall.args) as {
-        name?: unknown;
-        arguments?: unknown;
-      };
-    } catch {
-      // Malformed args fall back to the outer name.
-    }
-  } else if (typeof toolCall.args === 'object') {
-    parsed = toolCall.args as { name?: unknown; arguments?: unknown };
-  }
-  const unwrappedArgs =
-    typeof parsed?.arguments === 'string' ||
-    (parsed?.arguments != null &&
-      typeof parsed.arguments === 'object' &&
-      !Array.isArray(parsed.arguments))
-      ? parsed.arguments
-      : undefined;
   const dispatched = toolCall.dispatched;
   if (
     typeof dispatched?.name === 'string' &&
     dispatched.name !== '' &&
     dispatched.name !== TOOL_DISPATCHER_NAME
   ) {
-    const dispatchedArgs: unknown = dispatched.args;
+    let dispatchedArgs: unknown = dispatched.args;
+    if (dispatchedArgs === undefined) {
+      let parsed: { arguments?: unknown } | undefined;
+      if (typeof toolCall.args === 'string') {
+        try {
+          parsed = JSON.parse(toolCall.args) as { arguments?: unknown };
+        } catch {
+          // Malformed args fall back to the outer args.
+        }
+      } else if (typeof toolCall.args === 'object') {
+        parsed = toolCall.args as { arguments?: unknown };
+      }
+      if (
+        typeof parsed?.arguments === 'string' ||
+        (parsed?.arguments != null &&
+          typeof parsed.arguments === 'object' &&
+          !Array.isArray(parsed.arguments))
+      ) {
+        dispatchedArgs = parsed.arguments;
+      }
+    }
     return {
       toolName: dispatched.name,
-      args: dispatchedArgs ?? unwrappedArgs ?? toolCall.args,
+      args: dispatchedArgs ?? toolCall.args,
       hasDispatchedMeta: true,
-    };
-  }
-  if (
-    typeof parsed?.name === 'string' &&
-    parsed.name !== '' &&
-    parsed.name !== TOOL_DISPATCHER_NAME &&
-    unwrappedArgs !== undefined
-  ) {
-    return {
-      toolName: parsed.name,
-      args: unwrappedArgs,
-      hasDispatchedMeta: false,
     };
   }
   return {
