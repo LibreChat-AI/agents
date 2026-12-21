@@ -61,6 +61,7 @@ import {
 } from '@/utils/events';
 import { resolveToolOutcome, outcomeFieldsFromResult } from '@/tools/intentArg';
 import { snapshotValidatedModelChunk } from '@/graphs/acceptedModelResponse';
+import { resolveEffectiveToolDefinition } from '@/tools/CallerCapabilities';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { TOOL_OUTPUT_REF_PATTERN } from '@/tools/toolOutputReferences';
 import { getGoogleGroundingMetadata } from '@/tools/search/google';
@@ -189,6 +190,7 @@ function hasAnthropicServerToolId(toolCall: ToolCall): boolean {
 function isEagerExecutionExcludedTool(
   name: string,
   graph: StandardGraph,
+  toolDefinitions: ReadonlyMap<string, t.LCTool>,
   agentContext?: AgentContext
 ): boolean {
   if (name === '') {
@@ -201,6 +203,14 @@ function isEagerExecutionExcludedTool(
   // A protected result must be inspected before its completion is published,
   // which only the committed ToolNode path guarantees.
   if (graph.toolResultProtection?.toolNames.includes(name) === true) {
+    return true;
+  }
+  // ToolNode refuses disabled tools; a prestart would run them before that happens.
+  const effectiveDef = resolveEffectiveToolDefinition(
+    toolDefinitions.get(name),
+    agentContext?.toolRegistry?.get(name)
+  );
+  if (effectiveDef?.disabled != null) {
     return true;
   }
   // Run-scoped circuit breaker: once a prestart for this tool diverged from
@@ -845,20 +855,22 @@ function createEagerToolExecutionPlan(args: {
   // ToolNode execution; siblings may still eager-execute. Provider-executed
   // server tool calls (`srvtoolu_`, e.g. Anthropic web_search) already ran on
   // the provider side, so they are never dispatched to the host.
+  const toolDefinitions = new Map(
+    agentContext?.toolDefinitions?.map((def) => [def.name, def])
+  );
   const candidateToolCalls = unstartedToolCalls.filter(
     (toolCall) =>
       !hasAnthropicServerToolId(toolCall) &&
-      !isEagerExecutionExcludedTool(toolCall.name, graph, agentContext)
+      !isEagerExecutionExcludedTool(
+        toolCall.name,
+        graph,
+        toolDefinitions,
+        agentContext
+      )
   );
   if (candidateToolCalls.length === 0) {
     return [];
   }
-  const toolSchemas = new Map(
-    agentContext?.toolDefinitions?.map(({ name, parameters }) => [
-      name,
-      parameters,
-    ])
-  );
 
   // Eager execution must preserve ToolNode batch semantics exactly for every
   // unstarted call. If any candidate cannot be planned, fall back for that
@@ -897,7 +909,7 @@ function createEagerToolExecutionPlan(args: {
       ),
     })),
     usageCount: graph.getEagerEventToolUsageCount(agentContext?.agentId),
-    getToolSchema: (toolName) => toolSchemas.get(toolName),
+    getToolSchema: (toolName) => toolDefinitions.get(toolName)?.parameters,
   });
   if (plan == null) {
     return undefined;
@@ -1533,9 +1545,14 @@ function startPreparedSubagents(
     });
   }
   for (const call of calls) {
+    const subagentDef = resolveEffectiveToolDefinition(
+      agentContext?.toolDefinitions?.find((def) => def.name === call.name),
+      agentContext?.toolRegistry?.get(call.name)
+    );
     if (
       call.name === Constants.SUBAGENT &&
       graph.clientDelegatedToolNames?.has(call.name) !== true &&
+      subagentDef?.disabled == null &&
       typeof call.args === 'object' &&
       !Array.isArray(call.args) &&
       !hasToolOutputReference(call.args)
@@ -1577,7 +1594,8 @@ export function getChunkContent({
       responsesSummaryText in chunk &&
       typeof chunk[responsesSummaryText] === 'string' &&
       (chunk.content === '' ||
-        (Array.isArray(chunk.content) && chunk.content.every(isReasoningContentBlock)))
+        (Array.isArray(chunk.content) &&
+          chunk.content.every(isReasoningContentBlock)))
     ) {
       return chunk[responsesSummaryText];
     }

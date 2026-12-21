@@ -5847,3 +5847,112 @@ describe('client delegation batch barrier', () => {
     expect(requests).toHaveLength(0);
   });
 });
+
+describe('effective disabled policy during stream prestart', () => {
+  it('honors own disabled overrides for eager execution and subagent prestart', async () => {
+    const prestartSubagent = jest.fn();
+    const toolRegistry: t.LCToolRegistry = new Map([
+      ['weather', { name: 'weather', disabled: undefined }],
+      [Constants.SUBAGENT, { name: Constants.SUBAGENT }],
+    ]);
+    const graph = createGraph({
+      canPrestartSubagents: jest.fn(() => true),
+      prestartSubagent,
+      preparedSubagents: {
+        isOpen: () => true,
+        getConfig: () => ({ configurable: { run_id: 'run_1' } }),
+      } as unknown as StandardGraph['preparedSubagents'],
+      getAgentContext: jest.fn(
+        (): Partial<AgentContext> => ({
+          provider: Providers.ANTHROPIC,
+          reasoningKey: 'reasoning',
+          toolDefinitions: [
+            { name: 'weather', disabled: {} },
+            { name: Constants.SUBAGENT, disabled: {} },
+          ],
+          toolRegistry,
+          graphTools: [],
+          agentId: 'agent_1',
+          getCallerCapabilityProjectionSnapshot: jest.fn(() => ({
+            version: 1 as const,
+            directToolNames: ['weather'],
+            codeExecutionToolNames: [],
+            directOnlyToolNames: ['weather'],
+            codeExecutionOnlyToolNames: [],
+          })),
+        })
+      ) as unknown as StandardGraph['getAgentContext'],
+    });
+    const requests: t.ToolExecuteBatchRequest[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event !== GraphEvents.ON_TOOL_EXECUTE) return;
+        const request = data as t.ToolExecuteBatchRequest;
+        requests.push(request);
+        request.resolve(
+          request.toolCalls.map((tc) => ({
+            toolCallId: tc.id,
+            status: 'success' as const,
+            content: 'ok',
+          }))
+        );
+      });
+
+    const sealedMetadata = {
+      ...finalToolCallResponseMetadata,
+      [STREAMED_TOOL_CALL_ADAPTER_METADATA_KEY]:
+        GOOGLE_STREAMED_TOOL_CALL_ADAPTER,
+      [STREAMED_TOOL_CALL_SEAL_METADATA_KEY]: { kind: 'all' },
+    };
+
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: new AIMessageChunk({
+          content: '',
+          tool_calls: [
+            { id: 'call_weather', name: 'weather', args: { city: 'NYC' } },
+            {
+              id: 'call_sub_disabled',
+              name: Constants.SUBAGENT,
+              args: { prompt: 'hello' },
+            },
+          ],
+          response_metadata: sealedMetadata,
+        }),
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+
+    expect(requests.flatMap((r) => r.toolCalls.map((c) => c.name))).toEqual([
+      'weather',
+    ]);
+    expect(prestartSubagent).not.toHaveBeenCalled();
+
+    toolRegistry.set(Constants.SUBAGENT, {
+      name: Constants.SUBAGENT,
+      disabled: undefined,
+    });
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: new AIMessageChunk({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_sub_cleared',
+              name: Constants.SUBAGENT,
+              args: { prompt: 'hello' },
+            },
+          ],
+          response_metadata: sealedMetadata,
+        }),
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+    expect(prestartSubagent).toHaveBeenCalledTimes(1);
+  });
+});

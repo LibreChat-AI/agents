@@ -214,6 +214,7 @@ import { ToolNode as CustomToolNode, toolsCondition } from '@/tools/ToolNode';
 import { shouldTraceToolNodeForLangfuse } from '@/langfuseToolOutputTracing';
 import { createLocalCodingToolBundle } from '@/tools/local/LocalCodingTools';
 import { SUBAGENT_REPLAY_CONTROLLER } from '@/tools/subagent/SubagentReplay';
+import { resolveEffectiveToolDefinition } from '@/tools/CallerCapabilities';
 import { applyGraphRuntimeConfig } from '@/graphs/applyGraphRuntimeConfig';
 import { isFadingTier, isInformativeFadingTier } from '@/messages/fading';
 import { createContextPressureMeter } from '@/llm/contextPressureMeter';
@@ -1836,6 +1837,40 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     };
   }
 
+  private isAgentToolDisabled(
+    agent:
+      | Pick<t.AgentInputs, 'toolDefinitions' | 'toolRegistry'>
+      | AgentContext
+      | undefined,
+    name: string
+  ): boolean {
+    if (agent == null) {
+      return false;
+    }
+    const schemaDef = agent.toolDefinitions?.find((def) => def.name === name);
+    const registryDef = agent.toolRegistry?.get(name);
+    return (
+      resolveEffectiveToolDefinition(schemaDef, registryDef)?.disabled != null
+    );
+  }
+
+  private getEffectiveClientDelegatedToolNames(
+    agentContext: AgentContext | undefined
+  ): ReadonlySet<string> | undefined {
+    const delegated = this.clientDelegatedToolNames;
+    if (delegated == null || delegated.size === 0) {
+      return undefined;
+    }
+    let filtered: Set<string> | undefined;
+    for (const name of delegated) {
+      if (this.isAgentToolDisabled(agentContext, name)) {
+        filtered ??= new Set(delegated);
+        filtered.delete(name);
+      }
+    }
+    return filtered ?? delegated;
+  }
+
   /** Rotates the Langfuse identities that must never cross fresh executions. */
   startFreshLangfuseExecution(): void {
     this.langfuseTraceAnchor = {};
@@ -3226,6 +3261,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         rootAgentName: this.agentContexts.get(this.defaultAgentId)?.name,
         toolCallStepIds: this.toolCallStepIds,
         toolRegistry: agentContext?.toolRegistry,
+        getToolRegistry: (): t.LCToolRegistry | undefined =>
+          agentContext?.toolRegistry,
         getDiscoveredToolNames: (): readonly string[] =>
           agentContext?.getDiscoveredTools() ?? [],
         ...(agentContext != null && {
@@ -3322,6 +3359,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       errorHandler: (data, metadata): Promise<boolean> =>
         StandardGraph.handleToolCallErrorStatic(this, data, metadata),
       toolRegistry: agentContext?.toolRegistry,
+      getToolRegistry: (): t.LCToolRegistry | undefined =>
+        agentContext?.toolRegistry,
       getDiscoveredToolNames: (): readonly string[] =>
         agentContext?.getDiscoveredTools() ?? [],
       sessions: this.sessions,
@@ -5059,7 +5098,12 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             () =>
               tryFallbackProviders({
                 fallbacks,
-                tools: agentContext.tools,
+                getTools: (fallback) =>
+                  this.getPreparedToolsForBinding(
+                    agentContext,
+                    fallback.provider,
+                    fallback.clientOptions
+                  ),
                 messages: fallbackBaseMessages,
                 config: invokeConfig,
                 primaryError,
@@ -5564,7 +5608,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             v4(),
             agentId,
             this.invokedToolIds,
-            this.clientDelegatedToolNames
+            this.getEffectiveClientDelegatedToolNames(agentContext)
           );
           // Awaited, registry-only: no trace replay, usage recording or side effects.
           // Detached calls prevent a consumer from changing tools about to execute.
@@ -6068,7 +6112,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       if (this.summarizeOnlyAgentId != null) {
         return END;
       }
-      const delegatedNames = this.clientDelegatedToolNames;
+      const delegatedNames =
+        this.getEffectiveClientDelegatedToolNames(agentContext);
       if (delegatedNames != null && delegatedNames.size > 0) {
         const { messages } = state as t.BaseGraphState;
         const last = messages[messages.length - 1] as

@@ -146,6 +146,8 @@ export type ToolNodeOptions = {
   ) => Promise<boolean | void>;
   /** Tool registry for lazy computation of programmatic tools and tool search */
   toolRegistry?: LCToolRegistry;
+  /** Returns the owning agent's live tool registry (tracks post-construction replacements such as toolAdditions). */
+  getToolRegistry?: () => LCToolRegistry | undefined;
   /** Returns the owning agent's currently discovered deferred tool names. */
   getDiscoveredToolNames?: () => readonly string[];
   /** Opens the owning agent for the definitions a batch's results return, in the current run. */
@@ -594,6 +596,12 @@ export type LCTool = {
   serverName?: string;
   /** Tool type classification */
   toolType?: 'builtin' | 'mcp' | 'action';
+  /**
+   * The tool stays bound but every call fails with a tool error before hooks,
+   * approval, or execution, so a host can switch it off without changing the
+   * provider's `tools` parameter (and its prompt cache).
+   */
+  disabled?: { reason?: string };
 };
 
 /** Single tool call within a batch request for event-driven execution */

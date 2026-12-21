@@ -42,9 +42,11 @@ import {
   isProgrammaticControlTool,
   mergeCallerCapabilityDefinitions,
   resolveCallerCapabilityProjection,
+  resolveEffectiveToolDefinition,
 } from '@/tools/CallerCapabilities';
 import {
   bindableToolNames,
+  filterBindableTools,
   isProgrammaticRunnerAutoBound,
   isProgrammaticRunnerResolvedDirectly,
   filterToolsByLocalAllowlist,
@@ -86,6 +88,43 @@ import { createSchemaOnlyTools } from '@/tools/schema';
 import { apportionTokenCounts } from '@/utils/tokens';
 import { isThinkingEnabled } from '@/llm/request';
 import { toJsonSchema } from '@/utils/schema';
+
+const PROVIDER_EXECUTED_TOOL_TYPES = new Set([
+  'web_search',
+  'web_search_preview',
+  'web_fetch',
+  'file_search',
+  'code_interpreter',
+  'code_execution',
+  'image_generation',
+  'mcp',
+  'mcp_toolset',
+]);
+
+const PROVIDER_EXECUTED_TOOL_PREFIXES = [
+  'web_search_',
+  'web_fetch_',
+  'code_execution_',
+  'tool_search_tool_',
+];
+
+const GOOGLE_NATIVE_TOOL_KEYS = [
+  'googleSearch',
+  'googleSearchRetrieval',
+  'codeExecution',
+  'urlContext',
+  'googleMaps',
+] as const;
+
+function isProviderExecutedToolType(type: unknown): type is string {
+  if (typeof type !== 'string' || type === '') {
+    return false;
+  }
+  return (
+    PROVIDER_EXECUTED_TOOL_TYPES.has(type) ||
+    PROVIDER_EXECUTED_TOOL_PREFIXES.some((prefix) => type.startsWith(prefix))
+  );
+}
 
 type AgentSystemTextBlock = {
   type: 'text';
@@ -1119,7 +1158,10 @@ export class AgentContext {
     }
     const activeCapabilities = this.getCallerCapabilityProjection();
     const executableCapabilities = resolveCallerCapabilityProjection(
-      this.toolRegistry?.values() ?? [],
+      mergeCallerCapabilityDefinitions(
+        this.toolDefinitions,
+        this.toolRegistry?.values()
+      ),
       (toolDef) =>
         implementationNames.has(toolDef.name) &&
         isToolDefinitionActive(toolDef, this.discoveredToolNames)
@@ -1950,15 +1992,120 @@ export class AgentContext {
    * accounting/binding paths from drifting apart, which was the root
    * cause of the original miscount.
    */
+  private getEffectiveToolDefinitionByName(name: string): t.LCTool | undefined {
+    const schemaDef = this.toolDefinitions?.find((def) => def.name === name);
+    const registryDef = this.toolRegistry?.get(name);
+    return resolveEffectiveToolDefinition(schemaDef, registryDef);
+  }
+
+  private getProviderOwnedToolDefs(tool: unknown): t.LCTool[] {
+    if (tool == null || typeof tool !== 'object') {
+      return [];
+    }
+    const candidate = tool as Record<string, unknown>;
+    if (typeof candidate.invoke === 'function') {
+      return [];
+    }
+    if (isProviderExecutedToolType(candidate.type)) {
+      const aliases: string[] = [];
+      if (typeof candidate.name === 'string' && candidate.name !== '') {
+        aliases.push(candidate.name);
+      }
+      aliases.push(candidate.type);
+      let schemaDef: t.LCTool | undefined;
+      let registryDef: t.LCTool | undefined;
+      for (const alias of aliases) {
+        schemaDef ??= this.toolDefinitions?.find((def) => def.name === alias);
+        registryDef ??= this.toolRegistry?.get(alias);
+      }
+      const resolved = resolveEffectiveToolDefinition(schemaDef, registryDef);
+      return resolved != null ? [resolved] : [];
+    }
+    const resolvedDefs: t.LCTool[] = [];
+    for (const key of GOOGLE_NATIVE_TOOL_KEYS) {
+      if (key in candidate && candidate[key] != null) {
+        const resolved = this.getEffectiveToolDefinitionByName(key);
+        if (resolved != null) {
+          resolvedDefs.push(resolved);
+        }
+      }
+    }
+    return resolvedDefs;
+  }
+
+  private isDisabledProviderOwnedTool(tool: unknown): boolean {
+    return this.getProviderOwnedToolDefs(tool).some(
+      (def) => def.disabled != null
+    );
+  }
+
+  private stripDisabledProviderOwnedTools(tools: t.GraphTools): t.GraphTools {
+    let changed = false;
+    const result: unknown[] = [];
+    for (const tool of tools as unknown[]) {
+      if (tool == null || typeof tool !== 'object') {
+        result.push(tool);
+        continue;
+      }
+      const candidate = tool as Record<string, unknown>;
+      if (typeof candidate.invoke === 'function') {
+        result.push(tool);
+        continue;
+      }
+      if (isProviderExecutedToolType(candidate.type)) {
+        if (this.isDisabledProviderOwnedTool(tool)) {
+          changed = true;
+          continue;
+        }
+        result.push(tool);
+        continue;
+      }
+      const disabledKeys = GOOGLE_NATIVE_TOOL_KEYS.filter(
+        (key) =>
+          key in candidate &&
+          candidate[key] != null &&
+          this.getEffectiveToolDefinitionByName(key)?.disabled != null
+      );
+      if (disabledKeys.length === 0) {
+        result.push(tool);
+        continue;
+      }
+      changed = true;
+      const remaining: Record<string, unknown> = { ...candidate };
+      for (const key of disabledKeys) {
+        delete remaining[key];
+      }
+      if (Object.keys(remaining).length > 0) {
+        result.push(remaining);
+      }
+    }
+    return changed ? (result as t.GraphTools) : tools;
+  }
+
   private getEffectiveInstanceTools(): t.GraphTools | undefined {
     if (!this.tools) {
       return undefined;
     }
     const isEventDriven = (this.toolDefinitions?.length ?? 0) > 0;
-    if (isEventDriven || !this.toolRegistry) {
-      return this.tools;
+    const hasFilterSource =
+      this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
+    if (isEventDriven || !hasFilterSource) {
+      return hasFilterSource
+        ? this.stripDisabledProviderOwnedTools(this.tools)
+        : this.tools;
     }
     return this.filterToolsForBinding(this.tools);
+  }
+
+  private getEffectiveGraphTools(): t.GraphTools {
+    if (!this.graphTools || this.graphTools.length === 0) {
+      return [];
+    }
+    const hasFilterSource =
+      this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
+    return hasFilterSource
+      ? this.stripDisabledProviderOwnedTools(this.graphTools)
+      : this.graphTools;
   }
 
   /**
@@ -1992,7 +2139,7 @@ export class AgentContext {
     const instanceTools: t.GraphTools = [
       ...((this.getEffectiveInstanceTools() as t.GenericTool[] | undefined) ??
         []),
-      ...((this.graphTools as t.GenericTool[] | undefined) ?? []),
+      ...(this.getEffectiveGraphTools() as t.GenericTool[]),
     ];
 
     if (instanceTools.length > 0) {
@@ -2069,7 +2216,7 @@ export class AgentContext {
     for (const name of Object.keys(rawToolTokenCounts)) {
       if (
         deferredCountedNames.has(name) ||
-        this.toolRegistry?.get(name)?.defer_loading === true
+        this.getEffectiveToolDefinitionByName(name)?.defer_loading === true
       ) {
         deferredToolNames.push(name);
       }
@@ -3052,9 +3199,10 @@ export class AgentContext {
     }
 
     const filtered = this.getEffectiveInstanceTools();
+    const graphTools = this.getEffectiveGraphTools();
 
-    if (this.graphTools && this.graphTools.length > 0) {
-      return [...(filtered ?? []), ...this.graphTools];
+    if (graphTools.length > 0) {
+      return [...(filtered ?? []), ...graphTools];
     }
 
     return filtered;
@@ -3062,8 +3210,9 @@ export class AgentContext {
 
   /** Creates schema-only tools from toolDefinitions for event-driven mode, merged with native tools */
   private getEventDrivenToolsForBinding(): t.GraphTools {
+    const graphTools = this.getEffectiveGraphTools();
     if (!this.toolDefinitions) {
-      return this.graphTools ?? [];
+      return graphTools;
     }
 
     const schemaTools = createSchemaOnlyTools(
@@ -3072,8 +3221,8 @@ export class AgentContext {
 
     const allTools = [...schemaTools];
 
-    if (this.graphTools && this.graphTools.length > 0) {
-      allTools.push(...this.graphTools);
+    if (graphTools.length > 0) {
+      allTools.push(...graphTools);
     }
 
     const instanceTools = this.getEffectiveInstanceTools();
@@ -3084,14 +3233,15 @@ export class AgentContext {
     return allTools;
   }
 
-  /** Filters tool instances for binding based on registry config */
+  /** Filters tool instances and provider-native tool shapes for binding based on registry config */
   private filterToolsForBinding(tools: t.GraphTools): t.GraphTools {
-    return tools.filter((tool) => {
-      if (!('name' in tool)) {
+    const activeTools = this.stripDisabledProviderOwnedTools(tools);
+    return filterBindableTools(activeTools, (name) => {
+      if (name == null) {
         return true;
       }
 
-      const toolDef = this.toolRegistry?.get(tool.name);
+      const toolDef = this.getEffectiveToolDefinitionByName(name);
       if (!toolDef) {
         return true;
       }

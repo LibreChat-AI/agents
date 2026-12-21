@@ -70,6 +70,17 @@ import {
   getToolReplayResumeStatus,
 } from '@/tools/toolBatchReplay';
 import {
+  type CallerCapabilityProjection,
+  allowsToolCaller,
+  createCallerCapabilityProjectionSnapshot,
+  formatDisabledToolError,
+  isToolDefinitionActive,
+  isProgrammaticControlTool,
+  mergeCallerCapabilityDefinitions,
+  resolveCallerCapabilityProjection,
+  resolveEffectiveToolDefinition,
+} from '@/tools/CallerCapabilities';
+import {
   cloneToolMessageWithContent,
   compactToolContent,
   hasComputerCallOutputMarker,
@@ -80,14 +91,6 @@ import {
   serializeToolResultBlocks,
   shrinkToolResultContent,
 } from '@/utils/toolContent';
-import {
-  type CallerCapabilityProjection,
-  createCallerCapabilityProjectionSnapshot,
-  isToolDefinitionActive,
-  isProgrammaticControlTool,
-  mergeCallerCapabilityDefinitions,
-  resolveCallerCapabilityProjection,
-} from '@/tools/CallerCapabilities';
 import {
   attachSubagentResumeManifest,
   SUBAGENT_RESUME_MANIFEST_CONFIG_KEY,
@@ -991,6 +994,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   >();
   /** Tool registry for filtering (lazy computation of programmatic maps) */
   private toolRegistry?: t.LCToolRegistry;
+  private liveToolRegistry?: t.LCToolRegistry;
+  private getToolRegistry?: () => t.LCToolRegistry | undefined;
   /** Schema-only definitions used when event mode has no runtime registry. */
   private toolDefinitions?: t.LCToolRegistry;
   /** Tool-map entries created or replaced by the local execution resolver. */
@@ -1111,6 +1116,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     handleToolErrors,
     loadRuntimeTools,
     toolRegistry,
+    getToolRegistry,
     toolDefinitions,
     getDiscoveredToolNames,
     openToolAdditions,
@@ -1404,6 +1410,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         ? undefined
         : createToolResultGate(toolResultProtection);
     this.toolUsageCount = new Map<string, number>();
+    this.liveToolRegistry = toolRegistry;
+    this.getToolRegistry = getToolRegistry;
     this.toolRegistry = resolveLocalToolRegistry({
       toolRegistry,
       toolExecution,
@@ -1665,6 +1673,45 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     this.settledDirectResultsByBatch.clear();
   }
 
+  private getLiveResolvedToolRegistry(): t.LCToolRegistry | undefined {
+    const activeLive =
+      this.getToolRegistry != null
+        ? this.getToolRegistry()
+        : this.liveToolRegistry;
+    return resolveLocalToolRegistry({
+      toolRegistry: activeLive,
+      toolExecution: this.toolExecution,
+    });
+  }
+
+  /**
+   * Resolves a tool's effective definition by merging schema-only `toolDefinitions`
+   * with runtime `toolRegistry` metadata overrides (`allowed_callers`, `defer_loading`,
+   * `disabled`), falling back to runtime `toolAdditions`.
+   */
+  private getEffectiveToolDefinition(name: string): t.LCTool | undefined {
+    return (
+      resolveEffectiveToolDefinition(
+        this.toolDefinitions?.get(name),
+        this.getLiveResolvedToolRegistry()?.get(name)
+      ) ?? this.getToolAdditions?.().get(name)
+    );
+  }
+
+  private getDisabledError(name: string): string | undefined {
+    const tool = this.getEffectiveToolDefinition(name);
+    return tool == null ? undefined : formatDisabledToolError(name, tool);
+  }
+
+  private createRefusedToolMessage(call: ToolCall, error: string): ToolMessage {
+    return new ToolMessage({
+      status: 'error',
+      content: formatToolErrorContent(error, this.maxToolResultChars),
+      name: call.name,
+      tool_call_id: call.id ?? '',
+    });
+  }
+
   /** Returns the live caller projection used by direct and event execution. */
   private getCallerCapabilityProjection(): CallerCapabilityProjection {
     const discoveredToolNames = new Set(this.getDiscoveredToolNames?.() ?? []);
@@ -1677,13 +1724,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     );
   }
 
-  /** The configured registry plus definitions added during this run. */
+  /** The live resolved registry plus definitions added during this run. */
   private getRunToolRegistry(): t.LCToolRegistry | undefined {
+    const base = this.getLiveResolvedToolRegistry();
     const additions = this.getToolAdditions?.();
     if (additions == null || additions.size === 0) {
-      return this.toolRegistry;
+      return base;
     }
-    const registry: t.LCToolRegistry = new Map(this.toolRegistry);
+    const registry: t.LCToolRegistry = new Map(base);
     for (const [name, definition] of additions) {
       if (!registry.has(name)) registry.set(name, definition);
     }
@@ -1723,11 +1771,25 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const toolMap: t.ToolMap = new Map();
     const toolDefs: t.LCTool[] = [];
     const discoveredToolNames = new Set(this.getDiscoveredToolNames?.() ?? []);
+    const mergedDefs = mergeCallerCapabilityDefinitions(
+      this.toolDefinitions?.values(),
+      this.getRunToolRegistry()?.values()
+    );
     const executableCapabilities = resolveCallerCapabilityProjection(
-      this.toolRegistry?.values() ?? [],
+      mergedDefs,
       (toolDef) => isToolDefinitionActive(toolDef, discoveredToolNames)
     );
     const protectedToolDefs: t.LCTool[] = [];
+    const disabledToolDefs: t.LCTool[] = [];
+    for (const toolDef of mergedDefs) {
+      if (
+        toolDef.disabled != null &&
+        allowsToolCaller(toolDef, 'code_execution') &&
+        isToolDefinitionActive(toolDef, discoveredToolNames)
+      ) {
+        disabledToolDefs.push({ name: toolDef.name });
+      }
+    }
     for (const toolDef of executableCapabilities.codeExecutionTools) {
       if (this.protectedResultGate(toolDef.name) != null) {
         protectedToolDefs.push({ name: toolDef.name });
@@ -1748,13 +1810,25 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     }
     const activeCapabilities = this.getCallerCapabilityProjection();
 
+    const disallowedNames = new Set<string>();
+    const disallowedToolDefs: t.LCTool[] = [];
+    for (const toolDef of [
+      ...activeCapabilities.directOnlyTools.filter(
+        (def) => !isProgrammaticControlTool(def.name)
+      ),
+      ...protectedToolDefs,
+      ...disabledToolDefs,
+    ]) {
+      if (!disallowedNames.has(toolDef.name)) {
+        disallowedNames.add(toolDef.name);
+        disallowedToolDefs.push({ name: toolDef.name });
+      }
+    }
+
     return {
       toolMap,
       toolDefs,
-      disallowedToolDefs: activeCapabilities.directOnlyTools
-        .filter((toolDef) => !isProgrammaticControlTool(toolDef.name))
-        .map((toolDef) => ({ name: toolDef.name }))
-        .concat(protectedToolDefs),
+      disallowedToolDefs,
     };
   }
 
@@ -1912,6 +1986,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     capacity: number
   ): void {
     const runId = (config.configurable?.run_id as string | undefined) ?? '';
+    const effectiveDef = this.getEffectiveToolDefinition(call.name);
     if (
       call.name !== Constants.SUBAGENT ||
       call.id == null ||
@@ -1921,6 +1996,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       this.hookRegistry?.hasResultAlteringHooks(runId) === true ||
       this.eagerEventToolExecution?.excludeToolNames?.includes(call.name) ===
         true ||
+      effectiveDef?.disabled != null ||
       this.protectedResultGate(call.name) != null
     ) {
       return;
@@ -6177,9 +6253,30 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     let invalidCallResults: ToolMessage[] = [];
 
     if (this.isSendInput(input)) {
+      const sendCall = input.lg_tool_call;
+      const sendDisabled = this.getDisabledError(sendCall.name);
+      if (sendDisabled != null) {
+        const refusedOutput = this.createRefusedToolMessage(
+          sendCall,
+          sendDisabled
+        );
+        if (
+          sendCall.id != null &&
+          (this.toolCallStepIds?.get(sendCall.id) ?? '') !== ''
+        ) {
+          await this.dispatchStepCompleted(
+            sendCall.id,
+            sendCall.name,
+            sendCall.args,
+            refusedOutput.content as string,
+            config
+          );
+        }
+        return { messages: [refusedOutput] } as T;
+      }
       const isLocalTool =
-        this.directToolNames?.has(input.lg_tool_call.name) === true ||
-        this.shouldHandleUnknownHandoffLocally(input.lg_tool_call.name);
+        this.directToolNames?.has(sendCall.name) === true ||
+        this.shouldHandleUnknownHandoffLocally(sendCall.name);
       if (this.eventDrivenMode && !isLocalTool) {
         return this.executeViaEvent([input.lg_tool_call], config, input, {
           batchIndices: [0],
@@ -6294,6 +6391,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       const replayCallPositions = new Map(
         (aiMessage.tool_calls ?? []).map((call, i) => [call, i])
       );
+      const refusedCalls: ToolCall[] = [];
+      const refusedErrors = new Map<ToolCall, string>();
+      const refusedCallsById = new Map<string, ToolCall>();
       const filteredCalls =
         aiMessage.tool_calls?.filter((call) => {
           /**
@@ -6301,16 +6401,28 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
            * 1. Already processed tool calls (present in toolMessageIds)
            * 2. Server tool calls (e.g., web_search with IDs starting with 'srvtoolu_')
            *    which are executed by the provider's API and don't require invocation
+           * 3. Disabled tool calls, answered with an error below
            */
-          return (
+          const pending =
             (call.id == null ||
               call.id === '' ||
               !toolMessageIds.has(call.id)) &&
             !(
               call.id?.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ??
               false
-            )
-          );
+            );
+          if (pending) {
+            const disabledError = this.getDisabledError(call.name);
+            if (disabledError != null) {
+              refusedCalls.push(call);
+              refusedErrors.set(call, disabledError);
+              if (call.id != null && call.id !== '') {
+                refusedCallsById.set(call.id, call);
+              }
+              return false;
+            }
+          }
+          return pending;
         }) ?? [];
 
       /**
@@ -6364,6 +6476,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             tool_call_id: call.id!,
           })
       );
+      for (const call of refusedCalls) {
+        invalidCallResults.push(
+          this.createRefusedToolMessage(call, refusedErrors.get(call) ?? '')
+        );
+      }
 
       /**
        * Promote the answered invalid calls into well-formed `tool_calls` on a
@@ -6676,7 +6793,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         await this.dispatchStepCompleted(
           result.tool_call_id,
           result.name ?? 'unknown',
-          {},
+          refusedCallsById.get(result.tool_call_id)?.args ?? {},
           typeof result.content === 'string' ? result.content : '',
           config
         );
