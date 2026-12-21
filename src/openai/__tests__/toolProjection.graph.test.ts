@@ -951,6 +951,9 @@ describe('graph ownership across provider and invoke boundaries', () => {
       .getRunMessages()
       ?.find((m) => m.getType() === 'tool');
     expect(String(toolResult?.content ?? '')).toContain('switched off');
+    expect(fixture.run.Graph?.clientDelegatedToolNames?.has('lookup')).toBe(
+      true
+    );
   });
 
   it('rejects combining clientDelegatedToolNames with toolDispatch', async () => {

@@ -1,8 +1,22 @@
 // src/messages/toolDiscovery.ts
 import { isAIMessage, ToolMessage } from '@langchain/core/messages';
 import type { AIMessage, BaseMessage } from '@langchain/core/messages';
+import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+} from '@/tools/toolDispatch';
 import { findLastIndex } from './core';
 import { Constants } from '@/common';
+
+function isToolSearchResult(msg: ToolMessage): boolean {
+  if (msg.name === Constants.TOOL_SEARCH) {
+    return true;
+  }
+  return (
+    msg.name === TOOL_DISPATCHER_NAME &&
+    msg.additional_kwargs[DISPATCHED_TOOL_NAME_KEY] === Constants.TOOL_SEARCH
+  );
+}
 
 type ToolSearchArtifact = {
   tool_references?: Array<{ tool_name: string }>;
@@ -43,7 +57,7 @@ export function extractToolDiscoveries(messages: BaseMessage[]): string[] {
   for (let i = latestAIParentIndex + 1; i < messages.length; i++) {
     const msg = messages[i];
     if (!(msg instanceof ToolMessage)) continue;
-    if (msg.name !== Constants.TOOL_SEARCH) continue;
+    if (!isToolSearchResult(msg)) continue;
     if (!toolCallIds.has(msg.tool_call_id)) continue;
 
     // This is a tool search result from the current turn
@@ -88,7 +102,7 @@ export function hasToolSearchInCurrentTurn(messages: BaseMessage[]): boolean {
     const msg = messages[i];
     if (
       msg instanceof ToolMessage &&
-      msg.name === Constants.TOOL_SEARCH &&
+      isToolSearchResult(msg) &&
       toolCallIds.has(msg.tool_call_id)
     ) {
       return true;

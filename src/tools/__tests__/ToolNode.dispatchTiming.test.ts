@@ -2186,4 +2186,79 @@ describe('call_tool dispatcher', () => {
       },
     ]);
   });
+
+  it('skips already-completed calls when rewriting pending direct deferred calls in a partial batch', async () => {
+    const node = new ToolNode({
+      tools: [makeTool('done_deferred'), makeTool('pending_deferred')],
+      toolDefinitions: new Map([
+        ['done_deferred', { name: 'done_deferred', defer_loading: true }],
+        ['pending_deferred', { name: 'pending_deferred', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          id: 'ai_partial',
+          content: '',
+          tool_calls: [
+            { id: 'call_done', name: 'done_deferred', args: {} },
+            { id: 'call_pending', name: 'pending_deferred', args: {} },
+          ],
+        }),
+        new ToolMessage({
+          name: 'done_deferred',
+          tool_call_id: 'call_done',
+          content: 'already done',
+        }),
+      ],
+    })) as { messages: Array<AIMessage | ToolMessage> };
+
+    const replacement = result.messages.find(
+      (m) => m.id === 'ai_partial'
+    ) as AIMessage;
+    expect(replacement.tool_calls).toEqual([
+      { id: 'call_done', name: 'done_deferred', args: {} },
+      {
+        id: 'call_pending',
+        name: 'call_tool',
+        args: { name: 'pending_deferred', arguments: '{}' },
+      },
+    ]);
+    const pendingResult = result.messages.find((m) =>
+      ToolMessage.isInstance(m)
+    ) as ToolMessage;
+    expect(pendingResult).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_pending',
+    });
+  });
+
+  it('recognizes dispatched tool_search results in extractToolDiscoveries and hasToolSearchInCurrentTurn', () => {
+    const aiMsg = new AIMessage({
+      id: 'ai_disp_search',
+      content: '',
+      tool_calls: [
+        {
+          id: 'call_disp_search',
+          name: 'call_tool',
+          args: { name: Constants.TOOL_SEARCH, arguments: '{"query":"code"}' },
+        },
+      ],
+    });
+    const toolMsg = new ToolMessage({
+      name: 'call_tool',
+      tool_call_id: 'call_disp_search',
+      content: 'found',
+      artifact: { tool_references: [{ tool_name: 'code_exec_tool' }] },
+      additional_kwargs: {
+        [DISPATCHED_TOOL_NAME_KEY]: Constants.TOOL_SEARCH,
+      },
+    });
+    expect(hasToolSearchInCurrentTurn([aiMsg, toolMsg])).toBe(true);
+    expect(extractToolDiscoveries([aiMsg, toolMsg])).toEqual([
+      'code_exec_tool',
+    ]);
+  });
 });

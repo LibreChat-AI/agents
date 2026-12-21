@@ -1773,12 +1773,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       ) {
         throw new ToolResultProtectionError('unsupported');
       }
-      const activeDelegated = clientDelegatedToolNames.filter(
-        (name) => !this.isAgentToolDisabled(agents[0], name)
-      );
-      if (activeDelegated.length > 0) {
-        this.clientDelegatedToolNames = new Set(activeDelegated);
-      }
+      this.clientDelegatedToolNames = new Set(clientDelegatedToolNames);
     }
 
     if (agents.length === 0) {

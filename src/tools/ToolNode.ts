@@ -1742,9 +1742,17 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     calls: ToolCall[],
     refused: Map<ToolCall, string>,
     rewrites: Map<string, ModelToolCall>,
-    dispatcherCalls: DispatcherCallMap
+    dispatcherCalls: DispatcherCallMap,
+    completedCallIds?: ReadonlySet<string>
   ): ToolCall[] {
     return calls.map((call) => {
+      if (
+        call.id != null &&
+        call.id !== '' &&
+        completedCallIds?.has(call.id) === true
+      ) {
+        return call;
+      }
       const resolved = resolveDispatchedCall(
         call,
         (name) => this.getEffectiveToolDefinition(name),
@@ -6573,7 +6581,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         aiMessage.tool_calls ?? [],
         refusedDispatches,
         rewrittenDispatches,
-        dispatcherCalls
+        dispatcherCalls,
+        toolMessageIds
       );
 
       if (this.loadRuntimeTools) {
