@@ -3719,4 +3719,34 @@ describe('call_tool dispatcher', () => {
       reception!.filteredMessages.some((m) => ToolMessage.isInstance(m))
     ).toBe(false);
   });
+
+  it('allows deferred native client-executed Anthropic tools such as computer_20250124 under toolDispatch', () => {
+    const computerImpl = tool(async () => 'clicked', {
+      name: 'computer',
+      description: 'Client computer executor',
+      schema: z.object({}).passthrough(),
+    }) as StructuredToolInterface;
+    const ctx = AgentContext.fromConfig({
+      agentId: 'test-client-native-computer',
+      provider: Providers.ANTHROPIC,
+      tools: [
+        {
+          type: 'computer_20250124',
+          name: 'computer',
+          display_width_px: 1024,
+          display_height_px: 768,
+        },
+      ] as unknown as t.GraphTools,
+      toolMap: new Map([['computer', computerImpl]]),
+      toolRegistry: new Map([
+        ['computer', { name: 'computer', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const bound = ctx.getToolsForBinding() ?? [];
+    const names = bound.flatMap((entry) => bindableToolNames(entry));
+    expect(names).not.toContain('computer');
+    expect(names).toContain('call_tool');
+  });
 });

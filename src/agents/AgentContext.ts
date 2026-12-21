@@ -94,6 +94,43 @@ import { apportionTokenCounts } from '@/utils/tokens';
 import { isThinkingEnabled } from '@/llm/request';
 import { toJsonSchema } from '@/utils/schema';
 
+const PROVIDER_EXECUTED_TOOL_TYPES = new Set([
+  'web_search',
+  'web_search_preview',
+  'web_fetch',
+  'file_search',
+  'code_interpreter',
+  'code_execution',
+  'image_generation',
+  'mcp',
+  'mcp_toolset',
+]);
+
+const PROVIDER_EXECUTED_TOOL_PREFIXES = [
+  'web_search_',
+  'web_fetch_',
+  'code_execution_',
+  'tool_search_tool_',
+];
+
+const GOOGLE_NATIVE_TOOL_KEYS = [
+  'googleSearch',
+  'googleSearchRetrieval',
+  'codeExecution',
+  'urlContext',
+  'googleMaps',
+] as const;
+
+function isProviderExecutedToolType(type: unknown): type is string {
+  if (typeof type !== 'string' || type === '') {
+    return false;
+  }
+  return (
+    PROVIDER_EXECUTED_TOOL_TYPES.has(type) ||
+    PROVIDER_EXECUTED_TOOL_PREFIXES.some((prefix) => type.startsWith(prefix))
+  );
+}
+
 type AgentSystemTextBlock = {
   type: 'text';
   text: string;
@@ -1989,12 +2026,7 @@ export class AgentContext {
     if (typeof candidate.invoke === 'function') {
       return [];
     }
-    if (
-      typeof candidate.type === 'string' &&
-      candidate.type !== '' &&
-      candidate.type !== 'function' &&
-      candidate.type !== 'custom'
-    ) {
+    if (isProviderExecutedToolType(candidate.type)) {
       const aliases: string[] = [];
       if (typeof candidate.name === 'string' && candidate.name !== '') {
         aliases.push(candidate.name);
@@ -2009,15 +2041,8 @@ export class AgentContext {
       const resolved = resolveEffectiveToolDefinition(schemaDef, registryDef);
       return resolved != null ? [resolved] : [];
     }
-    const googleNativeKeys = [
-      'googleSearch',
-      'googleSearchRetrieval',
-      'codeExecution',
-      'urlContext',
-      'googleMaps',
-    ];
     const resolvedDefs: t.LCTool[] = [];
-    for (const key of googleNativeKeys) {
+    for (const key of GOOGLE_NATIVE_TOOL_KEYS) {
       if (key in candidate && candidate[key] != null) {
         const resolved = this.getEffectiveToolDefinitionByName(key);
         if (resolved != null) {
@@ -2035,13 +2060,6 @@ export class AgentContext {
   }
 
   private stripDisabledProviderOwnedTools(tools: t.GraphTools): t.GraphTools {
-    const googleNativeKeys = [
-      'googleSearch',
-      'googleSearchRetrieval',
-      'codeExecution',
-      'urlContext',
-      'googleMaps',
-    ];
     let changed = false;
     const result: unknown[] = [];
     for (const tool of tools as unknown[]) {
@@ -2054,12 +2072,7 @@ export class AgentContext {
         result.push(tool);
         continue;
       }
-      if (
-        typeof candidate.type === 'string' &&
-        candidate.type !== '' &&
-        candidate.type !== 'function' &&
-        candidate.type !== 'custom'
-      ) {
+      if (isProviderExecutedToolType(candidate.type)) {
         if (this.isDisabledProviderOwnedTool(tool)) {
           changed = true;
           continue;
@@ -2067,7 +2080,7 @@ export class AgentContext {
         result.push(tool);
         continue;
       }
-      const disabledKeys = googleNativeKeys.filter(
+      const disabledKeys = GOOGLE_NATIVE_TOOL_KEYS.filter(
         (key) =>
           key in candidate &&
           candidate[key] != null &&
