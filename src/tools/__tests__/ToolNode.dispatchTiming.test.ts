@@ -2942,4 +2942,136 @@ describe('call_tool dispatcher', () => {
       /Provider-owned tool "web_search" cannot use defer_loading when toolDispatch is enabled/
     );
   });
+
+  it('follows replaced live toolRegistry via getToolRegistry getter after toolAdditions', async () => {
+    const ctx = AgentContext.fromConfig({
+      agentId: 'test-registry-replace',
+      provider: Providers.ANTHROPIC,
+      toolDefinitions: [{ name: 'write_file' }],
+      toolRegistry: new Map([['write_file', { name: 'write_file' }]]),
+      toolDispatch: true,
+    });
+    const requests: t.ToolCallRequest[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          requests.push(...(data as t.ToolExecuteBatchRequest).toolCalls);
+        }
+      });
+
+    const node = new ToolNode({
+      tools: [],
+      eventDrivenMode: true,
+      toolDefinitions: new Map([['write_file', { name: 'write_file' }]]),
+      toolRegistry: ctx.toolRegistry,
+      getToolRegistry: () => ctx.toolRegistry,
+      toolDispatch: true,
+    });
+
+    // Replace ctx.toolRegistry via toolAdditions, then disable write_file on the replaced map.
+    ctx.openToolAdditions()([{ name: 'late_added_tool', defer_loading: true }]);
+    ctx.toolRegistry?.set('write_file', {
+      name: 'write_file',
+      disabled: { reason: 'disabled after addition' },
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [{ id: 'call_wf', name: 'write_file', args: {} }],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    expect(requests).toEqual([]);
+    expect(result.messages[0]).toMatchObject({
+      name: 'write_file',
+      status: 'error',
+    });
+    expect(String(result.messages[0].content)).toContain(
+      'disabled after addition'
+    );
+  });
+
+  it.each([false, true])(
+    'excludes disabled Google-native googleSearch tool from getToolsForBinding (toolDispatch=%s)',
+    (toolDispatch) => {
+      const ctx = AgentContext.fromConfig({
+        agentId: 'test-google-native',
+        provider: Providers.GOOGLE,
+        tools: [{ googleSearch: {} }] as unknown as t.GraphTools,
+        toolRegistry: new Map([
+          ['googleSearch', { name: 'googleSearch', disabled: {} }],
+        ]),
+        ...(toolDispatch ? { toolDispatch: true } : {}),
+      });
+
+      const bound = ctx.getToolsForBinding() ?? [];
+      expect(bound.some((entry) => 'googleSearch' in (entry as object))).toBe(
+        false
+      );
+    }
+  );
+
+  it('normalizes tuple-list Command updates for dispatched tool calls and direct deferred promotions', async () => {
+    const aiSnapshot = new AIMessage({
+      id: 'ai_tuple_cmd',
+      content: '',
+      tool_calls: [{ id: 'call_tuple', name: 'tuple_tool', args: {} }],
+    });
+    const tupleTool = tool(
+      async () =>
+        new Command({
+          update: [
+            [
+              'messages',
+              [
+                aiSnapshot,
+                new ToolMessage({
+                  content: 'tuple-ok',
+                  name: 'tuple_tool',
+                  tool_call_id: 'call_tuple',
+                }),
+              ],
+            ],
+          ],
+        }),
+      {
+        name: 'tuple_tool',
+        description: 'Returns a tuple-list Command update',
+        schema: z.object({}).passthrough(),
+      }
+    ) as StructuredToolInterface;
+
+    const node = new ToolNode({
+      tools: [tupleTool],
+      toolDefinitions: new Map([
+        ['tuple_tool', { name: 'tuple_tool', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [aiSnapshot],
+    })) as Array<AIMessage | Command> | Command;
+    const cmd = (
+      Array.isArray(result)
+        ? result.find((item): item is Command => item instanceof Command)
+        : result
+    ) as Command;
+    const tuples = cmd.update as Array<
+      [string, Array<AIMessage | ToolMessage>]
+    >;
+    const msgs = tuples.find(([k]) => k === 'messages')?.[1] ?? [];
+    expect((msgs[0] as AIMessage).tool_calls?.[0]?.name).toBe('call_tool');
+    expect(msgs[1]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_tuple',
+      additional_kwargs: expect.objectContaining({
+        [DISPATCHED_TOOL_NAME_KEY]: 'tuple_tool',
+      }),
+    });
+  });
 });

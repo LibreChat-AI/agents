@@ -160,7 +160,8 @@ function resolveDispatchedToolMessageName(
 
 function filterTransferToolUseBlocks(
   content: AIMessage['content'],
-  transferToolCallIds: ReadonlySet<string>
+  transferToolCallIds: ReadonlySet<string>,
+  allowDispatcher = true
 ): {
   content: AIMessage['content'];
   retainedContentPartIndices?: readonly number[];
@@ -181,11 +182,10 @@ function filterTransferToolUseBlocks(
         name?: string;
         input?: Record<string, unknown>;
       };
-      const resolvedName =
-        toolUse.name === TOOL_DISPATCHER_NAME &&
-        typeof toolUse.input?.name === 'string'
-          ? toolUse.input.name
-          : toolUse.name;
+      const resolvedName = resolveDispatchedCallName(
+        { name: toolUse.name, args: toolUse.input },
+        allowDispatcher
+      );
       if (
         (toolUse.id != null && transferToolCallIds.has(toolUse.id)) ||
         isTransferToolName(resolvedName)
@@ -1389,7 +1389,8 @@ export class MultiAgentGraph extends StandardGraph {
                */
               const filteredContent = filterTransferToolUseBlocks(
                 aiMsg.content,
-                transferToolCallIds
+                transferToolCallIds,
+                allowDispatcher
               );
               const filteredAiMsg = copyFilteredAIMessageProvenance(
                 aiMsg,

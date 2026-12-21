@@ -146,6 +146,8 @@ export type ToolNodeOptions = {
   ) => Promise<boolean | void>;
   /** Tool registry for lazy computation of programmatic tools and tool search */
   toolRegistry?: LCToolRegistry;
+  /** Returns the owning agent's live tool registry (tracks post-construction replacements such as toolAdditions). */
+  getToolRegistry?: () => LCToolRegistry | undefined;
   /** Returns the owning agent's currently discovered deferred tool names. */
   getDiscoveredToolNames?: () => readonly string[];
   /** Opens the owning agent for the definitions a batch's results return, in the current run. */

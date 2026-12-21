@@ -3269,6 +3269,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         rootAgentName: this.agentContexts.get(this.defaultAgentId)?.name,
         toolCallStepIds: this.toolCallStepIds,
         toolRegistry: agentContext?.toolRegistry,
+        getToolRegistry: (): t.LCToolRegistry | undefined =>
+          agentContext?.toolRegistry,
         getDiscoveredToolNames: (): readonly string[] =>
           agentContext?.getDiscoveredTools() ?? [],
         ...(agentContext != null && {
@@ -3366,6 +3368,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       errorHandler: (data, metadata): Promise<boolean> =>
         StandardGraph.handleToolCallErrorStatic(this, data, metadata),
       toolRegistry: agentContext?.toolRegistry,
+      getToolRegistry: (): t.LCToolRegistry | undefined =>
+        agentContext?.toolRegistry,
       getDiscoveredToolNames: (): readonly string[] =>
         agentContext?.getDiscoveredTools() ?? [],
       toolDispatch: agentContext?.toolDispatch,

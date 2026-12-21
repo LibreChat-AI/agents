@@ -1971,31 +1971,44 @@ export class AgentContext {
    * accounting/binding paths from drifting apart, which was the root
    * cause of the original miscount.
    */
-  private isProviderOwnedTool(tool: unknown): boolean {
+  private getProviderOwnedToolLookupNames(tool: unknown): string[] | undefined {
     if (tool == null || typeof tool !== 'object') {
-      return false;
+      return undefined;
     }
-    const candidate = tool as { invoke?: unknown; type?: unknown };
-    return (
-      typeof candidate.invoke !== 'function' &&
+    const candidate = tool as Record<string, unknown>;
+    if (typeof candidate.invoke === 'function') {
+      return undefined;
+    }
+    if (
       typeof candidate.type === 'string' &&
       candidate.type !== '' &&
       candidate.type !== 'function' &&
       candidate.type !== 'custom'
+    ) {
+      const lookupNames: string[] = [];
+      if (typeof candidate.name === 'string' && candidate.name !== '') {
+        lookupNames.push(candidate.name);
+      }
+      lookupNames.push(candidate.type);
+      return lookupNames;
+    }
+    const googleNativeKeys = [
+      'googleSearch',
+      'googleSearchRetrieval',
+      'codeExecution',
+      'urlContext',
+      'googleMaps',
+    ];
+    const matchedKeys = googleNativeKeys.filter(
+      (key) => key in candidate && candidate[key] != null
     );
+    return matchedKeys.length > 0 ? matchedKeys : undefined;
   }
 
   private getProviderOwnedToolDef(tool: unknown): t.LCTool | undefined {
-    if (!this.isProviderOwnedTool(tool)) {
+    const lookupNames = this.getProviderOwnedToolLookupNames(tool);
+    if (lookupNames == null) {
       return undefined;
-    }
-    const candidate = tool as { name?: unknown; type?: unknown };
-    const lookupNames: string[] = [];
-    if (typeof candidate.name === 'string' && candidate.name !== '') {
-      lookupNames.push(candidate.name);
-    }
-    if (typeof candidate.type === 'string' && candidate.type !== '') {
-      lookupNames.push(candidate.type);
     }
     for (const lookupName of lookupNames) {
       const toolDef =

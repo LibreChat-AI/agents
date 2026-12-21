@@ -1020,6 +1020,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   /** Tool registry for filtering (lazy computation of programmatic maps) */
   private toolRegistry?: t.LCToolRegistry;
   private liveToolRegistry?: t.LCToolRegistry;
+  private getToolRegistry?: () => t.LCToolRegistry | undefined;
   /** Schema-only definitions used when event mode has no runtime registry. */
   private toolDefinitions?: t.LCToolRegistry;
   /** Tool-map entries created or replaced by the local execution resolver. */
@@ -1142,6 +1143,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     handleToolErrors,
     loadRuntimeTools,
     toolRegistry,
+    getToolRegistry,
     toolDefinitions,
     getDiscoveredToolNames,
     openToolAdditions,
@@ -1452,6 +1454,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         : createToolResultGate(toolResultProtection);
     this.toolUsageCount = new Map<string, number>();
     this.liveToolRegistry = toolRegistry;
+    this.getToolRegistry = getToolRegistry;
     this.toolRegistry = resolveLocalToolRegistry({
       toolRegistry,
       toolExecution,
@@ -1722,10 +1725,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private getEffectiveToolDefinition(name: string): t.LCTool | undefined {
     const schemaDef = this.toolDefinitions?.get(name);
     const localDef = this.toolRegistry?.get(name);
+    const liveRegistry = this.getToolRegistry?.() ?? this.liveToolRegistry;
     const liveDef =
-      this.liveToolRegistry != null &&
-      this.liveToolRegistry !== this.toolRegistry
-        ? this.liveToolRegistry.get(name)
+      liveRegistry != null && liveRegistry !== this.toolRegistry
+        ? liveRegistry.get(name)
         : undefined;
     const registryDef =
       localDef != null && liveDef != null
@@ -1953,14 +1956,32 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       if (ToolMessage.isInstance(output)) {
         this.normalizeDispatchedToolMessage(output, dispatcherCalls);
       } else if (isCommand(output)) {
-        const update = output.update as Record<string, unknown> | undefined;
-        if (update != null && update.messages != null) {
-          const normalized = this.normalizeCommandMessagesPayload(
-            update.messages,
-            dispatcherCalls
-          );
-          if (normalized !== update.messages) {
-            update.messages = normalized;
+        if (Array.isArray(output.update)) {
+          for (const entry of output.update as unknown[]) {
+            if (
+              Array.isArray(entry) &&
+              entry[0] === 'messages' &&
+              entry[1] != null
+            ) {
+              const normalized = this.normalizeCommandMessagesPayload(
+                entry[1],
+                dispatcherCalls
+              );
+              if (normalized !== entry[1]) {
+                entry[1] = normalized;
+              }
+            }
+          }
+        } else if (output.update != null && typeof output.update === 'object') {
+          const update = output.update as Record<string, unknown>;
+          if (update.messages != null) {
+            const normalized = this.normalizeCommandMessagesPayload(
+              update.messages,
+              dispatcherCalls
+            );
+            if (normalized !== update.messages) {
+              update.messages = normalized;
+            }
           }
         }
         let gotoTargets: unknown[] = [];
@@ -2008,10 +2029,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private getRunToolRegistry(): t.LCToolRegistry | undefined {
     const additions = this.getToolAdditions?.();
     const hasAdditions = additions != null && additions.size > 0;
+    const activeLive = this.getToolRegistry?.() ?? this.liveToolRegistry;
     const liveRegistry =
-      this.liveToolRegistry != null &&
-      this.liveToolRegistry !== this.toolRegistry
-        ? this.liveToolRegistry
+      activeLive != null && activeLive !== this.toolRegistry
+        ? activeLive
         : undefined;
     if (!hasAdditions && liveRegistry == null) {
       return this.toolRegistry;
@@ -7610,16 +7631,48 @@ function patchCommandUpdateForPromotedInvalidCalls(
   ) {
     return command;
   }
-  const update = command.update as { messages?: unknown } | undefined;
-  const patchedUpdateMessages =
-    update?.messages != null
-      ? patchMessageListForPromotedInvalidCalls(
-        update.messages,
+  let updateChanged = false;
+  let nextUpdate = command.update;
+  if (Array.isArray(command.update)) {
+    const mappedTuples = (command.update as unknown[]).map((entry) => {
+      if (
+        !Array.isArray(entry) ||
+        entry[0] !== 'messages' ||
+        entry[1] == null
+      ) {
+        return { entry, changed: false };
+      }
+      const patched = patchMessageListForPromotedInvalidCalls(
+        entry[1],
         promoted,
         invalidResults,
         rewrittenDispatches
-      )
-      : undefined;
+      );
+      if (patched == null) {
+        return { entry, changed: false };
+      }
+      return { entry: [entry[0], patched, ...entry.slice(2)], changed: true };
+    });
+    if (mappedTuples.some((item) => item.changed)) {
+      updateChanged = true;
+      nextUpdate = mappedTuples.map((item) => item.entry) as Command['update'];
+    }
+  } else if (command.update != null && typeof command.update === 'object') {
+    const update = command.update as { messages?: unknown };
+    const patchedUpdateMessages =
+      update.messages != null
+        ? patchMessageListForPromotedInvalidCalls(
+          update.messages,
+          promoted,
+          invalidResults,
+          rewrittenDispatches
+        )
+        : undefined;
+    if (patchedUpdateMessages != null) {
+      updateChanged = true;
+      nextUpdate = { ...update, messages: patchedUpdateMessages };
+    }
+  }
   const patchGotoTarget = (
     target: unknown
   ): { target: unknown; changed: boolean } => {
@@ -7666,17 +7719,14 @@ function patchCommandUpdateForPromotedInvalidCalls(
       nextGoto = mapped.target as Command['goto'];
     }
   }
-  if (patchedUpdateMessages == null && !gotoChanged) {
+  if (!updateChanged && !gotoChanged) {
     return command;
   }
   return new Command({
     graph: command.graph,
     goto: nextGoto,
     resume: command.resume,
-    update:
-      patchedUpdateMessages != null
-        ? { ...update, messages: patchedUpdateMessages }
-        : command.update,
+    update: nextUpdate,
   });
 }
 
