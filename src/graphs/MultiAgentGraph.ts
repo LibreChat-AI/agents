@@ -29,13 +29,14 @@ import {
   stampSyntheticProviderMessage,
 } from '@/messages/provenance';
 import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+  extractDispatchedToolName,
+} from '@/tools/toolDispatch';
+import {
   calculateMaxToolResultChars,
   HARD_MAX_TOOL_RESULT_CHARS,
 } from '@/utils/truncation';
-import {
-  DISPATCHED_TOOL_NAME_KEY,
-  TOOL_DISPATCHER_NAME,
-} from '@/tools/toolDispatch';
 import { withInstructionlessHandoffCue } from '@/messages/handoffCue';
 import { HandoffRouting, handoffStateAnnotation } from './handoff';
 import { serializeToolContentBounded } from '@/utils/toolContent';
@@ -134,13 +135,8 @@ function resolveDispatchedCallName(
   },
   allowDispatcher = true
 ): string | undefined {
-  if (
-    allowDispatcher &&
-    toolCall.name === TOOL_DISPATCHER_NAME &&
-    typeof toolCall.args?.name === 'string' &&
-    typeof toolCall.args.arguments === 'string'
-  ) {
-    return toolCall.args.name;
+  if (allowDispatcher && toolCall.name === TOOL_DISPATCHER_NAME) {
+    return extractDispatchedToolName(toolCall.args) ?? toolCall.name;
   }
   return toolCall.name;
 }

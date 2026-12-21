@@ -3629,4 +3629,94 @@ describe('call_tool dispatcher', () => {
     expect(input).toContain('ORDINARY_RESULT');
     expect(input).not.toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
   });
+
+  it('preserves call_tool result naming for explicit dispatcher calls without IDs', async () => {
+    const deferredTool = tool(async () => 'ran-idless', {
+      name: 'idless_deferred',
+      description: 'Deferred tool invoked without a call id',
+      schema: z.object({}).passthrough(),
+    }) as StructuredToolInterface;
+    const node = new ToolNode({
+      tools: [deferredTool],
+      toolDefinitions: new Map([
+        ['idless_deferred', { name: 'idless_deferred', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              name: 'idless_deferred',
+              args: {},
+            },
+            {
+              name: 'call_tool',
+              args: { name: 'idless_deferred', arguments: '{}' },
+            },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    expect(result.messages[0]).toMatchObject({
+      name: 'idless_deferred',
+      content: 'ran-idless',
+    });
+    expect(result.messages[1]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: '',
+      content: 'ran-idless',
+      additional_kwargs: expect.objectContaining({
+        [DISPATCHED_TOOL_NAME_KEY]: 'idless_deferred',
+      }),
+    });
+  });
+
+  it('recognizes object-form dispatcher handoff calls in MultiAgentGraph.processHandoffReception', () => {
+    const graph = Object.create(MultiAgentGraph.prototype) as unknown as {
+      agentContexts: Map<string, { name: string; toolDispatch?: unknown }>;
+      handoffPromptLabels: Map<string, string>;
+      processHandoffReception: (
+        messages: Array<AIMessage | ToolMessage>,
+        agentId: string
+      ) => { filteredMessages: Array<AIMessage | ToolMessage> } | null;
+    };
+    graph.agentContexts = new Map([
+      ['dispatcher_agent', { name: 'Dispatcher', toolDispatch: true }],
+      ['worker', { name: 'Worker', toolDispatch: false }],
+    ]);
+    graph.handoffPromptLabels = new Map();
+
+    const ai = new AIMessage({
+      content: '',
+      tool_calls: [
+        {
+          id: 'call_obj_handoff',
+          name: 'call_tool',
+          args: {
+            name: `${Constants.LC_TRANSFER_TO_}worker`,
+            arguments: { instructions: 'Handle this' },
+          },
+        },
+      ],
+    });
+    const toolMsg = new ToolMessage({
+      name: 'call_tool',
+      tool_call_id: 'call_obj_handoff',
+      content: 'Transferred.',
+      additional_kwargs: {
+        [DISPATCHED_TOOL_NAME_KEY]: `${Constants.LC_TRANSFER_TO_}worker`,
+      },
+    });
+
+    const reception = graph.processHandoffReception([ai, toolMsg], 'worker');
+    expect(reception).not.toBeNull();
+    expect(
+      reception!.filteredMessages.some((m) => ToolMessage.isInstance(m))
+    ).toBe(false);
+  });
 });

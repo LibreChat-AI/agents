@@ -262,6 +262,7 @@ function getToolApprovalReplaySessionId(
 type DispatcherCallEntry = ModelToolCall & {
   targetName: string;
   targetArgs: string;
+  restoreToolCallId?: string;
 };
 type DispatcherCallMap = Map<string, DispatcherCallEntry>;
 type ReadonlyDispatcherCallMap = ReadonlyMap<string, DispatcherCallEntry>;
@@ -1756,6 +1757,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     dispatcherCalls: DispatcherCallMap,
     completedCallIds?: ReadonlySet<string>
   ): ToolCall[] {
+    const usedIds = new Set(
+      calls
+        .map((c) => c.id)
+        .filter((id): id is string => id != null && id !== '')
+    );
+    let idlessSeq = 0;
     return calls.map((call) => {
       if (
         call.id != null &&
@@ -1773,26 +1780,40 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         refused.set(call, resolved.error);
         return call;
       }
-      if (resolved.modelCall != null && call.id != null && call.id !== '') {
-        const target = resolved.call;
-        // The args a completion reports for an unedited call (the event path
-        // coerces them to the schema), serialized before any hook runs, so an
-        // in-place edit shows up too.
-        const targetArgs =
-          this.eventDrivenMode &&
-          this.directToolNames?.has(target.name) !== true
-            ? this.coerceEventToolArgs(target.name, target.args)
-            : target.args;
-        dispatcherCalls.set(call.id, {
-          ...resolved.modelCall,
-          targetName: target.name,
-          targetArgs: serializeToolContentBounded(
-            targetArgs,
-            this.maxToolResultChars
-          ),
-        });
-        if (resolved.rewritten === true) {
-          rewrites.set(call.id, resolved.modelCall);
+      if (resolved.modelCall != null) {
+        const hasCallId = call.id != null && call.id !== '';
+        if (hasCallId || resolved.rewritten !== true) {
+          const target = resolved.call;
+          // The args a completion reports for an unedited call (the event path
+          // coerces them to the schema), serialized before any hook runs, so an
+          // in-place edit shows up too.
+          const targetArgs =
+            this.eventDrivenMode &&
+            this.directToolNames?.has(target.name) !== true
+              ? this.coerceEventToolArgs(target.name, target.args)
+              : target.args;
+          let trackingId = call.id ?? '';
+          if (!hasCallId) {
+            do {
+              trackingId = `__lc_idless_dispatch_${++idlessSeq}__`;
+            } while (usedIds.has(trackingId));
+            usedIds.add(trackingId);
+          }
+          dispatcherCalls.set(trackingId, {
+            ...resolved.modelCall,
+            targetName: target.name,
+            targetArgs: serializeToolContentBounded(
+              targetArgs,
+              this.maxToolResultChars
+            ),
+            ...(!hasCallId && { restoreToolCallId: call.id ?? '' }),
+          });
+          if (hasCallId && resolved.rewritten === true) {
+            rewrites.set(call.id!, resolved.modelCall);
+          }
+          if (!hasCallId) {
+            return { ...target, id: trackingId };
+          }
         }
       }
       return resolved.call;
@@ -1889,6 +1910,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       };
     }
     output.name = dispatched.name;
+    if (dispatched.restoreToolCallId !== undefined) {
+      output.tool_call_id = dispatched.restoreToolCallId;
+    }
   }
 
   private normalizeCommandMessagesPayload(
