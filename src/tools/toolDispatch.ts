@@ -70,10 +70,11 @@ export function createToolDispatcherDefinition(): t.LCTool {
         arguments: {
           type: 'string',
           description:
-            'The tool arguments as a JSON object, following its parameters schema.',
+            'The tool arguments as a JSON object string (pass "{}" when no arguments are needed), following its parameters schema.',
         },
       },
-      required: ['name'],
+      required: ['name', 'arguments'],
+      additionalProperties: false,
     },
     allowed_callers: ['direct'],
     toolType: 'builtin',
@@ -221,15 +222,17 @@ export function resolveDispatchedCall(
 type ProviderCallItem = {
   id?: string;
   call_id?: string;
+  args?: unknown;
   input?: unknown;
   arguments?: unknown;
   function?: { name?: string; arguments?: string };
 };
 
 /**
- * Rewrites one provider-native copy of a call: an Anthropic-style content
- * block (`id`, `input`), a Responses output item (`call_id`, `arguments`), or
- * a raw Chat Completions call (`id`, `function`).
+ * Rewrites one provider-native copy of a call: a standard `tool_call` content
+ * block (`id`, `args`), an Anthropic-style content block (`id`, `input`), a
+ * Responses output item (`call_id`, `arguments`), or a raw Chat Completions
+ * call (`id`, `function`).
  */
 function rewriteProviderItem(
   item: unknown,
@@ -256,6 +259,7 @@ function rewriteProviderItem(
   return {
     ...native,
     name: rewrite.name,
+    ...(native.args !== undefined && { args: rewrite.args }),
     ...(native.input !== undefined && { input: rewrite.args }),
     ...(typeof native.arguments === 'string' && {
       arguments: JSON.stringify(rewrite.args),

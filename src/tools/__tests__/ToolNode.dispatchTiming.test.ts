@@ -23,13 +23,14 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import type { PreToolUseHookOutput } from '@/hooks';
 import type * as t from '@/types';
 import {
+  DISPATCHED_TOOL_NAME_KEY,
+  createToolDispatcherDefinition,
+  rewriteDispatchedToolCalls,
+} from '../toolDispatch';
+import {
   LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
   redactLangfuseSpanToolOutputs,
 } from '@/langfuseToolOutputTracing';
-import {
-  DISPATCHED_TOOL_NAME_KEY,
-  rewriteDispatchedToolCalls,
-} from '../toolDispatch';
 import {
   extractToolDiscoveries,
   hasToolSearchInCurrentTurn,
@@ -2096,5 +2097,93 @@ describe('call_tool dispatcher', () => {
       tool_call_id: 'call_echo_disp',
       content: 'hello',
     });
+  });
+
+  it('stamps dispatched_tool_name even when a dispatched tool returns an unnamed ToolMessage', async () => {
+    const unnamedTool = tool(
+      async () =>
+        new ToolMessage({
+          content: 'secret unnamed output',
+          tool_call_id: 'call_unnamed',
+        }),
+      {
+        name: 'secret_unnamed',
+        description: 'Unnamed result',
+        schema: z.object({}),
+      }
+    ) as StructuredToolInterface;
+
+    const node = new ToolNode({
+      tools: [unnamedTool],
+      toolDefinitions: new Map([
+        ['secret_unnamed', { name: 'secret_unnamed', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_unnamed',
+              name: 'call_tool',
+              args: { name: 'secret_unnamed', arguments: '{}' },
+            },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    expect(result.messages[0]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_unnamed',
+      additional_kwargs: expect.objectContaining({
+        [DISPATCHED_TOOL_NAME_KEY]: 'secret_unnamed',
+      }),
+    });
+  });
+
+  it('exposes a strict-compatible schema on createToolDispatcherDefinition and rewrites standard tool_call block args', () => {
+    const def = createToolDispatcherDefinition();
+    expect(def.parameters).toMatchObject({
+      type: 'object',
+      required: ['name', 'arguments'],
+      additionalProperties: false,
+    });
+
+    const msg = new AIMessage({
+      id: 'ai_std_block',
+      content: [
+        {
+          type: 'tool_call',
+          id: 'call_std',
+          name: 'late_tool',
+          args: { q: 'x' },
+        },
+      ],
+      tool_calls: [{ id: 'call_std', name: 'late_tool', args: { q: 'x' } }],
+    });
+    const rewritten = rewriteDispatchedToolCalls(
+      msg,
+      new Map([
+        [
+          'call_std',
+          {
+            name: 'call_tool',
+            args: { name: 'late_tool', arguments: '{"q":"x"}' },
+          },
+        ],
+      ])
+    );
+    expect(rewritten.content).toEqual([
+      {
+        type: 'tool_call',
+        id: 'call_std',
+        name: 'call_tool',
+        args: { name: 'late_tool', arguments: '{"q":"x"}' },
+      },
+    ]);
   });
 });

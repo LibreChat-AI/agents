@@ -257,7 +257,10 @@ function getToolApprovalReplaySessionId(
     : hookSessionId;
 }
 
-type DispatcherCallEntry = ModelToolCall & { targetArgs: string };
+type DispatcherCallEntry = ModelToolCall & {
+  targetName: string;
+  targetArgs: string;
+};
 type DispatcherCallMap = Map<string, DispatcherCallEntry>;
 type ReadonlyDispatcherCallMap = ReadonlyMap<string, DispatcherCallEntry>;
 
@@ -1763,6 +1766,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             : target.args;
         dispatcherCalls.set(call.id, {
           ...resolved.modelCall,
+          targetName: target.name,
           targetArgs: serializeToolContentBounded(
             targetArgs,
             this.maxToolResultChars
@@ -1823,12 +1827,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       if (ToolMessage.isInstance(output)) {
         const dispatched = dispatcherCalls.get(output.tool_call_id);
         if (dispatched != null) {
-          const targetName = output.name;
-          if (
-            targetName != null &&
-            targetName !== '' &&
-            targetName !== dispatched.name
-          ) {
+          const targetName =
+            output.name != null && output.name !== ''
+              ? output.name
+              : dispatched.targetName;
+          if (targetName !== '' && targetName !== dispatched.name) {
             output.additional_kwargs = {
               ...output.additional_kwargs,
               [DISPATCHED_TOOL_NAME_KEY]: targetName,
