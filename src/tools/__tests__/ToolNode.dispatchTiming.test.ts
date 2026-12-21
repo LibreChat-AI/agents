@@ -25,6 +25,7 @@ import type { PreToolUseHookOutput } from '@/hooks';
 import type * as t from '@/types';
 import {
   DISPATCHED_TOOL_NAME_KEY,
+  canRewriteToolCalls,
   createToolDispatcherDefinition,
   rewriteDispatchedToolCalls,
 } from '../toolDispatch';
@@ -48,6 +49,7 @@ import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
 import { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
 import { PreparedSubagents } from '../preparedSubagents';
 import { AgentContext } from '@/agents/AgentContext';
+import { tryFallbackProviders } from '@/llm/invoke';
 import { createToolSearch } from '../ToolSearch';
 import { StandardGraph } from '@/graphs/Graph';
 import * as events from '@/utils/events';
@@ -3481,5 +3483,62 @@ describe('call_tool dispatcher', () => {
       ]),
     });
     expect(effective?.has('delegated_tool')).toBe(true);
+  });
+
+  it('uses getTools callback in tryFallbackProviders to exclude disabled provider-owned tools', async () => {
+    const ctx = AgentContext.fromConfig({
+      agentId: 'test-fallback-disabled-google',
+      provider: Providers.ANTHROPIC,
+      tools: [{ googleSearch: {} }] as unknown as t.GraphTools,
+      toolDefinitions: [{ name: 'googleSearch', disabled: {} }],
+      toolRegistry: new Map([['googleSearch', { name: 'googleSearch' }]]),
+      toolDispatch: true,
+    });
+    const boundByFallback: Array<t.GraphTools | undefined> = [];
+    const invokeModel = jest.fn(async ({ model }: { model: t.ChatModel }) => {
+      const bound = (model as unknown as { kwargs?: { tools?: t.GraphTools } })
+        .kwargs?.tools;
+      boundByFallback.push(bound);
+      return { messages: [new AIMessage({ content: 'ok' })] };
+    });
+
+    await tryFallbackProviders({
+      fallbacks: [
+        {
+          provider: Providers.GOOGLE,
+          clientOptions: { apiKey: 'test-key', model: 'gemini-2.5-flash' },
+        },
+      ],
+      getTools: () => ctx.getToolsForBinding(),
+      messages: [new HumanMessage('hi')],
+      primaryError: new Error('primary down'),
+      invokeModel: invokeModel as unknown as Parameters<
+        typeof tryFallbackProviders
+      >[0]['invokeModel'],
+    });
+
+    expect(invokeModel).toHaveBeenCalledTimes(1);
+    const bound = (boundByFallback[0] ?? []) as unknown[];
+    expect(
+      bound.some(
+        (entry) =>
+          entry != null &&
+          typeof entry === 'object' &&
+          'googleSearch' in (entry as object)
+      )
+    ).toBe(false);
+  });
+
+  it('keeps direct calls intact when assistant content carries unsigned Google functionCall blocks', () => {
+    const unsignedGemini = new AIMessage({
+      id: 'ai_unsigned_gemini',
+      content: [
+        {
+          functionCall: { name: 'late_tool', args: { q: 'hi' } },
+        },
+      ] as unknown as AIMessage['content'],
+      tool_calls: [{ id: 'call_g1', name: 'late_tool', args: { q: 'hi' } }],
+    });
+    expect(canRewriteToolCalls(unsignedGemini)).toBe(false);
   });
 });

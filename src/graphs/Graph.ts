@@ -5108,7 +5108,12 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             () =>
               tryFallbackProviders({
                 fallbacks,
-                tools: agentContext.tools,
+                getTools: (fallback) =>
+                  this.getPreparedToolsForBinding(
+                    agentContext,
+                    fallback.provider,
+                    fallback.clientOptions
+                  ),
                 messages: fallbackBaseMessages,
                 config: invokeConfig,
                 primaryError,

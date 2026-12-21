@@ -276,12 +276,29 @@ function rewriteProviderItems<V>(
     : value;
 }
 
+function hasGoogleFunctionCallContent(content: AIMessage['content']): boolean {
+  return (
+    Array.isArray(content) &&
+    content.some((item: unknown) => {
+      if (
+        item == null ||
+        typeof item !== 'object' ||
+        !('functionCall' in item)
+      ) {
+        return false;
+      }
+      const fc = (item as { functionCall?: unknown }).functionCall;
+      return fc != null && typeof fc === 'object';
+    })
+  );
+}
+
 /**
  * Whether the assistant message can carry dispatcher calls in place of its
- * direct calls. Messages with Gemini replay parts or signatures keep their
- * calls: a renamed call no longer matches its stored part and would be
- * replayed without its `thoughtSignature`, which Gemini rejects on the next
- * request.
+ * direct calls. Messages with Gemini replay parts, signatures, or unsigned
+ * nested `functionCall` blocks keep their direct calls: a renamed call would
+ * either drop its `thoughtSignature` or leave `functionCall.name` out of sync
+ * with `tool_calls`.
  */
 export function canRewriteToolCalls(message: AIMessage): boolean {
   const signatures = message.additional_kwargs[GEMINI_SIGNATURES] as
@@ -289,7 +306,8 @@ export function canRewriteToolCalls(message: AIMessage): boolean {
     | undefined;
   return (
     message.additional_kwargs[GEMINI_PARTS] == null &&
-    Object.keys(signatures ?? {}).length === 0
+    Object.keys(signatures ?? {}).length === 0 &&
+    !hasGoogleFunctionCallContent(message.content)
   );
 }
 
