@@ -29,6 +29,11 @@ import {
   stampSyntheticProviderMessage,
 } from '@/messages/provenance';
 import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+  extractDispatchedToolName,
+} from '@/tools/toolDispatch';
+import {
   calculateMaxToolResultChars,
   HARD_MAX_TOOL_RESULT_CHARS,
 } from '@/utils/truncation';
@@ -123,9 +128,36 @@ function graphToolName(tool: unknown): string | undefined {
  * unmatched `tool_use`. Matched by the gathered ids AND by transfer name
  * (sibling blocks have no collectable id here). String content passes through.
  */
+function resolveDispatchedCallName(
+  toolCall: {
+    name?: string;
+    args?: Record<string, unknown>;
+  },
+  allowDispatcher = true
+): string | undefined {
+  if (allowDispatcher && toolCall.name === TOOL_DISPATCHER_NAME) {
+    return extractDispatchedToolName(toolCall.args) ?? toolCall.name;
+  }
+  return toolCall.name;
+}
+
+function resolveDispatchedToolMessageName(
+  toolMessage: ToolMessage
+): string | undefined {
+  const dispatched = toolMessage.additional_kwargs[DISPATCHED_TOOL_NAME_KEY];
+  if (
+    toolMessage.name === TOOL_DISPATCHER_NAME &&
+    typeof dispatched === 'string'
+  ) {
+    return dispatched;
+  }
+  return toolMessage.name;
+}
+
 function filterTransferToolUseBlocks(
   content: AIMessage['content'],
-  transferToolCallIds: ReadonlySet<string>
+  transferToolCallIds: ReadonlySet<string>,
+  isDispatchedCall: (id: string | undefined) => boolean = () => true
 ): {
   content: AIMessage['content'];
   retainedContentPartIndices?: readonly number[];
@@ -141,10 +173,18 @@ function filterTransferToolUseBlocks(
       typeof block === 'object' &&
       (block as { type?: string } | null)?.type === 'tool_use'
     ) {
-      const toolUse = block as { id?: string; name?: string };
+      const toolUse = block as {
+        id?: string;
+        name?: string;
+        input?: Record<string, unknown>;
+      };
+      const resolvedName = resolveDispatchedCallName(
+        { name: toolUse.name, args: toolUse.input },
+        isDispatchedCall(toolUse.id)
+      );
       if (
         (toolUse.id != null && transferToolCallIds.has(toolUse.id)) ||
-        isTransferToolName(toolUse.name)
+        isTransferToolName(resolvedName)
       ) {
         continue;
       }
@@ -1146,6 +1186,36 @@ export class MultiAgentGraph extends StandardGraph {
      */
     const activeTransferToolCallIds = new Set<string>();
     let activeToolMessageStartIndex = messages.length;
+    const contexts = this.agentContexts as
+      | Map<string, { toolDispatch?: unknown }>
+      | undefined;
+    const toolMessagesById = new Map<string, ToolMessage>();
+    for (const msg of messages) {
+      if (msg.getType() === 'tool') {
+        const tm = msg as ToolMessage;
+        toolMessagesById.set(tm.tool_call_id, tm);
+      }
+    }
+    const isDispatchedToolMessage = (tm: ToolMessage): boolean =>
+      tm.name === TOOL_DISPATCHER_NAME &&
+      typeof tm.additional_kwargs[DISPATCHED_TOOL_NAME_KEY] === 'string';
+    const hasDispatchedToolMessage = Array.from(toolMessagesById.values()).some(
+      isDispatchedToolMessage
+    );
+    const allowDispatcherFallback =
+      hasDispatchedToolMessage ||
+      contexts == null ||
+      contexts.size === 0 ||
+      Array.from(contexts.values()).some((ctx) => ctx.toolDispatch !== false);
+    const isDispatchedCallForId = (
+      id: string | undefined,
+      fallback: boolean
+    ): boolean => {
+      if (id != null && toolMessagesById.has(id)) {
+        return isDispatchedToolMessage(toolMessagesById.get(id)!);
+      }
+      return fallback;
+    };
     for (let i = messages.length - 1; i >= 0; i--) {
       const msg = messages[i];
       if (msg.getType() === 'tool') continue;
@@ -1153,11 +1223,11 @@ export class MultiAgentGraph extends StandardGraph {
       if (msg.getType() === 'ai') {
         const aiMsg = msg as AIMessage | AIMessageChunk;
         for (const toolCall of aiMsg.tool_calls ?? []) {
-          if (
-            toolCall.id != null &&
-            (toolCall.name.startsWith(Constants.LC_TRANSFER_TO_) ||
-              toolCall.name === 'conditional_transfer')
-          ) {
+          const callName = resolveDispatchedCallName(
+            toolCall,
+            isDispatchedCallForId(toolCall.id, allowDispatcherFallback)
+          );
+          if (toolCall.id != null && isTransferToolName(callName)) {
             activeTransferToolCallIds.add(toolCall.id);
           }
         }
@@ -1181,7 +1251,8 @@ export class MultiAgentGraph extends StandardGraph {
       if (msg.getType() !== 'tool') continue;
 
       const candidateMsg = msg as ToolMessage;
-      const toolName = candidateMsg.name;
+      if (candidateMsg.status === 'error') continue;
+      const toolName = resolveDispatchedToolMessageName(candidateMsg);
 
       if (
         typeof toolName !== 'string' ||
@@ -1265,26 +1336,25 @@ export class MultiAgentGraph extends StandardGraph {
      * For parallel handoffs, we filter ALL transfer messages (not just ours)
      * to give the receiving agent a clean context without handoff noise.
      */
+    const handoffUsedDispatcher = isDispatchedToolMessage(toolMessage);
+    const isTransferDispatchedCall = (id: string | undefined): boolean =>
+      isDispatchedCallForId(id, handoffUsedDispatcher);
     const transferToolCallIds = new Set<string>([toolCallId]);
     for (const msg of messages) {
       if (msg.getType() === 'tool') {
         const tm = msg as ToolMessage;
-        const tName = tm.name;
-        if (
-          typeof tName === 'string' &&
-          (tName.startsWith(Constants.LC_TRANSFER_TO_) ||
-            tName === 'conditional_transfer')
-        ) {
+        const tName = resolveDispatchedToolMessageName(tm);
+        if (typeof tName === 'string' && isTransferToolName(tName)) {
           transferToolCallIds.add(tm.tool_call_id);
         }
       } else if (msg.getType() === 'ai') {
         const aiMsg = msg as AIMessage | AIMessageChunk;
         for (const toolCall of aiMsg.tool_calls ?? []) {
-          if (
-            toolCall.id != null &&
-            (toolCall.name.startsWith(Constants.LC_TRANSFER_TO_) ||
-              toolCall.name === 'conditional_transfer')
-          ) {
+          const callName = resolveDispatchedCallName(
+            toolCall,
+            isTransferDispatchedCall(toolCall.id)
+          );
+          if (toolCall.id != null && isTransferToolName(callName)) {
             transferToolCallIds.add(toolCall.id);
           }
         }
@@ -1338,7 +1408,8 @@ export class MultiAgentGraph extends StandardGraph {
                */
               const filteredContent = filterTransferToolUseBlocks(
                 aiMsg.content,
-                transferToolCallIds
+                transferToolCallIds,
+                isTransferDispatchedCall
               );
               const filteredAiMsg = copyFilteredAIMessageProvenance(
                 aiMsg,
@@ -1684,14 +1755,18 @@ export class MultiAgentGraph extends StandardGraph {
           const lastMessage = result.messages[
             result.messages.length - 1
           ] as BaseMessage | null;
-          if (
+          const lastToolName =
             lastMessage != null &&
             lastMessage.getType() === 'tool' &&
-            typeof lastMessage.name === 'string' &&
-            lastMessage.name.startsWith(Constants.LC_TRANSFER_TO_)
+            (lastMessage as ToolMessage).status !== 'error'
+              ? resolveDispatchedToolMessageName(lastMessage as ToolMessage)
+              : undefined;
+          if (
+            typeof lastToolName === 'string' &&
+            lastToolName.startsWith(Constants.LC_TRANSFER_TO_)
           ) {
             /** Handoff occurred - extract destination and navigate there exclusively */
-            const handoffDest = lastMessage.name.replace(
+            const handoffDest = lastToolName.replace(
               Constants.LC_TRANSFER_TO_,
               ''
             );
