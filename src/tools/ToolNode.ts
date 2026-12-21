@@ -7515,26 +7515,54 @@ function normalizeInvalidCallName(name: string | undefined | null): string {
  * copy's own `tool_calls` narrowing (parallel handoffs filter to a single
  * call) is preserved. Commands without a same-id AI message pass through.
  */
+function coerceCommandMessageEntry(entry: unknown): BaseMessage | undefined {
+  if (entry == null) {
+    return undefined;
+  }
+  if (isBaseMessage(entry)) {
+    return entry;
+  }
+  try {
+    return coerceMessageLikeToMessage(entry as BaseMessageLike);
+  } catch {
+    return undefined;
+  }
+}
+
 function patchMessageListForPromotedInvalidCalls(
-  messages: BaseMessage[],
+  rawMessages: unknown,
   promoted: AIMessage,
   invalidResults: ToolMessage[],
   rewrittenDispatches: ReadonlyMap<string, ModelToolCall>
-): BaseMessage[] | undefined {
-  const hasSameIdAiMessage = messages.some(
-    (msg) => isAIMessage(msg) && msg.id === promoted.id
+): unknown {
+  if (rawMessages == null) {
+    return undefined;
+  }
+  const isArray = Array.isArray(rawMessages);
+  const rawList: unknown[] = isArray ? rawMessages : [rawMessages];
+  const entries = rawList.map((entry) => ({
+    raw: entry,
+    coerced: coerceCommandMessageEntry(entry),
+  }));
+  const hasSameIdAiMessage = entries.some(
+    ({ coerced }) =>
+      coerced != null && isAIMessage(coerced) && coerced.id === promoted.id
   );
   if (!hasSameIdAiMessage) {
     return undefined;
   }
-  const next: BaseMessage[] = messages.map((msg) => {
-    if (!isAIMessage(msg) || msg.id !== promoted.id) {
-      return msg;
+  const next: unknown[] = entries.map(({ raw, coerced }) => {
+    if (
+      coerced == null ||
+      !isAIMessage(coerced) ||
+      coerced.id !== promoted.id
+    ) {
+      return coerced ?? raw;
     }
     const base =
       rewrittenDispatches.size > 0
-        ? rewriteDispatchedToolCalls(msg, rewrittenDispatches)
-        : msg;
+        ? rewriteDispatchedToolCalls(coerced, rewrittenDispatches)
+        : coerced;
     if (invalidResults.length === 0) {
       return base;
     }
@@ -7560,13 +7588,14 @@ function patchMessageListForPromotedInvalidCalls(
   });
   const presentResultIds = new Set(
     next
-      .filter((msg): msg is ToolMessage => msg._getType() === 'tool')
+      .filter((msg): msg is ToolMessage => ToolMessage.isInstance(msg))
       .map((msg) => msg.tool_call_id)
   );
   const missingResults = invalidResults.filter(
     (result) => !presentResultIds.has(result.tool_call_id)
   );
-  return [...next, ...missingResults];
+  const combined = [...next, ...missingResults];
+  return isArray || combined.length !== 1 ? combined : combined[0];
 }
 
 function patchCommandUpdateForPromotedInvalidCalls(
@@ -7581,15 +7610,16 @@ function patchCommandUpdateForPromotedInvalidCalls(
   ) {
     return command;
   }
-  const update = command.update as { messages?: BaseMessage[] } | undefined;
-  const patchedUpdateMessages = Array.isArray(update?.messages)
-    ? patchMessageListForPromotedInvalidCalls(
-      update.messages,
-      promoted,
-      invalidResults,
-      rewrittenDispatches
-    )
-    : undefined;
+  const update = command.update as { messages?: unknown } | undefined;
+  const patchedUpdateMessages =
+    update?.messages != null
+      ? patchMessageListForPromotedInvalidCalls(
+        update.messages,
+        promoted,
+        invalidResults,
+        rewrittenDispatches
+      )
+      : undefined;
   const patchGotoTarget = (
     target: unknown
   ): { target: unknown; changed: boolean } => {
@@ -7600,8 +7630,8 @@ function patchCommandUpdateForPromotedInvalidCalls(
     ) {
       return { target, changed: false };
     }
-    const sendArgs = target.args as { messages?: BaseMessage[] };
-    if (!Array.isArray(sendArgs.messages)) {
+    const sendArgs = target.args as { messages?: unknown };
+    if (sendArgs.messages == null) {
       return { target, changed: false };
     }
     const patchedSendMessages = patchMessageListForPromotedInvalidCalls(

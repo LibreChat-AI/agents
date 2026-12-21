@@ -1713,14 +1713,16 @@ export class MultiAgentGraph extends StandardGraph {
           const lastMessage = result.messages[
             result.messages.length - 1
           ] as BaseMessage | null;
+          const lastToolName =
+            lastMessage != null && lastMessage.getType() === 'tool'
+              ? resolveDispatchedToolMessageName(lastMessage as ToolMessage)
+              : undefined;
           if (
-            lastMessage != null &&
-            lastMessage.getType() === 'tool' &&
-            typeof lastMessage.name === 'string' &&
-            lastMessage.name.startsWith(Constants.LC_TRANSFER_TO_)
+            typeof lastToolName === 'string' &&
+            lastToolName.startsWith(Constants.LC_TRANSFER_TO_)
           ) {
             /** Handoff occurred - extract destination and navigate there exclusively */
-            const handoffDest = lastMessage.name.replace(
+            const handoffDest = lastToolName.replace(
               Constants.LC_TRANSFER_TO_,
               ''
             );

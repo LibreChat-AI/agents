@@ -2792,13 +2792,18 @@ export const labelContentByAgent = (
     }
     const agentId = agentIdMap[i];
 
-    // Check if this is a transfer tool call
+    // Check if this is a transfer tool call (including dispatched transfers via call_tool)
+    const rawToolCall =
+      part.type === ContentTypes.TOOL_CALL
+        ? (part as ToolCallContent).tool_call
+        : undefined;
     const isTransferTool =
-      (part.type === ContentTypes.TOOL_CALL &&
-        (part as ToolCallContent).tool_call?.name?.startsWith(
-          'lc_transfer_to_'
-        )) ??
-      false;
+      rawToolCall != null &&
+      resolveDispatchedToolCallPart(
+        rawToolCall as ToolCallPart & {
+          dispatched?: { name?: unknown; args?: unknown };
+        }
+      ).toolName?.startsWith(Constants.LC_TRANSFER_TO_) === true;
 
     // If agent changed, flush previous buffer
     if (agentId !== currentAgentId && currentAgentId !== undefined) {

@@ -37,12 +37,12 @@ import {
   hasToolSearchInCurrentTurn,
 } from '@/messages/tools';
 import { bindableToolNames } from '@/tools/local/resolveLocalExecutionTools';
+import { formatAgentMessages, labelContentByAgent } from '@/messages/format';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
 import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
 import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
 import { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
 import { PreparedSubagents } from '../preparedSubagents';
-import { formatAgentMessages } from '@/messages/format';
 import { AgentContext } from '@/agents/AgentContext';
 import { createToolSearch } from '../ToolSearch';
 import * as events from '@/utils/events';
@@ -2764,5 +2764,96 @@ describe('call_tool dispatcher', () => {
         [DISPATCHED_TOOL_NAME_KEY]: 'plain_cmd_tool',
       }),
     });
+  });
+
+  it('handles plain non-tool message records in Command.update.messages during direct deferred call promotion', async () => {
+    const aiSnapshot = new AIMessage({
+      id: 'ai_with_plain_user',
+      content: '',
+      tool_calls: [{ id: 'call_plain_promo', name: 'promo_tool', args: {} }],
+    });
+    const promoTool = tool(
+      async () =>
+        new Command({
+          update: {
+            messages: [
+              aiSnapshot,
+              { role: 'user', content: 'follow-up instruction' },
+              new ToolMessage({
+                content: 'promo-ok',
+                name: 'promo_tool',
+                tool_call_id: 'call_plain_promo',
+              }),
+            ],
+          },
+        }),
+      {
+        name: 'promo_tool',
+        description:
+          'Returns a Command with a plain user record beside the AI snapshot',
+        schema: z.object({}).passthrough(),
+      }
+    ) as StructuredToolInterface;
+
+    const node = new ToolNode({
+      tools: [promoTool],
+      toolDefinitions: new Map([
+        ['promo_tool', { name: 'promo_tool', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [aiSnapshot],
+    })) as Array<AIMessage | Command> | Command;
+    const cmd = (
+      Array.isArray(result)
+        ? result.find((item): item is Command => item instanceof Command)
+        : result
+    ) as Command;
+    const msgs = (
+      cmd.update as { messages: Array<AIMessage | HumanMessage | ToolMessage> }
+    ).messages;
+    expect(msgs).toHaveLength(3);
+    expect((msgs[0] as AIMessage).tool_calls?.[0]?.name).toBe('call_tool');
+    expect(msgs[1].content).toBe('follow-up instruction');
+    expect(msgs[2]).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_plain_promo',
+    });
+  });
+
+  it('attributes specialist responses after dispatched transfer tool calls in labelContentByAgent', () => {
+    const content: t.MessageContentComplex[] = [
+      {
+        type: ContentTypes.TOOL_CALL,
+        tool_call: {
+          id: 'call_disp_handoff',
+          name: 'call_tool',
+          args: JSON.stringify({
+            name: `${Constants.LC_TRANSFER_TO_}researcher`,
+            arguments: '{}',
+          }),
+          dispatched: {
+            name: `${Constants.LC_TRANSFER_TO_}researcher`,
+            args: '{}',
+          },
+          output: 'Transferred',
+        } as t.ToolCallPart,
+      },
+      {
+        type: ContentTypes.TEXT,
+        text: 'Specialist answer text.',
+      },
+    ];
+    const labeled = labelContentByAgent(
+      content,
+      { 0: 'supervisor', 1: 'researcher' },
+      { supervisor: 'Supervisor', researcher: 'Researcher' }
+    );
+    expect(labeled).toHaveLength(1);
+    const transferPart = labeled[0] as t.ToolCallContent;
+    expect(transferPart.tool_call?.output).toContain('Researcher');
+    expect(transferPart.tool_call?.output).toContain('Specialist answer text.');
   });
 });
