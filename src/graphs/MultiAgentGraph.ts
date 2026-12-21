@@ -1217,6 +1217,7 @@ export class MultiAgentGraph extends StandardGraph {
       if (msg.getType() !== 'tool') continue;
 
       const candidateMsg = msg as ToolMessage;
+      if (candidateMsg.status === 'error') continue;
       const toolName = resolveDispatchedToolMessageName(candidateMsg);
 
       if (
@@ -1714,7 +1715,9 @@ export class MultiAgentGraph extends StandardGraph {
             result.messages.length - 1
           ] as BaseMessage | null;
           const lastToolName =
-            lastMessage != null && lastMessage.getType() === 'tool'
+            lastMessage != null &&
+            lastMessage.getType() === 'tool' &&
+            (lastMessage as ToolMessage).status !== 'error'
               ? resolveDispatchedToolMessageName(lastMessage as ToolMessage)
               : undefined;
           if (

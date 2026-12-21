@@ -2856,4 +2856,69 @@ describe('call_tool dispatcher', () => {
     expect(transferPart.tool_call?.output).toContain('Researcher');
     expect(transferPart.tool_call?.output).toContain('Specialist answer text.');
   });
+
+  it('ignores refused error ToolMessages when resolving handoff reception in MultiAgentGraph', () => {
+    const graph = Object.create(MultiAgentGraph.prototype) as unknown as {
+      processHandoffReception: (
+        messages: Array<AIMessage | ToolMessage>,
+        agentId: string
+      ) => unknown;
+    };
+    const refusedTransfer = new ToolMessage({
+      status: 'error',
+      name: 'call_tool',
+      tool_call_id: 'call_refused_xfer',
+      content: 'Tool "lc_transfer_to_specialist" is disabled',
+      additional_kwargs: {
+        [DISPATCHED_TOOL_NAME_KEY]: `${Constants.LC_TRANSFER_TO_}specialist`,
+      },
+    });
+    const aiMsg = new AIMessage({
+      content: '',
+      tool_calls: [
+        {
+          id: 'call_refused_xfer',
+          name: 'call_tool',
+          args: {
+            name: `${Constants.LC_TRANSFER_TO_}specialist`,
+            arguments: '{}',
+          },
+        },
+      ],
+    });
+    expect(
+      graph.processHandoffReception([aiMsg, refusedTransfer], 'specialist')
+    ).toBeNull();
+  });
+
+  it.each([false, true])(
+    'excludes disabled provider-owned server tools from getToolsForBinding (toolDispatch=%s)',
+    (toolDispatch) => {
+      const serverWebSearch = {
+        type: 'web_search_20250305',
+        name: 'web_search',
+      };
+      const disabledClient = makeTool('pinned_client_tool');
+      const ctx = AgentContext.fromConfig({
+        agentId: 'test-server-disabled',
+        provider: Providers.ANTHROPIC,
+        tools: [serverWebSearch, disabledClient] as unknown as t.GraphTools,
+        toolRegistry: new Map([
+          ['web_search', { name: 'web_search', disabled: {} }],
+          [
+            'pinned_client_tool',
+            {
+              name: 'pinned_client_tool',
+              disabled: { reason: 'switched off' },
+            },
+          ],
+        ]),
+        ...(toolDispatch ? { toolDispatch: true } : {}),
+      });
+
+      const names = (ctx.getToolsForBinding() ?? []).flatMap(bindableToolNames);
+      expect(names).not.toContain('web_search');
+      expect(names).toContain('pinned_client_tool');
+    }
+  );
 });

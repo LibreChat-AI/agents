@@ -1971,6 +1971,39 @@ export class AgentContext {
    * accounting/binding paths from drifting apart, which was the root
    * cause of the original miscount.
    */
+  private isDisabledProviderOwnedTool(tool: unknown): boolean {
+    if (tool == null || typeof tool !== 'object') {
+      return false;
+    }
+    const candidate = tool as {
+      invoke?: unknown;
+      type?: unknown;
+      name?: unknown;
+    };
+    const isProviderOwned =
+      typeof candidate.invoke !== 'function' &&
+      typeof candidate.type === 'string' &&
+      candidate.type !== '' &&
+      candidate.type !== 'function' &&
+      candidate.type !== 'custom';
+    if (!isProviderOwned) {
+      return false;
+    }
+    const lookupNames: string[] = [];
+    if (typeof candidate.name === 'string' && candidate.name !== '') {
+      lookupNames.push(candidate.name);
+    }
+    if (typeof candidate.type === 'string' && candidate.type !== '') {
+      lookupNames.push(candidate.type);
+    }
+    return lookupNames.some((lookupName) => {
+      const toolDef =
+        this.toolRegistry?.get(lookupName) ??
+        this.toolDefinitions?.find((def) => def.name === lookupName);
+      return toolDef?.disabled != null;
+    });
+  }
+
   private getEffectiveInstanceTools(): t.GraphTools | undefined {
     if (!this.tools) {
       return undefined;
@@ -1979,7 +2012,11 @@ export class AgentContext {
     const hasFilterSource =
       this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
     if ((isEventDriven && this.toolDispatch === false) || !hasFilterSource) {
-      return this.tools;
+      return hasFilterSource
+        ? (this.tools.filter(
+          (tool) => !this.isDisabledProviderOwnedTool(tool)
+        ) as t.GraphTools)
+        : this.tools;
     }
     return this.filterToolsForBinding(this.tools);
   }
@@ -1991,7 +2028,11 @@ export class AgentContext {
     const hasFilterSource =
       this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
     if (this.toolDispatch === false || !hasFilterSource) {
-      return this.graphTools;
+      return hasFilterSource
+        ? (this.graphTools.filter(
+          (tool) => !this.isDisabledProviderOwnedTool(tool)
+        ) as t.GraphTools)
+        : this.graphTools;
     }
     return this.filterToolsForBinding(this.graphTools);
   }
@@ -3159,7 +3200,10 @@ export class AgentContext {
 
   /** Filters tool instances and provider-native tool shapes for binding based on registry config */
   private filterToolsForBinding(tools: t.GraphTools): t.GraphTools {
-    return filterBindableTools(tools, (name) => {
+    return filterBindableTools(tools, (name, tool) => {
+      if (this.isDisabledProviderOwnedTool(tool)) {
+        return false;
+      }
       if (name == null) {
         return true;
       }
