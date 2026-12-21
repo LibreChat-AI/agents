@@ -71,6 +71,11 @@ import {
   Providers,
 } from '@/common';
 import {
+  TOOL_DISPATCHER_NAME,
+  createToolDispatcherDefinition,
+  resolveToolDispatch,
+} from '@/tools/toolDispatch';
+import {
   hasComputerCallOutputMarker,
   cloneToolMessageWithContent,
 } from '@/utils/toolContent';
@@ -369,6 +374,7 @@ export class AgentContext {
       subagentConfigs,
       maxSubagentDepth,
       graphTools,
+      toolDispatch,
     } = agentConfig;
 
     const agentContext = new AgentContext({
@@ -413,6 +419,7 @@ export class AgentContext {
         };
     agentContext.subagentConfigs = subagentConfigs;
     agentContext.maxSubagentDepth = maxSubagentDepth;
+    agentContext.toolDispatch = resolveToolDispatch(toolDispatch);
     /**
      * Host-supplied direct tools (see `AgentInputs.graphTools`). Copied — never
      * aliased — because the SDK later pushes graph-managed tools (handoff /
@@ -425,6 +432,7 @@ export class AgentContext {
           | undefined) ?? []),
       ] as t.GraphTools;
     }
+    agentContext.assertNoDispatcherNameCollision();
     if (providerReasoningReplay === true) {
       agentContext.providerReasoningReplay = true;
       if (provider === Providers.ANTHROPIC) {
@@ -627,6 +635,8 @@ export class AgentContext {
    * When provided, ToolNode operates in event-driven mode.
    */
   toolDefinitions?: t.LCTool[];
+  /** Binds the `call_tool` dispatcher (`AgentInputs.toolDispatch`). */
+  toolDispatch: false | t.ToolDispatchOptions = false;
   /** Set of tool names discovered via tool search (to be loaded) */
   discoveredToolNames: Set<string> = new Set();
   /** Definitions added by tool results during this run, in the order they arrived. */
@@ -1974,8 +1984,18 @@ export class AgentContext {
      */
     return resolveCallerCapabilityProjection(
       effectiveToolDefinitions,
-      (toolDef) => isToolDefinitionActive(toolDef, this.discoveredToolNames)
+      (toolDef) => this.isToolDefinitionBound(toolDef)
     ).directTools;
+  }
+
+  /**
+   * With a dispatcher, deferred tools are reached through it and never bound,
+   * even once discovered: binding them would change `tools` mid-conversation.
+   */
+  private isToolDefinitionBound(toolDef: t.LCTool): boolean {
+    return this.toolDispatch !== false
+      ? toolDef.defer_loading !== true
+      : isToolDefinitionActive(toolDef, this.discoveredToolNames);
   }
 
   /**
@@ -2089,7 +2109,7 @@ export class AgentContext {
     const isEventDriven = (this.toolDefinitions?.length ?? 0) > 0;
     const hasFilterSource =
       this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
-    if (isEventDriven || !hasFilterSource) {
+    if ((isEventDriven && this.toolDispatch === false) || !hasFilterSource) {
       return hasFilterSource
         ? this.stripDisabledProviderOwnedTools(this.tools)
         : this.tools;
@@ -2103,9 +2123,12 @@ export class AgentContext {
     }
     const hasFilterSource =
       this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
-    return hasFilterSource
-      ? this.stripDisabledProviderOwnedTools(this.graphTools)
-      : this.graphTools;
+    if (this.toolDispatch === false || !hasFilterSource) {
+      return hasFilterSource
+        ? this.stripDisabledProviderOwnedTools(this.graphTools)
+        : this.graphTools;
+    }
+    return this.filterToolsForBinding(this.graphTools);
   }
 
   /**
@@ -2168,7 +2191,9 @@ export class AgentContext {
       }
     }
 
-    for (const def of this.getActiveToolDefinitions()) {
+    const dispatcher =
+      this.toolDispatch === false ? [] : [createToolDispatcherDefinition()];
+    for (const def of [...this.getActiveToolDefinitions(), ...dispatcher]) {
       if (countedToolNames.has(def.name)) {
         continue;
       }
@@ -3161,6 +3186,9 @@ export class AgentContext {
     )) {
       names.add(name);
     }
+    if (this.toolDispatch !== false) {
+      names.add(TOOL_DISPATCHER_NAME);
+    }
     return names;
   }
 
@@ -3193,7 +3221,47 @@ export class AgentContext {
    * 2. Discovered tools (from tool search)
    * @returns Array of tools to bind to model
    */
+  private assertNoDispatcherNameCollision(): void {
+    if (this.toolDispatch === false) {
+      return;
+    }
+    const collides =
+      (this.toolDefinitions?.some((def) => def.name === TOOL_DISPATCHER_NAME) ??
+        false) ||
+      [...(this.tools ?? []), ...(this.graphTools ?? [])].some((tool) =>
+        bindableToolNames(tool).includes(TOOL_DISPATCHER_NAME)
+      );
+    if (collides) {
+      throw new Error(
+        `Tool "${TOOL_DISPATCHER_NAME}" is reserved when toolDispatch is enabled.`
+      );
+    }
+    for (const tool of [...(this.tools ?? []), ...(this.graphTools ?? [])]) {
+      for (const toolDef of this.getProviderOwnedToolDefs(tool)) {
+        if (toolDef.disabled == null && toolDef.defer_loading === true) {
+          throw new Error(
+            `Provider-owned tool "${toolDef.name}" cannot use defer_loading when toolDispatch is enabled.`
+          );
+        }
+      }
+    }
+  }
+
   getToolsForBinding(): t.GraphTools | undefined {
+    this.assertNoDispatcherNameCollision();
+    const tools = this.getToolsWithoutDispatcher();
+    if (this.toolDispatch === false) {
+      return tools;
+    }
+    return [
+      ...(tools ?? []),
+      ...(createSchemaOnlyTools([
+        createToolDispatcherDefinition(),
+      ]) as t.GraphTools),
+    ];
+  }
+
+  private getToolsWithoutDispatcher(): t.GraphTools | undefined {
     if (this.toolDefinitions && this.toolDefinitions.length > 0) {
       return this.getEventDrivenToolsForBinding();
     }
@@ -3248,7 +3316,7 @@ export class AgentContext {
 
       return (
         allowsToolCaller(toolDef, 'direct') &&
-        isToolDefinitionActive(toolDef, this.discoveredToolNames)
+        this.isToolDefinitionBound(toolDef)
       );
     });
   }

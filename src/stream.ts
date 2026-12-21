@@ -68,6 +68,7 @@ import { getGoogleGroundingMetadata } from '@/tools/search/google';
 import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { responsesSummaryText } from '@/messages/reasoningTypes';
+import { TOOL_DISPATCHER_NAME } from '@/tools/toolDispatch';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { applyTextEdits } from '@/tools/search/citations';
 import { isReasoningContentBlock } from '@/messages/core';
@@ -205,12 +206,18 @@ function isEagerExecutionExcludedTool(
   if (graph.toolResultProtection?.toolNames.includes(name) === true) {
     return true;
   }
-  // ToolNode refuses disabled tools; a prestart would run them before that happens.
+  // ToolNode unwraps dispatched calls and refuses disabled tools; a prestart
+  // would run them before that happens.
   const effectiveDef = resolveEffectiveToolDefinition(
     toolDefinitions.get(name),
     agentContext?.toolRegistry?.get(name)
   );
-  if (effectiveDef?.disabled != null) {
+  const dispatch = (agentContext?.toolDispatch ?? false) !== false;
+  if (
+    (dispatch && name === TOOL_DISPATCHER_NAME) ||
+    effectiveDef?.disabled != null ||
+    (dispatch && effectiveDef?.defer_loading === true)
+  ) {
     return true;
   }
   // Run-scoped circuit breaker: once a prestart for this tool diverged from
@@ -1544,6 +1551,7 @@ function startPreparedSubagents(
       toolCallIds: new Set(calls.map((call) => call.id!)),
     });
   }
+  const dispatchEnabled = (agentContext?.toolDispatch ?? false) !== false;
   for (const call of calls) {
     const subagentDef = resolveEffectiveToolDefinition(
       agentContext?.toolDefinitions?.find((def) => def.name === call.name),
@@ -1553,6 +1561,7 @@ function startPreparedSubagents(
       call.name === Constants.SUBAGENT &&
       graph.clientDelegatedToolNames?.has(call.name) !== true &&
       subagentDef?.disabled == null &&
+      !(dispatchEnabled && subagentDef?.defer_loading === true) &&
       typeof call.args === 'object' &&
       !Array.isArray(call.args) &&
       !hasToolOutputReference(call.args)
@@ -2945,9 +2954,13 @@ export function createContentAggregator(): t.ContentAggregatorResult {
         }
       }
 
+      const dispatched = finalUpdate
+        ? (contentPart.tool_call as t.ToolCallPart).dispatched
+        : undefined;
       contentParts[index] = {
         type: ContentTypes.TOOL_CALL,
-        tool_call: newToolCall,
+        tool_call:
+          dispatched != null ? { ...newToolCall, dispatched } : newToolCall,
       };
       indexContentPart(index, contentParts[index]);
       indexedContentLength = Math.max(indexedContentLength, index + 1);
