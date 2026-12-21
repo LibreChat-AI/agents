@@ -61,6 +61,7 @@ import {
 } from '@/utils/events';
 import { resolveToolOutcome, outcomeFieldsFromResult } from '@/tools/intentArg';
 import { snapshotValidatedModelChunk } from '@/graphs/acceptedModelResponse';
+import { resolveEffectiveToolDefinition } from '@/tools/CallerCapabilities';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { TOOL_OUTPUT_REF_PATTERN } from '@/tools/toolOutputReferences';
 import { getGoogleGroundingMetadata } from '@/tools/search/google';
@@ -207,16 +208,15 @@ function isEagerExecutionExcludedTool(
   }
   // ToolNode unwraps dispatched calls and refuses disabled tools; a prestart
   // would run them before that happens.
-  const schemaDef = toolDefinitions.get(name);
-  const registryDef = agentContext?.toolRegistry?.get(name);
-  const effectiveDisabled = registryDef?.disabled ?? schemaDef?.disabled;
-  const effectiveDeferred =
-    registryDef != null ? registryDef.defer_loading : schemaDef?.defer_loading;
+  const effectiveDef = resolveEffectiveToolDefinition(
+    toolDefinitions.get(name),
+    agentContext?.toolRegistry?.get(name)
+  );
   const dispatch = (agentContext?.toolDispatch ?? false) !== false;
   if (
     (dispatch && name === TOOL_DISPATCHER_NAME) ||
-    effectiveDisabled != null ||
-    (dispatch && effectiveDeferred === true)
+    effectiveDef?.disabled != null ||
+    (dispatch && effectiveDef?.defer_loading === true)
   ) {
     return true;
   }
@@ -1553,7 +1553,10 @@ function startPreparedSubagents(
   }
   const dispatchEnabled = (agentContext?.toolDispatch ?? false) !== false;
   for (const call of calls) {
-    const subagentDef = agentContext?.toolRegistry?.get(call.name);
+    const subagentDef = resolveEffectiveToolDefinition(
+      agentContext?.toolDefinitions?.find((def) => def.name === call.name),
+      agentContext?.toolRegistry?.get(call.name)
+    );
     if (
       call.name === Constants.SUBAGENT &&
       graph.clientDelegatedToolNames?.has(call.name) !== true &&

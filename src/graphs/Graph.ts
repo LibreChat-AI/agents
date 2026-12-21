@@ -214,6 +214,7 @@ import { ToolNode as CustomToolNode, toolsCondition } from '@/tools/ToolNode';
 import { shouldTraceToolNodeForLangfuse } from '@/langfuseToolOutputTracing';
 import { createLocalCodingToolBundle } from '@/tools/local/LocalCodingTools';
 import { SUBAGENT_REPLAY_CONTROLLER } from '@/tools/subagent/SubagentReplay';
+import { resolveEffectiveToolDefinition } from '@/tools/CallerCapabilities';
 import { applyGraphRuntimeConfig } from '@/graphs/applyGraphRuntimeConfig';
 import { isFadingTier, isInformativeFadingTier } from '@/messages/fading';
 import { createContextPressureMeter } from '@/llm/contextPressureMeter';
@@ -1851,14 +1852,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     if (agent == null) {
       return false;
     }
+    const schemaDef = agent.toolDefinitions?.find((def) => def.name === name);
     const registryDef = agent.toolRegistry?.get(name);
-    if (registryDef?.disabled != null) {
-      return true;
-    }
     return (
-      agent.toolDefinitions?.some(
-        (def) => def.name === name && def.disabled != null
-      ) === true
+      resolveEffectiveToolDefinition(schemaDef, registryDef)?.disabled != null
     );
   }
 

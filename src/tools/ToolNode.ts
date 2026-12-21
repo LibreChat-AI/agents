@@ -72,6 +72,16 @@ import {
   getToolReplayResumeStatus,
 } from '@/tools/toolBatchReplay';
 import {
+  type CallerCapabilityProjection,
+  allowsToolCaller,
+  createCallerCapabilityProjectionSnapshot,
+  isToolDefinitionActive,
+  isProgrammaticControlTool,
+  mergeCallerCapabilityDefinitions,
+  resolveCallerCapabilityProjection,
+  resolveEffectiveToolDefinition,
+} from '@/tools/CallerCapabilities';
+import {
   cloneToolMessageWithContent,
   compactToolContent,
   hasComputerCallOutputMarker,
@@ -82,15 +92,6 @@ import {
   serializeToolResultBlocks,
   shrinkToolResultContent,
 } from '@/utils/toolContent';
-import {
-  type CallerCapabilityProjection,
-  allowsToolCaller,
-  createCallerCapabilityProjectionSnapshot,
-  isToolDefinitionActive,
-  isProgrammaticControlTool,
-  mergeCallerCapabilityDefinitions,
-  resolveCallerCapabilityProjection,
-} from '@/tools/CallerCapabilities';
 import {
   attachSubagentResumeManifest,
   SUBAGENT_RESUME_MANIFEST_CONFIG_KEY,
@@ -1717,45 +1718,29 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     this.settledDirectResultsByBatch.clear();
   }
 
+  private getLiveResolvedToolRegistry(): t.LCToolRegistry | undefined {
+    const activeLive =
+      this.getToolRegistry != null
+        ? this.getToolRegistry()
+        : this.liveToolRegistry;
+    return resolveLocalToolRegistry({
+      toolRegistry: activeLive,
+      toolExecution: this.toolExecution,
+    });
+  }
+
   /**
    * Resolves a tool's effective definition by merging schema-only `toolDefinitions`
    * with runtime `toolRegistry` metadata overrides (`allowed_callers`, `defer_loading`,
    * `disabled`), falling back to runtime `toolAdditions`.
    */
   private getEffectiveToolDefinition(name: string): t.LCTool | undefined {
-    const schemaDef = this.toolDefinitions?.get(name);
-    const localDef = this.toolRegistry?.get(name);
-    const liveRegistry = this.getToolRegistry?.() ?? this.liveToolRegistry;
-    const liveDef =
-      liveRegistry != null && liveRegistry !== this.toolRegistry
-        ? liveRegistry.get(name)
-        : undefined;
-    const hasLiveDisabled =
-      liveDef != null &&
-      Object.prototype.hasOwnProperty.call(liveDef, 'disabled');
-    const registryDef =
-      localDef != null && liveDef != null
-        ? {
-          ...localDef,
-          ...liveDef,
-          ...(hasLiveDisabled && { disabled: liveDef.disabled }),
-        }
-        : (liveDef ?? localDef);
-    if (schemaDef != null && registryDef != null) {
-      const hasRegistryDisabled = Object.prototype.hasOwnProperty.call(
-        registryDef,
-        'disabled'
-      );
-      return {
-        ...schemaDef,
-        allowed_callers: registryDef.allowed_callers,
-        defer_loading: registryDef.defer_loading,
-        ...(hasRegistryDisabled && {
-          disabled: registryDef.disabled,
-        }),
-      };
-    }
-    return schemaDef ?? registryDef ?? this.getToolAdditions?.().get(name);
+    return (
+      resolveEffectiveToolDefinition(
+        this.toolDefinitions?.get(name),
+        this.getLiveResolvedToolRegistry()?.get(name)
+      ) ?? this.getToolAdditions?.().get(name)
+    );
   }
 
   /**
@@ -2036,42 +2021,16 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     );
   }
 
-  /** The configured registry overlaid with live caller policy, plus definitions added during this run. */
+  /** The live resolved registry plus definitions added during this run. */
   private getRunToolRegistry(): t.LCToolRegistry | undefined {
+    const base = this.getLiveResolvedToolRegistry();
     const additions = this.getToolAdditions?.();
-    const hasAdditions = additions != null && additions.size > 0;
-    const activeLive = this.getToolRegistry?.() ?? this.liveToolRegistry;
-    const liveRegistry =
-      activeLive != null && activeLive !== this.toolRegistry
-        ? activeLive
-        : undefined;
-    if (!hasAdditions && liveRegistry == null) {
-      return this.toolRegistry;
+    if (additions == null || additions.size === 0) {
+      return base;
     }
-    const registry: t.LCToolRegistry = new Map(this.toolRegistry);
-    if (liveRegistry != null) {
-      for (const [name, liveDef] of liveRegistry) {
-        const localDef = registry.get(name);
-        const hasLiveDisabled = Object.prototype.hasOwnProperty.call(
-          liveDef,
-          'disabled'
-        );
-        registry.set(
-          name,
-          localDef == null
-            ? liveDef
-            : {
-              ...localDef,
-              ...liveDef,
-              ...(hasLiveDisabled && { disabled: liveDef.disabled }),
-            }
-        );
-      }
-    }
-    if (hasAdditions) {
-      for (const [name, definition] of additions) {
-        if (!registry.has(name)) registry.set(name, definition);
-      }
+    const registry: t.LCToolRegistry = new Map(base);
+    for (const [name, definition] of additions) {
+      if (!registry.has(name)) registry.set(name, definition);
     }
     return registry;
   }

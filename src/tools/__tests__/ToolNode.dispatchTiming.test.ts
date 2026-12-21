@@ -29,6 +29,10 @@ import {
   rewriteDispatchedToolCalls,
 } from '../toolDispatch';
 import {
+  applyCallerCapabilityDefinitionOverrides,
+  resolveEffectiveToolDefinition,
+} from '@/tools/CallerCapabilities';
+import {
   LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
   redactLangfuseSpanToolOutputs,
 } from '@/langfuseToolOutputTracing';
@@ -36,7 +40,6 @@ import {
   extractToolDiscoveries,
   hasToolSearchInCurrentTurn,
 } from '@/messages/tools';
-import { applyCallerCapabilityDefinitionOverrides } from '@/tools/CallerCapabilities';
 import { bindableToolNames } from '@/tools/local/resolveLocalExecutionTools';
 import { formatAgentMessages, labelContentByAgent } from '@/messages/format';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
@@ -46,6 +49,7 @@ import { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
 import { PreparedSubagents } from '../preparedSubagents';
 import { AgentContext } from '@/agents/AgentContext';
 import { createToolSearch } from '../ToolSearch';
+import { StandardGraph } from '@/graphs/Graph';
 import * as events from '@/utils/events';
 import { HookRegistry } from '@/hooks';
 import { ToolNode } from '../ToolNode';
@@ -3281,5 +3285,201 @@ describe('call_tool dispatcher', () => {
     });
     const programmaticAfter = getProgrammatic();
     expect(programmaticAfter.toolMap.has('write_file')).toBe(true);
+
+    // Re-enabling a tool that started disabled in liveRegistry (without toolDefinitions) must not leak the initial snapshot.
+    const toggledRegistry: t.LCToolRegistry = new Map([
+      [
+        'write_file',
+        {
+          name: 'write_file',
+          allowed_callers: ['direct', 'code_execution'],
+          disabled: { reason: 'initially off' },
+        },
+      ],
+    ]);
+    const toggledNode = new ToolNode({
+      tools: [],
+      toolRegistry: toggledRegistry,
+      getToolRegistry: () => toggledRegistry,
+      toolExecution: {
+        engine: 'local',
+        local: { includeCodingTools: true, codingToolNames: ['write_file'] },
+      },
+    });
+    toggledRegistry.set('write_file', {
+      name: 'write_file',
+      allowed_callers: ['direct', 'code_execution'],
+    });
+    const toggledProg = (
+      toggledNode as unknown as {
+        getProgrammaticTools: () => t.ProgrammaticCache;
+      }
+    ).getProgrammaticTools();
+    expect(toggledProg.toolMap.has('write_file')).toBe(true);
+  });
+
+  it.each<{
+    label: string;
+    schemaDef?: t.LCTool;
+    registryDef?: t.LCTool;
+    expectedDisabled: t.LCTool['disabled'];
+  }>([
+    {
+      label: 'keeps schemaDef.disabled when registryDef omits disabled',
+      schemaDef: { name: 't', disabled: { reason: 'schema' } },
+      registryDef: { name: 't' },
+      expectedDisabled: { reason: 'schema' },
+    },
+    {
+      label:
+        'clears schemaDef.disabled when registryDef sets disabled: undefined',
+      schemaDef: { name: 't', disabled: { reason: 'schema' } },
+      registryDef: { name: 't', disabled: undefined },
+      expectedDisabled: undefined,
+    },
+    {
+      label: 'overrides schemaDef.disabled when registryDef sets disabled',
+      schemaDef: { name: 't', disabled: { reason: 'schema' } },
+      registryDef: { name: 't', disabled: { reason: 'live' } },
+      expectedDisabled: { reason: 'live' },
+    },
+    {
+      label: 'applies registryDef.disabled when schemaDef is enabled',
+      schemaDef: { name: 't' },
+      registryDef: { name: 't', disabled: {} },
+      expectedDisabled: {},
+    },
+    {
+      label: 'leaves tool enabled when neither sets disabled',
+      schemaDef: { name: 't' },
+      registryDef: { name: 't' },
+      expectedDisabled: undefined,
+    },
+    {
+      label: 'returns registryDef when schemaDef is missing',
+      schemaDef: undefined,
+      registryDef: { name: 't', disabled: { reason: 'only-live' } },
+      expectedDisabled: { reason: 'only-live' },
+    },
+    {
+      label: 'returns schemaDef when registryDef is missing',
+      schemaDef: { name: 't', disabled: { reason: 'only-schema' } },
+      registryDef: undefined,
+      expectedDisabled: { reason: 'only-schema' },
+    },
+  ])(
+    'resolveEffectiveToolDefinition: $label',
+    ({ schemaDef, registryDef, expectedDisabled }) => {
+      expect(
+        resolveEffectiveToolDefinition(schemaDef, registryDef)?.disabled
+      ).toEqual(expectedDisabled);
+    }
+  );
+
+  it('merges schemaDef.disabled with registryDef in provider-owned binding and client delegation', () => {
+    for (const toolDispatch of [false, true]) {
+      const ctxDisabled = AgentContext.fromConfig({
+        agentId: 'test-provider-owned-merge',
+        provider: Providers.GOOGLE,
+        tools: [{ googleSearch: {} }] as unknown as t.GraphTools,
+        toolDefinitions: [{ name: 'googleSearch', disabled: {} }],
+        toolRegistry: new Map([['googleSearch', { name: 'googleSearch' }]]),
+        ...(toolDispatch ? { toolDispatch: true } : {}),
+      });
+      expect(
+        (ctxDisabled.getToolsForBinding() ?? []).some(
+          (entry) => 'googleSearch' in (entry as object)
+        )
+      ).toBe(false);
+
+      const ctxCleared = AgentContext.fromConfig({
+        agentId: 'test-provider-owned-clear',
+        provider: Providers.GOOGLE,
+        tools: [{ googleSearch: {} }] as unknown as t.GraphTools,
+        toolDefinitions: [{ name: 'googleSearch', disabled: {} }],
+        toolRegistry: new Map([
+          ['googleSearch', { name: 'googleSearch', disabled: undefined }],
+        ]),
+        ...(toolDispatch ? { toolDispatch: true } : {}),
+      });
+      expect(
+        (ctxCleared.getToolsForBinding() ?? []).some(
+          (entry) => 'googleSearch' in (entry as object)
+        )
+      ).toBe(true);
+    }
+
+    const ctxCombined = AgentContext.fromConfig({
+      agentId: 'test-google-combined',
+      provider: Providers.GOOGLE,
+      tools: [{ googleSearch: {}, urlContext: {} }] as unknown as t.GraphTools,
+      toolDefinitions: [{ name: 'urlContext', disabled: { reason: 'off' } }],
+      toolRegistry: new Map([
+        ['googleSearch', { name: 'googleSearch', disabled: undefined }],
+      ]),
+      toolDispatch: true,
+    });
+    const combinedBound = ctxCombined.getToolsForBinding() ?? [];
+    expect(
+      combinedBound.some((entry) => 'urlContext' in (entry as object))
+    ).toBe(false);
+    expect(
+      combinedBound.some((entry) => 'googleSearch' in (entry as object))
+    ).toBe(true);
+
+    const ctxDirectProg = AgentContext.fromConfig(
+      {
+        agentId: 'test-direct-programmatic-disable',
+        provider: Providers.ANTHROPIC,
+        tools: [],
+        toolDefinitions: [
+          {
+            name: 'write_file',
+            allowed_callers: ['direct', 'code_execution'],
+            disabled: { reason: 'read-only' },
+          },
+        ],
+        toolRegistry: new Map([
+          [
+            'write_file',
+            {
+              name: 'write_file',
+              allowed_callers: ['direct', 'code_execution'],
+            },
+          ],
+        ]),
+      },
+      undefined,
+      undefined,
+      {
+        engine: 'local',
+        local: { includeCodingTools: true, codingToolNames: ['write_file'] },
+      }
+    );
+    const directProjection = (
+      ctxDirectProg as unknown as {
+        getDirectProgrammaticCapabilityProjection: () => {
+          codeExecutionTools: t.LCTool[];
+        };
+      }
+    ).getDirectProgrammaticCapabilityProjection();
+    expect(
+      directProjection.codeExecutionTools.some((d) => d.name === 'write_file')
+    ).toBe(false);
+
+    const graph = Object.create(StandardGraph.prototype) as unknown as {
+      clientDelegatedToolNames: ReadonlySet<string>;
+      getEffectiveClientDelegatedToolNames: (
+        agentContext: Pick<t.AgentInputs, 'toolDefinitions' | 'toolRegistry'>
+      ) => ReadonlySet<string> | undefined;
+    };
+    graph.clientDelegatedToolNames = new Set(['delegated_tool']);
+    const effective = graph.getEffectiveClientDelegatedToolNames({
+      toolDefinitions: [{ name: 'delegated_tool', disabled: {} }],
+      toolRegistry: new Map([
+        ['delegated_tool', { name: 'delegated_tool', disabled: undefined }],
+      ]),
+    });
+    expect(effective?.has('delegated_tool')).toBe(true);
   });
 });

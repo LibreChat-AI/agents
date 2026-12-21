@@ -42,6 +42,7 @@ import {
   isProgrammaticControlTool,
   mergeCallerCapabilityDefinitions,
   resolveCallerCapabilityProjection,
+  resolveEffectiveToolDefinition,
 } from '@/tools/CallerCapabilities';
 import {
   bindableToolNames,
@@ -1130,7 +1131,10 @@ export class AgentContext {
     }
     const activeCapabilities = this.getCallerCapabilityProjection();
     const executableCapabilities = resolveCallerCapabilityProjection(
-      this.toolRegistry?.values() ?? [],
+      mergeCallerCapabilityDefinitions(
+        this.toolDefinitions,
+        this.toolRegistry?.values()
+      ),
       (toolDef) =>
         implementationNames.has(toolDef.name) &&
         isToolDefinitionActive(toolDef, this.discoveredToolNames)
@@ -1971,13 +1975,19 @@ export class AgentContext {
    * accounting/binding paths from drifting apart, which was the root
    * cause of the original miscount.
    */
-  private getProviderOwnedToolLookupNames(tool: unknown): string[] | undefined {
+  private getEffectiveToolDefinitionByName(name: string): t.LCTool | undefined {
+    const schemaDef = this.toolDefinitions?.find((def) => def.name === name);
+    const registryDef = this.toolRegistry?.get(name);
+    return resolveEffectiveToolDefinition(schemaDef, registryDef);
+  }
+
+  private getProviderOwnedToolDefs(tool: unknown): t.LCTool[] {
     if (tool == null || typeof tool !== 'object') {
-      return undefined;
+      return [];
     }
     const candidate = tool as Record<string, unknown>;
     if (typeof candidate.invoke === 'function') {
-      return undefined;
+      return [];
     }
     if (
       typeof candidate.type === 'string' &&
@@ -1985,12 +1995,19 @@ export class AgentContext {
       candidate.type !== 'function' &&
       candidate.type !== 'custom'
     ) {
-      const lookupNames: string[] = [];
+      const aliases: string[] = [];
       if (typeof candidate.name === 'string' && candidate.name !== '') {
-        lookupNames.push(candidate.name);
+        aliases.push(candidate.name);
       }
-      lookupNames.push(candidate.type);
-      return lookupNames;
+      aliases.push(candidate.type);
+      let schemaDef: t.LCTool | undefined;
+      let registryDef: t.LCTool | undefined;
+      for (const alias of aliases) {
+        schemaDef ??= this.toolDefinitions?.find((def) => def.name === alias);
+        registryDef ??= this.toolRegistry?.get(alias);
+      }
+      const resolved = resolveEffectiveToolDefinition(schemaDef, registryDef);
+      return resolved != null ? [resolved] : [];
     }
     const googleNativeKeys = [
       'googleSearch',
@@ -1999,30 +2016,77 @@ export class AgentContext {
       'urlContext',
       'googleMaps',
     ];
-    const matchedKeys = googleNativeKeys.filter(
-      (key) => key in candidate && candidate[key] != null
-    );
-    return matchedKeys.length > 0 ? matchedKeys : undefined;
-  }
-
-  private getProviderOwnedToolDef(tool: unknown): t.LCTool | undefined {
-    const lookupNames = this.getProviderOwnedToolLookupNames(tool);
-    if (lookupNames == null) {
-      return undefined;
-    }
-    for (const lookupName of lookupNames) {
-      const toolDef =
-        this.toolRegistry?.get(lookupName) ??
-        this.toolDefinitions?.find((def) => def.name === lookupName);
-      if (toolDef != null) {
-        return toolDef;
+    const resolvedDefs: t.LCTool[] = [];
+    for (const key of googleNativeKeys) {
+      if (key in candidate && candidate[key] != null) {
+        const resolved = this.getEffectiveToolDefinitionByName(key);
+        if (resolved != null) {
+          resolvedDefs.push(resolved);
+        }
       }
     }
-    return undefined;
+    return resolvedDefs;
   }
 
   private isDisabledProviderOwnedTool(tool: unknown): boolean {
-    return this.getProviderOwnedToolDef(tool)?.disabled != null;
+    return this.getProviderOwnedToolDefs(tool).some(
+      (def) => def.disabled != null
+    );
+  }
+
+  private stripDisabledProviderOwnedTools(tools: t.GraphTools): t.GraphTools {
+    const googleNativeKeys = [
+      'googleSearch',
+      'googleSearchRetrieval',
+      'codeExecution',
+      'urlContext',
+      'googleMaps',
+    ];
+    let changed = false;
+    const result: unknown[] = [];
+    for (const tool of tools as unknown[]) {
+      if (tool == null || typeof tool !== 'object') {
+        result.push(tool);
+        continue;
+      }
+      const candidate = tool as Record<string, unknown>;
+      if (typeof candidate.invoke === 'function') {
+        result.push(tool);
+        continue;
+      }
+      if (
+        typeof candidate.type === 'string' &&
+        candidate.type !== '' &&
+        candidate.type !== 'function' &&
+        candidate.type !== 'custom'
+      ) {
+        if (this.isDisabledProviderOwnedTool(tool)) {
+          changed = true;
+          continue;
+        }
+        result.push(tool);
+        continue;
+      }
+      const disabledKeys = googleNativeKeys.filter(
+        (key) =>
+          key in candidate &&
+          candidate[key] != null &&
+          this.getEffectiveToolDefinitionByName(key)?.disabled != null
+      );
+      if (disabledKeys.length === 0) {
+        result.push(tool);
+        continue;
+      }
+      changed = true;
+      const remaining: Record<string, unknown> = { ...candidate };
+      for (const key of disabledKeys) {
+        delete remaining[key];
+      }
+      if (Object.keys(remaining).length > 0) {
+        result.push(remaining);
+      }
+    }
+    return changed ? (result as t.GraphTools) : tools;
   }
 
   private getEffectiveInstanceTools(): t.GraphTools | undefined {
@@ -2034,9 +2098,7 @@ export class AgentContext {
       this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
     if ((isEventDriven && this.toolDispatch === false) || !hasFilterSource) {
       return hasFilterSource
-        ? (this.tools.filter(
-          (tool) => !this.isDisabledProviderOwnedTool(tool)
-        ) as t.GraphTools)
+        ? this.stripDisabledProviderOwnedTools(this.tools)
         : this.tools;
     }
     return this.filterToolsForBinding(this.tools);
@@ -2050,9 +2112,7 @@ export class AgentContext {
       this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
     if (this.toolDispatch === false || !hasFilterSource) {
       return hasFilterSource
-        ? (this.graphTools.filter(
-          (tool) => !this.isDisabledProviderOwnedTool(tool)
-        ) as t.GraphTools)
+        ? this.stripDisabledProviderOwnedTools(this.graphTools)
         : this.graphTools;
     }
     return this.filterToolsForBinding(this.graphTools);
@@ -2168,7 +2228,7 @@ export class AgentContext {
     for (const name of Object.keys(rawToolTokenCounts)) {
       if (
         deferredCountedNames.has(name) ||
-        this.toolRegistry?.get(name)?.defer_loading === true
+        this.getEffectiveToolDefinitionByName(name)?.defer_loading === true
       ) {
         deferredToolNames.push(name);
       }
@@ -3164,15 +3224,12 @@ export class AgentContext {
       );
     }
     for (const tool of [...(this.tools ?? []), ...(this.graphTools ?? [])]) {
-      const toolDef = this.getProviderOwnedToolDef(tool);
-      if (
-        toolDef != null &&
-        toolDef.disabled == null &&
-        toolDef.defer_loading === true
-      ) {
-        throw new Error(
-          `Provider-owned tool "${toolDef.name}" cannot use defer_loading when toolDispatch is enabled.`
-        );
+      for (const toolDef of this.getProviderOwnedToolDefs(tool)) {
+        if (toolDef.disabled == null && toolDef.defer_loading === true) {
+          throw new Error(
+            `Provider-owned tool "${toolDef.name}" cannot use defer_loading when toolDispatch is enabled.`
+          );
+        }
       }
     }
   }
@@ -3233,17 +3290,13 @@ export class AgentContext {
 
   /** Filters tool instances and provider-native tool shapes for binding based on registry config */
   private filterToolsForBinding(tools: t.GraphTools): t.GraphTools {
-    return filterBindableTools(tools, (name, tool) => {
-      if (this.isDisabledProviderOwnedTool(tool)) {
-        return false;
-      }
+    const activeTools = this.stripDisabledProviderOwnedTools(tools);
+    return filterBindableTools(activeTools, (name) => {
       if (name == null) {
         return true;
       }
 
-      const toolDef =
-        this.toolRegistry?.get(name) ??
-        this.toolDefinitions?.find((def) => def.name === name);
+      const toolDef = this.getEffectiveToolDefinitionByName(name);
       if (!toolDef) {
         return true;
       }
