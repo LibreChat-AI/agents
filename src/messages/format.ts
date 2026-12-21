@@ -3139,6 +3139,50 @@ function extractSkillName(args: unknown): string | undefined {
   return typeof name === 'string' && name !== '' ? name : undefined;
 }
 
+function resolveDispatchedToolCallPart(
+  toolCall: ToolCallPart & { dispatched?: { name?: unknown; args?: unknown } }
+): { toolName: string | undefined; args: unknown } {
+  if (toolCall.name !== TOOL_DISPATCHER_NAME) {
+    return { toolName: toolCall.name, args: toolCall.args };
+  }
+  const dispatched = toolCall.dispatched;
+  if (
+    typeof dispatched?.name === 'string' &&
+    dispatched.name !== '' &&
+    dispatched.name !== TOOL_DISPATCHER_NAME
+  ) {
+    const dispatchedArgs: unknown = dispatched.args;
+    return {
+      toolName: dispatched.name,
+      args: dispatchedArgs != null ? dispatchedArgs : toolCall.args,
+    };
+  }
+  let parsed: { name?: unknown; arguments?: unknown } | undefined;
+  if (typeof toolCall.args === 'string') {
+    try {
+      parsed = JSON.parse(toolCall.args) as {
+        name?: unknown;
+        arguments?: unknown;
+      };
+    } catch {
+      // Malformed args fall back to the outer name.
+    }
+  } else if (typeof toolCall.args === 'object') {
+    parsed = toolCall.args as { name?: unknown; arguments?: unknown };
+  }
+  if (
+    typeof parsed?.name === 'string' &&
+    parsed.name !== '' &&
+    parsed.name !== TOOL_DISPATCHER_NAME
+  ) {
+    return {
+      toolName: parsed.name,
+      args: parsed.arguments !== undefined ? parsed.arguments : toolCall.args,
+    };
+  }
+  return { toolName: toolCall.name, args: toolCall.args };
+}
+
 function isSdkManagedToolName(name: unknown): name is string {
   return (
     typeof name === 'string' &&
@@ -3448,39 +3492,12 @@ export const formatAgentMessages = (
             continue;
           }
 
-          const dispatchedRecord = (
-            part.tool_call as ToolCallPart & {
-              dispatched?: { name?: unknown; args?: unknown };
-            }
-          ).dispatched;
-          let dispatchedName =
-            part.tool_call.name === TOOL_DISPATCHER_NAME &&
-            typeof dispatchedRecord?.name === 'string' &&
-            dispatchedRecord.name !== '' &&
-            dispatchedRecord.name !== TOOL_DISPATCHER_NAME
-              ? dispatchedRecord.name
-              : undefined;
-          if (
-            dispatchedName == null &&
-            part.tool_call.name === TOOL_DISPATCHER_NAME &&
-            typeof part.tool_call.args === 'string'
-          ) {
-            try {
-              const parsed = JSON.parse(part.tool_call.args) as {
-                name?: unknown;
-              };
-              if (
-                typeof parsed.name === 'string' &&
-                parsed.name !== '' &&
-                parsed.name !== TOOL_DISPATCHER_NAME
-              ) {
-                dispatchedName = parsed.name;
+          const { toolName, args: resolvedArgs } =
+            resolveDispatchedToolCallPart(
+              part.tool_call as ToolCallPart & {
+                dispatched?: { name?: unknown; args?: unknown };
               }
-            } catch {
-              // Malformed args fall back to the outer name.
-            }
-          }
-          const toolName = dispatchedName ?? part.tool_call.name;
+            );
 
           /**
            * If this is a tool_search result with output, extract discovered tool names
@@ -3499,7 +3516,10 @@ export const formatAgentMessages = (
             }
           }
 
-          if (discoveredTools.has(toolName) || isSdkManagedToolName(toolName)) {
+          if (
+            (toolName != null && discoveredTools.has(toolName)) ||
+            isSdkManagedToolName(toolName)
+          ) {
             filteredContent.push(part);
             filteredSourceContentPartIndices.push(partSourceContentIndices);
             if (
@@ -3507,11 +3527,7 @@ export const formatAgentMessages = (
               skills?.size != null &&
               skills.size > 0
             ) {
-              const skillArgs =
-                dispatchedName != null && dispatchedRecord?.args != null
-                  ? dispatchedRecord.args
-                  : part.tool_call.args;
-              const skillName = extractSkillName(skillArgs) ?? '';
+              const skillName = extractSkillName(resolvedArgs) ?? '';
               if (skillName) {
                 (pendingSkillNames ??= new Set()).add(skillName);
               }
@@ -3560,11 +3576,20 @@ export const formatAgentMessages = (
             part == null ||
             typeof part !== 'object' ||
             part.type !== ContentTypes.TOOL_CALL ||
-            part.tool_call?.name !== Constants.SKILL_TOOL
+            part.tool_call == null
           ) {
             continue;
           }
-          const skillName = extractSkillName(part.tool_call.args) ?? '';
+          const { toolName, args: resolvedArgs } =
+            resolveDispatchedToolCallPart(
+              part.tool_call as ToolCallPart & {
+                dispatched?: { name?: unknown; args?: unknown };
+              }
+            );
+          if (toolName !== Constants.SKILL_TOOL) {
+            continue;
+          }
+          const skillName = extractSkillName(resolvedArgs) ?? '';
           if (skillName) {
             (pendingSkillNames ??= new Set()).add(skillName);
           }

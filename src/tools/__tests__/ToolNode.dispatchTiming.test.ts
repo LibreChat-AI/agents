@@ -37,10 +37,10 @@ import {
 } from '@/messages/tools';
 import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
 import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
+import { Constants, ContentTypes, GraphEvents } from '@/common';
 import { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
 import { PreparedSubagents } from '../preparedSubagents';
 import { formatAgentMessages } from '@/messages/format';
-import { Constants, GraphEvents } from '@/common';
 import { createToolSearch } from '../ToolSearch';
 import * as events from '@/utils/events';
 import { HookRegistry } from '@/hooks';
@@ -2260,5 +2260,43 @@ describe('call_tool dispatcher', () => {
     expect(extractToolDiscoveries([aiMsg, toolMsg])).toEqual([
       'code_exec_tool',
     ]);
+  });
+
+  it('restores dispatched skill bodies in formatAgentMessages when no tool filter is supplied', () => {
+    const skills = new Map<string, string>([
+      ['release-notes', 'FOLLOW_RELEASE_TEMPLATE'],
+    ]);
+    const payload: t.TPayload = [
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: ContentTypes.TOOL_CALL,
+            tool_call: {
+              id: 'call_skill_disp',
+              name: 'call_tool',
+              args: JSON.stringify({
+                name: Constants.SKILL_TOOL,
+                arguments: JSON.stringify({ skillName: 'release-notes' }),
+              }),
+              output: 'Skill loaded.',
+            },
+          },
+        ],
+      },
+    ];
+
+    const { messages } = formatAgentMessages(
+      payload,
+      undefined,
+      undefined,
+      skills
+    );
+    const serialized = messages
+      .map((m) =>
+        typeof m.content === 'string' ? m.content : JSON.stringify(m.content)
+      )
+      .join('\n');
+    expect(serialized).toContain('FOLLOW_RELEASE_TEMPLATE');
   });
 });
