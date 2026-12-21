@@ -4,13 +4,6 @@ import { ToolCall } from '@langchain/core/messages/tool';
 import { RunnableLambda } from '@langchain/core/runnables';
 import { AsyncLocalStorageProviderSingleton } from '@langchain/core/singletons';
 import {
-  AIMessage,
-  ToolMessage,
-  HumanMessage,
-  isAIMessage,
-  isBaseMessage,
-} from '@langchain/core/messages';
-import {
   END,
   Send,
   Command,
@@ -20,6 +13,14 @@ import {
   isGraphInterrupt,
   MessagesAnnotation,
 } from '@langchain/langgraph';
+import {
+  AIMessage,
+  ToolMessage,
+  HumanMessage,
+  isAIMessage,
+  isBaseMessage,
+  coerceMessageLikeToMessage,
+} from '@langchain/core/messages';
 import type {
   RunnableConfig,
   RunnableToolLike,
@@ -28,8 +29,8 @@ import type {
   ToolRuntime,
   StructuredToolInterface,
 } from '@langchain/core/tools';
+import type { BaseMessage, BaseMessageLike } from '@langchain/core/messages';
 import type { LangGraphRunnableConfig } from '@langchain/langgraph';
-import type { BaseMessage } from '@langchain/core/messages';
 import type {
   ToolOutputResolveView,
   ToolOutputReferenceState,
@@ -1018,6 +1019,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   >();
   /** Tool registry for filtering (lazy computation of programmatic maps) */
   private toolRegistry?: t.LCToolRegistry;
+  private liveToolRegistry?: t.LCToolRegistry;
   /** Schema-only definitions used when event mode has no runtime registry. */
   private toolDefinitions?: t.LCToolRegistry;
   /** Tool-map entries created or replaced by the local execution resolver. */
@@ -1449,6 +1451,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         ? undefined
         : createToolResultGate(toolResultProtection);
     this.toolUsageCount = new Map<string, number>();
+    this.liveToolRegistry = toolRegistry;
     this.toolRegistry = resolveLocalToolRegistry({
       toolRegistry,
       toolExecution,
@@ -1718,7 +1721,16 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
    */
   private getEffectiveToolDefinition(name: string): t.LCTool | undefined {
     const schemaDef = this.toolDefinitions?.get(name);
-    const registryDef = this.toolRegistry?.get(name);
+    const localDef = this.toolRegistry?.get(name);
+    const liveDef =
+      this.liveToolRegistry != null &&
+      this.liveToolRegistry !== this.toolRegistry
+        ? this.liveToolRegistry.get(name)
+        : undefined;
+    const registryDef =
+      localDef != null && liveDef != null
+        ? { ...localDef, ...liveDef, disabled: liveDef.disabled }
+        : (liveDef ?? localDef);
     if (schemaDef != null && registryDef != null) {
       return {
         ...schemaDef,
@@ -1859,6 +1871,77 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     };
   }
 
+  private normalizeDispatchedToolMessage(
+    output: ToolMessage,
+    dispatcherCalls: ReadonlyDispatcherCallMap
+  ): void {
+    const dispatched = dispatcherCalls.get(output.tool_call_id);
+    if (dispatched == null) {
+      return;
+    }
+    const targetName =
+      output.name != null && output.name !== ''
+        ? output.name
+        : dispatched.targetName;
+    if (targetName !== '' && targetName !== dispatched.name) {
+      output.additional_kwargs = {
+        ...output.additional_kwargs,
+        [DISPATCHED_TOOL_NAME_KEY]: targetName,
+      };
+    }
+    output.name = dispatched.name;
+  }
+
+  private normalizeCommandMessagesPayload(
+    messages: unknown,
+    dispatcherCalls: ReadonlyDispatcherCallMap
+  ): unknown {
+    if (messages == null) {
+      return messages;
+    }
+    const isArray = Array.isArray(messages);
+    const items: unknown[] = isArray ? messages : [messages];
+    let replaced = false;
+    const next: unknown[] = [];
+    for (const entry of items) {
+      if (entry == null) {
+        next.push(entry);
+        continue;
+      }
+      if (ToolMessage.isInstance(entry)) {
+        this.normalizeDispatchedToolMessage(entry, dispatcherCalls);
+        next.push(entry);
+        continue;
+      }
+      if (isCommand(entry)) {
+        this.toModelMessages([entry], dispatcherCalls);
+        next.push(entry);
+        continue;
+      }
+      if (!isBaseMessage(entry)) {
+        try {
+          const coerced = coerceMessageLikeToMessage(entry as BaseMessageLike);
+          if (
+            ToolMessage.isInstance(coerced) &&
+            dispatcherCalls.has(coerced.tool_call_id)
+          ) {
+            this.normalizeDispatchedToolMessage(coerced, dispatcherCalls);
+            replaced = true;
+            next.push(coerced);
+            continue;
+          }
+        } catch {
+          // Leave unrecognized entries untouched for downstream handling.
+        }
+      }
+      next.push(entry);
+    }
+    if (!replaced) {
+      return messages;
+    }
+    return isArray ? next : next[0];
+  }
+
   private toModelMessages(
     outputs: (BaseMessage | Command)[],
     dispatcherCalls?: ReadonlyDispatcherCallMap
@@ -1868,27 +1951,17 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     }
     for (const output of outputs) {
       if (ToolMessage.isInstance(output)) {
-        const dispatched = dispatcherCalls.get(output.tool_call_id);
-        if (dispatched != null) {
-          const targetName =
-            output.name != null && output.name !== ''
-              ? output.name
-              : dispatched.targetName;
-          if (targetName !== '' && targetName !== dispatched.name) {
-            output.additional_kwargs = {
-              ...output.additional_kwargs,
-              [DISPATCHED_TOOL_NAME_KEY]: targetName,
-            };
-          }
-          output.name = dispatched.name;
-        }
+        this.normalizeDispatchedToolMessage(output, dispatcherCalls);
       } else if (isCommand(output)) {
         const update = output.update as Record<string, unknown> | undefined;
-        if (update != null && Array.isArray(update.messages)) {
-          this.toModelMessages(
-            update.messages as (BaseMessage | Command)[],
+        if (update != null && update.messages != null) {
+          const normalized = this.normalizeCommandMessagesPayload(
+            update.messages,
             dispatcherCalls
           );
+          if (normalized !== update.messages) {
+            update.messages = normalized;
+          }
         }
         let gotoTargets: unknown[] = [];
         if (Array.isArray(output.goto)) {
@@ -1903,11 +1976,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             typeof target.args === 'object'
           ) {
             const sendArgs = target.args as Record<string, unknown>;
-            if (Array.isArray(sendArgs.messages)) {
-              this.toModelMessages(
-                sendArgs.messages as (BaseMessage | Command)[],
+            if (sendArgs.messages != null) {
+              const normalized = this.normalizeCommandMessagesPayload(
+                sendArgs.messages,
                 dispatcherCalls
               );
+              if (normalized !== sendArgs.messages) {
+                sendArgs.messages = normalized;
+              }
             }
           }
         }
@@ -1928,15 +2004,34 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     );
   }
 
-  /** The configured registry plus definitions added during this run. */
+  /** The configured registry overlaid with live caller policy, plus definitions added during this run. */
   private getRunToolRegistry(): t.LCToolRegistry | undefined {
     const additions = this.getToolAdditions?.();
-    if (additions == null || additions.size === 0) {
+    const hasAdditions = additions != null && additions.size > 0;
+    const liveRegistry =
+      this.liveToolRegistry != null &&
+      this.liveToolRegistry !== this.toolRegistry
+        ? this.liveToolRegistry
+        : undefined;
+    if (!hasAdditions && liveRegistry == null) {
       return this.toolRegistry;
     }
     const registry: t.LCToolRegistry = new Map(this.toolRegistry);
-    for (const [name, definition] of additions) {
-      if (!registry.has(name)) registry.set(name, definition);
+    if (liveRegistry != null) {
+      for (const [name, liveDef] of liveRegistry) {
+        const localDef = registry.get(name);
+        registry.set(
+          name,
+          localDef == null
+            ? liveDef
+            : { ...localDef, ...liveDef, disabled: liveDef.disabled }
+        );
+      }
+    }
+    if (hasAdditions) {
+      for (const [name, definition] of additions) {
+        if (!registry.has(name)) registry.set(name, definition);
+      }
     }
     return registry;
   }

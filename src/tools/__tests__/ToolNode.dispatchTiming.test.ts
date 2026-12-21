@@ -2614,4 +2614,155 @@ describe('call_tool dispatcher', () => {
     expect(names).toContain('direct_google');
     expect(names).toContain('call_tool');
   });
+
+  it('reads live disabled updates from the owning toolRegistry in local coding mode', async () => {
+    const liveRegistry: t.LCToolRegistry = new Map([
+      ['write_file', { name: 'write_file' }],
+    ]);
+    const node = new ToolNode({
+      tools: [],
+      toolRegistry: liveRegistry,
+      toolExecution: {
+        engine: 'local',
+        local: {
+          includeCodingTools: true,
+          codingToolNames: ['write_file'],
+        },
+      },
+    });
+
+    // Mutate the live registry after ToolNode construction (as an agent turn plan does).
+    liveRegistry.set('write_file', {
+      name: 'write_file',
+      disabled: { reason: 'switched off' },
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_write_disabled',
+              name: 'write_file',
+              args: { path: 'should-not-write.txt', content: 'nope' },
+            },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    expect(result.messages[0]).toMatchObject({
+      name: 'write_file',
+      status: 'error',
+    });
+    expect(String(result.messages[0].content)).toContain('switched off');
+  });
+
+  it('normalizes single ToolMessage and plain tool message-like entries in Command update and Send payloads', async () => {
+    const singleMsgTool = tool(
+      async () =>
+        new Command({
+          update: {
+            messages: new ToolMessage({
+              content: 'single-result',
+              name: 'single_cmd_tool',
+              tool_call_id: 'call_single_msg',
+            }),
+          },
+        }),
+      {
+        name: 'single_cmd_tool',
+        description: 'Returns a Command with a single ToolMessage',
+        schema: z.object({}).passthrough(),
+      }
+    ) as StructuredToolInterface;
+
+    const plainLikeTool = tool(
+      async () =>
+        new Command({
+          goto: [
+            new Send('next_node', {
+              messages: [
+                {
+                  role: 'tool',
+                  name: 'plain_cmd_tool',
+                  tool_call_id: 'call_plain_msg',
+                  content: 'plain-result',
+                },
+              ],
+            }),
+          ],
+          graph: Command.PARENT,
+        }),
+      {
+        name: 'plain_cmd_tool',
+        description:
+          'Returns a Command Send with plain tool message-like objects',
+        schema: z.object({}).passthrough(),
+      }
+    ) as StructuredToolInterface;
+
+    const node = new ToolNode({
+      tools: [singleMsgTool, plainLikeTool],
+      toolDefinitions: new Map([
+        ['single_cmd_tool', { name: 'single_cmd_tool', defer_loading: true }],
+        ['plain_cmd_tool', { name: 'plain_cmd_tool', defer_loading: true }],
+      ]),
+      toolDispatch: true,
+    });
+
+    const singleRes = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_single_msg',
+              name: 'call_tool',
+              args: { name: 'single_cmd_tool', arguments: '{}' },
+            },
+          ],
+        }),
+      ],
+    })) as Command | Command[];
+    const singleCmd = Array.isArray(singleRes) ? singleRes[0] : singleRes;
+    const singleToolMsg = (singleCmd.update as { messages: ToolMessage })
+      .messages;
+    expect(singleToolMsg).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_single_msg',
+      additional_kwargs: expect.objectContaining({
+        [DISPATCHED_TOOL_NAME_KEY]: 'single_cmd_tool',
+      }),
+    });
+
+    const plainRes = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_plain_msg',
+              name: 'call_tool',
+              args: { name: 'plain_cmd_tool', arguments: '{}' },
+            },
+          ],
+        }),
+      ],
+    })) as Command | Command[];
+    const plainCmd = Array.isArray(plainRes) ? plainRes[0] : plainRes;
+    const send = (
+      Array.isArray(plainCmd.goto) ? plainCmd.goto[0] : plainCmd.goto
+    ) as Send;
+    const plainToolMsg = (send.args as { messages: ToolMessage[] }).messages[0];
+    expect(ToolMessage.isInstance(plainToolMsg)).toBe(true);
+    expect(plainToolMsg).toMatchObject({
+      name: 'call_tool',
+      tool_call_id: 'call_plain_msg',
+      additional_kwargs: expect.objectContaining({
+        [DISPATCHED_TOOL_NAME_KEY]: 'plain_cmd_tool',
+      }),
+    });
+  });
 });
