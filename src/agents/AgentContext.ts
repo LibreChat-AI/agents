@@ -1971,24 +1971,25 @@ export class AgentContext {
    * accounting/binding paths from drifting apart, which was the root
    * cause of the original miscount.
    */
-  private isDisabledProviderOwnedTool(tool: unknown): boolean {
+  private isProviderOwnedTool(tool: unknown): boolean {
     if (tool == null || typeof tool !== 'object') {
       return false;
     }
-    const candidate = tool as {
-      invoke?: unknown;
-      type?: unknown;
-      name?: unknown;
-    };
-    const isProviderOwned =
+    const candidate = tool as { invoke?: unknown; type?: unknown };
+    return (
       typeof candidate.invoke !== 'function' &&
       typeof candidate.type === 'string' &&
       candidate.type !== '' &&
       candidate.type !== 'function' &&
-      candidate.type !== 'custom';
-    if (!isProviderOwned) {
-      return false;
+      candidate.type !== 'custom'
+    );
+  }
+
+  private getProviderOwnedToolDef(tool: unknown): t.LCTool | undefined {
+    if (!this.isProviderOwnedTool(tool)) {
+      return undefined;
     }
+    const candidate = tool as { name?: unknown; type?: unknown };
     const lookupNames: string[] = [];
     if (typeof candidate.name === 'string' && candidate.name !== '') {
       lookupNames.push(candidate.name);
@@ -1996,12 +1997,19 @@ export class AgentContext {
     if (typeof candidate.type === 'string' && candidate.type !== '') {
       lookupNames.push(candidate.type);
     }
-    return lookupNames.some((lookupName) => {
+    for (const lookupName of lookupNames) {
       const toolDef =
         this.toolRegistry?.get(lookupName) ??
         this.toolDefinitions?.find((def) => def.name === lookupName);
-      return toolDef?.disabled != null;
-    });
+      if (toolDef != null) {
+        return toolDef;
+      }
+    }
+    return undefined;
+  }
+
+  private isDisabledProviderOwnedTool(tool: unknown): boolean {
+    return this.getProviderOwnedToolDef(tool)?.disabled != null;
   }
 
   private getEffectiveInstanceTools(): t.GraphTools | undefined {
@@ -3141,6 +3149,18 @@ export class AgentContext {
       throw new Error(
         `Tool "${TOOL_DISPATCHER_NAME}" is reserved when toolDispatch is enabled.`
       );
+    }
+    for (const tool of [...(this.tools ?? []), ...(this.graphTools ?? [])]) {
+      const toolDef = this.getProviderOwnedToolDef(tool);
+      if (
+        toolDef != null &&
+        toolDef.disabled == null &&
+        toolDef.defer_loading === true
+      ) {
+        throw new Error(
+          `Provider-owned tool "${toolDef.name}" cannot use defer_loading when toolDispatch is enabled.`
+        );
+      }
     }
   }
 

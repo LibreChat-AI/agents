@@ -2921,4 +2921,25 @@ describe('call_tool dispatcher', () => {
       expect(names).toContain('pinned_client_tool');
     }
   );
+
+  it('rejects deferred provider-owned server tools up front when toolDispatch is enabled', () => {
+    const serverWebSearch = {
+      type: 'web_search_20250305',
+      name: 'web_search',
+    };
+
+    expect(() =>
+      AgentContext.fromConfig({
+        agentId: 'test-deferred-server',
+        provider: Providers.ANTHROPIC,
+        tools: [serverWebSearch] as unknown as t.GraphTools,
+        toolRegistry: new Map([
+          ['web_search', { name: 'web_search', defer_loading: true }],
+        ]),
+        toolDispatch: true,
+      })
+    ).toThrow(
+      /Provider-owned tool "web_search" cannot use defer_loading when toolDispatch is enabled/
+    );
+  });
 });

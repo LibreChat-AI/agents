@@ -127,13 +127,18 @@ function graphToolName(tool: unknown): string | undefined {
  * unmatched `tool_use`. Matched by the gathered ids AND by transfer name
  * (sibling blocks have no collectable id here). String content passes through.
  */
-function resolveDispatchedCallName(toolCall: {
-  name?: string;
-  args?: Record<string, unknown>;
-}): string | undefined {
+function resolveDispatchedCallName(
+  toolCall: {
+    name?: string;
+    args?: Record<string, unknown>;
+  },
+  allowDispatcher = true
+): string | undefined {
   if (
+    allowDispatcher &&
     toolCall.name === TOOL_DISPATCHER_NAME &&
-    typeof toolCall.args?.name === 'string'
+    typeof toolCall.args?.name === 'string' &&
+    typeof toolCall.args.arguments === 'string'
   ) {
     return toolCall.args.name;
   }
@@ -1185,6 +1190,22 @@ export class MultiAgentGraph extends StandardGraph {
      */
     const activeTransferToolCallIds = new Set<string>();
     let activeToolMessageStartIndex = messages.length;
+    const contexts = this.agentContexts as
+      | Map<string, { toolDispatch?: unknown }>
+      | undefined;
+    const hasDispatchedToolMessage = messages.some(
+      (msg) =>
+        msg.getType() === 'tool' &&
+        (msg as ToolMessage).name === TOOL_DISPATCHER_NAME &&
+        typeof (msg as ToolMessage).additional_kwargs[
+          DISPATCHED_TOOL_NAME_KEY
+        ] === 'string'
+    );
+    const allowDispatcher =
+      hasDispatchedToolMessage ||
+      contexts == null ||
+      contexts.size === 0 ||
+      Array.from(contexts.values()).some((ctx) => ctx.toolDispatch !== false);
     for (let i = messages.length - 1; i >= 0; i--) {
       const msg = messages[i];
       if (msg.getType() === 'tool') continue;
@@ -1192,7 +1213,7 @@ export class MultiAgentGraph extends StandardGraph {
       if (msg.getType() === 'ai') {
         const aiMsg = msg as AIMessage | AIMessageChunk;
         for (const toolCall of aiMsg.tool_calls ?? []) {
-          const callName = resolveDispatchedCallName(toolCall);
+          const callName = resolveDispatchedCallName(toolCall, allowDispatcher);
           if (toolCall.id != null && isTransferToolName(callName)) {
             activeTransferToolCallIds.add(toolCall.id);
           }
@@ -1313,7 +1334,7 @@ export class MultiAgentGraph extends StandardGraph {
       } else if (msg.getType() === 'ai') {
         const aiMsg = msg as AIMessage | AIMessageChunk;
         for (const toolCall of aiMsg.tool_calls ?? []) {
-          const callName = resolveDispatchedCallName(toolCall);
+          const callName = resolveDispatchedCallName(toolCall, allowDispatcher);
           if (toolCall.id != null && isTransferToolName(callName)) {
             transferToolCallIds.add(toolCall.id);
           }
