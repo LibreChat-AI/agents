@@ -1,16 +1,19 @@
+import { HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
+import type { TPayload } from '@/types';
 import {
   sliceResponsesToolRound,
   alignProviderItemsWithCall,
   OPENAI_RESPONSES_ORIGIN_KEY,
   createResponsesOutputGate,
 } from './responsesToolRounds';
-import { HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
-import type { TPayload } from '@/types';
-import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
-import { annotateMessagesForLLM, ToolOutputReferenceRegistry } from '@/tools/toolOutputReferences';
-import { formatAgentMessages } from './format';
-import { createContentAggregator } from '@/stream';
+import {
+  annotateMessagesForLLM,
+  ToolOutputReferenceRegistry,
+} from '@/tools/toolOutputReferences';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
+import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
+import { createContentAggregator } from '@/stream';
+import { formatAgentMessages } from './format';
 
 describe('formatAgentMessages tool output reference labels', () => {
   it('restores the stored key and unresolved refs, labelled as live', () => {
@@ -81,6 +84,44 @@ describe('formatAgentMessages tool output reference labels', () => {
     expect(call?.args).toEqual({ command: 'gzip < {{tool2turn0}}' });
     expect(call).not.toHaveProperty('resolved_args');
     expect(JSON.stringify(messages)).not.toContain('x'.repeat(100));
+  });
+
+  it('strips display-only dispatched metadata including dispatched.resolved_args on history replay', () => {
+    const payload: TPayload = [
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: ContentTypes.TOOL_CALL,
+            tool_call: {
+              id: 'c_disp',
+              name: 'call_tool',
+              args: '{"name":"bash_tool","arguments":"{\\"command\\":\\"echo {{tool0turn0}}\\"}"}',
+              dispatched: {
+                name: 'bash_tool',
+                args: '{"command":"echo {{tool0turn0}}"}',
+                resolved_args: '{"command":"echo SECRET_EXPANDED_OUTPUT"}',
+              },
+              output: 'done',
+            } as unknown as NonNullable<
+              Extract<
+                NonNullable<TPayload[number]['content']>[number],
+                { type: typeof ContentTypes.TOOL_CALL }
+              >['tool_call']
+            >,
+          },
+        ],
+      },
+    ];
+
+    const { messages } = formatAgentMessages(payload);
+    const call = (messages.find((m) => m instanceof AIMessage) as AIMessage)
+      .tool_calls?.[0];
+
+    expect(call?.name).toBe('call_tool');
+    expect(call).not.toHaveProperty('dispatched');
+    expect(JSON.stringify(messages)).not.toContain('SECRET_EXPANDED_OUTPUT');
   });
 
   it('keeps the labels the content aggregator stored with the result', () => {
@@ -519,36 +560,39 @@ describe('formatAgentMessages with tools parameter', () => {
     ['subagent', Constants.SUBAGENT],
     ['handoff', `${Constants.LC_TRANSFER_TO_}researcher`],
     ['conditional handoff', 'conditional_transfer'],
-  ])('preserves an SDK-managed %s call as structured history', (_, toolName) => {
-    const payload: TPayload = [
-      { role: 'user', content: 'Delegate this task' },
-      {
-        role: 'assistant',
-        content: [
-          {
-            type: ContentTypes.TOOL_CALL,
-            tool_call: {
-              id: 'managed_1',
-              name: toolName,
-              args: '{}',
-              output: 'completed',
+  ])(
+    'preserves an SDK-managed %s call as structured history',
+    (_, toolName) => {
+      const payload: TPayload = [
+        { role: 'user', content: 'Delegate this task' },
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: ContentTypes.TOOL_CALL,
+              tool_call: {
+                id: 'managed_1',
+                name: toolName,
+                args: '{}',
+                output: 'completed',
+              },
             },
-          },
-        ],
-      },
-    ];
+          ],
+        },
+      ];
 
-    const result = formatAgentMessages(payload, undefined, new Set());
+      const result = formatAgentMessages(payload, undefined, new Set());
 
-    expect(result.messages).toHaveLength(3);
-    expect((result.messages[1] as AIMessage).tool_calls).toEqual([
-      expect.objectContaining({ id: 'managed_1', name: toolName }),
-    ]);
-    expect(result.messages[1].content).not.toContain(`Tool: ${toolName}`);
-    expect(result.messages[2]).toBeInstanceOf(ToolMessage);
-    expect((result.messages[2] as ToolMessage).name).toBe(toolName);
-    expect(result.messages[2].content).toBe('completed');
-  });
+      expect(result.messages).toHaveLength(3);
+      expect((result.messages[1] as AIMessage).tool_calls).toEqual([
+        expect.objectContaining({ id: 'managed_1', name: toolName }),
+      ]);
+      expect(result.messages[1].content).not.toContain(`Tool: ${toolName}`);
+      expect(result.messages[2]).toBeInstanceOf(ToolMessage);
+      expect((result.messages[2] as ToolMessage).name).toBe(toolName);
+      expect(result.messages[2].content).toBe('completed');
+    }
+  );
 
   it('should handle complex sequences with multiple tool calls', () => {
     const payload: TPayload = [
@@ -872,15 +916,23 @@ describe('formatAgentMessages with tools parameter', () => {
         },
       ];
 
-      const anthropic = formatAgentMessages(payload, undefined, undefined, undefined, {
-        provider: Providers.ANTHROPIC,
-      }).messages.filter((m) => m instanceof AIMessage) as AIMessage[];
+      const anthropic = formatAgentMessages(
+        payload,
+        undefined,
+        undefined,
+        undefined,
+        {
+          provider: Providers.ANTHROPIC,
+        }
+      ).messages.filter((m) => m instanceof AIMessage) as AIMessage[];
       const generic = formatAgentMessages(payload).messages.filter(
         (m) => m instanceof AIMessage
       ) as AIMessage[];
 
       expect(anthropic).toHaveLength(1);
-      expect(JSON.stringify(anthropic[0].content)).toMatch(/Looking\..*Checking\./);
+      expect(JSON.stringify(anthropic[0].content)).toMatch(
+        /Looking\..*Checking\./
+      );
       expect(anthropic[0].tool_calls?.map((c) => c.id)).toEqual(['a', 'b']);
       expect(generic).toHaveLength(1);
       expect(generic[0].content).toBe('Looking.\nChecking.');
@@ -1116,9 +1168,9 @@ describe('formatAgentMessages with tools parameter', () => {
         options.at ?? now
       )(message);
     const outputIds = (message: AIMessage): unknown =>
-      (message.response_metadata.output as Array<{ id: string }> | undefined)?.map(
-        (item) => item.id
-      );
+      (
+        message.response_metadata.output as Array<{ id: string }> | undefined
+      )?.map((item) => item.id);
 
     it('keeps the output for its origin and drops it for another origin or under ZDR', () => {
       const own = toolRound(now);
@@ -1140,9 +1192,11 @@ describe('formatAgentMessages with tools parameter', () => {
     it('drops reasoning references older than 29 days and keeps encrypted ones', () => {
       const limit = 29 * 24 * 60 * 60;
 
-      expect(outputIds(gate(toolRound(1_000), { at: 1_000 + limit }))).toEqual(
-        ['rs_ref', 'rs_enc', 'fc_1']
-      );
+      expect(outputIds(gate(toolRound(1_000), { at: 1_000 + limit }))).toEqual([
+        'rs_ref',
+        'rs_enc',
+        'fc_1',
+      ]);
       expect(
         outputIds(gate(toolRound(1_000), { at: 1_000 + limit + 1 }))
       ).toEqual(['rs_enc', 'fc_1']);
