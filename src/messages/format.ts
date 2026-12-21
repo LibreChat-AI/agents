@@ -2139,12 +2139,20 @@ function formatAssistantMessage(
         } = part.tool_call as ToolCallPart & {
           dispatched?: { name?: unknown };
         };
+        const { toolName: resolvedDispatchedName } =
+          resolveDispatchedToolCallPart({
+            ..._tool_call,
+            args: _args,
+            dispatched,
+          } as ToolCallPart & {
+            dispatched?: { name?: unknown; args?: unknown };
+          });
         const dispatchedToolName =
           _tool_call.name === TOOL_DISPATCHER_NAME &&
-          typeof dispatched?.name === 'string' &&
-          dispatched.name !== '' &&
-          dispatched.name !== TOOL_DISPATCHER_NAME
-            ? dispatched.name
+          resolvedDispatchedName != null &&
+          resolvedDispatchedName !== '' &&
+          resolvedDispatchedName !== TOOL_DISPATCHER_NAME
+            ? resolvedDispatchedName
             : undefined;
 
         // Skip invalid tool calls that have no name AND no output

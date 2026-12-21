@@ -45,6 +45,7 @@ import {
 } from '@/tools/CallerCapabilities';
 import {
   bindableToolNames,
+  filterBindableTools,
   isProgrammaticRunnerAutoBound,
   isProgrammaticRunnerResolvedDirectly,
   filterToolsByLocalAllowlist,
@@ -3156,16 +3157,16 @@ export class AgentContext {
     return allTools;
   }
 
-  /** Filters tool instances for binding based on registry config */
+  /** Filters tool instances and provider-native tool shapes for binding based on registry config */
   private filterToolsForBinding(tools: t.GraphTools): t.GraphTools {
-    return tools.filter((tool) => {
-      if (!('name' in tool)) {
+    return filterBindableTools(tools, (name) => {
+      if (name == null) {
         return true;
       }
 
       const toolDef =
-        this.toolRegistry?.get(tool.name) ??
-        this.toolDefinitions?.find((def) => def.name === tool.name);
+        this.toolRegistry?.get(name) ??
+        this.toolDefinitions?.find((def) => def.name === name);
       if (!toolDef) {
         return true;
       }

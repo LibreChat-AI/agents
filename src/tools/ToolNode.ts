@@ -1788,17 +1788,37 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     });
   }
 
+  private buildRefusedDispatchedMetadata(
+    toolName: string,
+    args: Record<string, unknown>
+  ): { name: string; args: string } | undefined {
+    if (this.toolDispatch === false || toolName !== TOOL_DISPATCHER_NAME) {
+      return undefined;
+    }
+    const target = (args as { name?: unknown }).name;
+    if (
+      typeof target !== 'string' ||
+      target === '' ||
+      target === TOOL_DISPATCHER_NAME
+    ) {
+      return undefined;
+    }
+    const rawTargetArgs = (args as { arguments?: unknown }).arguments;
+    const serializedArgs =
+      typeof rawTargetArgs === 'string'
+        ? truncateToolResultContent(rawTargetArgs, this.maxToolResultChars)
+        : serializeToolContentBounded(
+          rawTargetArgs ?? {},
+          this.maxToolResultChars
+        );
+    return { name: target, args: serializedArgs };
+  }
+
   private createRefusedToolMessage(call: ToolCall, error: string): ToolMessage {
-    const target =
-      this.toolDispatch !== false && call.name === TOOL_DISPATCHER_NAME
-        ? (call.args as { name?: unknown }).name
-        : undefined;
-    const dispatchedTarget =
-      typeof target === 'string' &&
-      target !== '' &&
-      target !== TOOL_DISPATCHER_NAME
-        ? target
-        : undefined;
+    const dispatchedTarget = this.buildRefusedDispatchedMetadata(
+      call.name,
+      call.args
+    )?.name;
     return new ToolMessage({
       status: 'error',
       content: formatToolErrorContent(error, this.maxToolResultChars),
@@ -5864,6 +5884,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       );
     }
 
+    const fallbackDispatched =
+      dispatcherCalls?.get(toolCallId) == null
+        ? this.buildRefusedDispatchedMetadata(toolName, args)
+        : undefined;
+
     const dispatched = await safeDispatchCustomEvent(
       GraphEvents.ON_RUN_STEP_COMPLETED,
       {
@@ -5880,6 +5905,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               output,
               progress: 1,
               ...(outcome != null && { outcome }),
+              ...(fallbackDispatched != null && {
+                dispatched: fallbackDispatched,
+              }),
             } as t.ProcessedToolCall,
             dispatcherCalls
           ),

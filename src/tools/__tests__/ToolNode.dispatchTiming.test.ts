@@ -36,6 +36,7 @@ import {
   extractToolDiscoveries,
   hasToolSearchInCurrentTurn,
 } from '@/messages/tools';
+import { bindableToolNames } from '@/tools/local/resolveLocalExecutionTools';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
 import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
 import { captureGeminiReplayParts } from '@/llm/google/utils/signatures';
@@ -2510,5 +2511,107 @@ describe('call_tool dispatcher', () => {
     expect(names).toContain('call_tool');
     expect(names).not.toContain('deferred_native');
     expect(names).not.toContain('deferred_graph');
+  });
+
+  it('persists dispatched target metadata on refused completions and recovers it during formatAgentMessages replay', async () => {
+    const completions: t.ProcessedToolCall[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completions.push(
+            (data as { result: t.ToolCompleteEvent }).result.tool_call
+          );
+        }
+      });
+
+    const node = new ToolNode({
+      tools: [makeTool('secret_lookup')],
+      toolDefinitions: new Map([
+        [
+          'secret_lookup',
+          {
+            name: 'secret_lookup',
+            defer_loading: true,
+            disabled: { reason: 'PRIVATE_REPLAY_REASON' },
+          },
+        ],
+      ]),
+      toolDispatch: true,
+      toolCallStepIds: new Map([['call_refused_replay', 'step_refused']]),
+    });
+
+    await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_refused_replay',
+              name: 'call_tool',
+              args: { name: 'secret_lookup', arguments: '{}' },
+            },
+          ],
+        }),
+      ],
+    });
+
+    expect(completions[0]).toMatchObject({
+      name: 'call_tool',
+      dispatched: { name: 'secret_lookup', args: '{}' },
+    });
+
+    const { messages } = formatAgentMessages([
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: ContentTypes.TOOL_CALL,
+            tool_call: completions[0],
+          },
+        ],
+      },
+    ]);
+    const toolMsg = messages.find((m) => ToolMessage.isInstance(m));
+    expect(toolMsg).toMatchObject({
+      name: 'call_tool',
+      additional_kwargs: expect.objectContaining({
+        [DISPATCHED_TOOL_NAME_KEY]: 'secret_lookup',
+      }),
+    });
+  });
+
+  it('filters deferred tools inside OpenAI function wrappers and grouped Google functionDeclarations under toolDispatch', () => {
+    const deferredOai = {
+      type: 'function',
+      function: {
+        name: 'deferred_oai',
+        description: 'Deferred OAI tool',
+        parameters: { type: 'object', properties: {} },
+      },
+    };
+    const googleGroup = {
+      functionDeclarations: [
+        { name: 'deferred_google', description: 'Deferred Google tool' },
+        { name: 'direct_google', description: 'Direct Google tool' },
+      ],
+    };
+    const ctx = AgentContext.fromConfig({
+      agentId: 'test-native-shapes',
+      provider: Providers.ANTHROPIC,
+      tools: [deferredOai, googleGroup] as unknown as t.GraphTools,
+      toolDefinitions: [
+        { name: 'deferred_oai', defer_loading: true },
+        { name: 'deferred_google', defer_loading: true },
+        { name: 'direct_google' },
+      ],
+      toolDispatch: { canDispatch: () => false },
+    });
+
+    const names = (ctx.getToolsForBinding() ?? []).flatMap(bindableToolNames);
+    expect(names).not.toContain('deferred_oai');
+    expect(names).not.toContain('deferred_google');
+    expect(names).toContain('direct_google');
+    expect(names).toContain('call_tool');
   });
 });
