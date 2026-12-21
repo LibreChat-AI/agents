@@ -2299,4 +2299,35 @@ describe('call_tool dispatcher', () => {
       .join('\n');
     expect(serialized).toContain('FOLLOW_RELEASE_TEMPLATE');
   });
+
+  it('preserves an ordinary host tool named call_tool when filtering history in formatAgentMessages', () => {
+    const payload: t.TPayload = [
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: ContentTypes.TOOL_CALL,
+            tool_call: {
+              id: 'call_host_ordinary',
+              name: 'call_tool',
+              args: JSON.stringify({ name: 'echo' }),
+              output: 'ECHO_OUTPUT',
+            },
+          },
+        ],
+      },
+    ];
+
+    const { messages } = formatAgentMessages(
+      payload,
+      undefined,
+      new Set(['call_tool'])
+    );
+    const toolMsgs = messages.filter((m) => ToolMessage.isInstance(m));
+    expect(toolMsgs).toHaveLength(1);
+    expect(toolMsgs[0]).toMatchObject({
+      name: 'call_tool',
+      content: 'ECHO_OUTPUT',
+    });
+  });
 });

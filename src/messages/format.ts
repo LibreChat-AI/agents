@@ -3141,9 +3141,17 @@ function extractSkillName(args: unknown): string | undefined {
 
 function resolveDispatchedToolCallPart(
   toolCall: ToolCallPart & { dispatched?: { name?: unknown; args?: unknown } }
-): { toolName: string | undefined; args: unknown } {
+): {
+  toolName: string | undefined;
+  args: unknown;
+  hasDispatchedMeta: boolean;
+} {
   if (toolCall.name !== TOOL_DISPATCHER_NAME) {
-    return { toolName: toolCall.name, args: toolCall.args };
+    return {
+      toolName: toolCall.name,
+      args: toolCall.args,
+      hasDispatchedMeta: false,
+    };
   }
   const dispatched = toolCall.dispatched;
   if (
@@ -3155,6 +3163,7 @@ function resolveDispatchedToolCallPart(
     return {
       toolName: dispatched.name,
       args: dispatchedArgs != null ? dispatchedArgs : toolCall.args,
+      hasDispatchedMeta: true,
     };
   }
   let parsed: { name?: unknown; arguments?: unknown } | undefined;
@@ -3173,14 +3182,20 @@ function resolveDispatchedToolCallPart(
   if (
     typeof parsed?.name === 'string' &&
     parsed.name !== '' &&
-    parsed.name !== TOOL_DISPATCHER_NAME
+    parsed.name !== TOOL_DISPATCHER_NAME &&
+    typeof parsed.arguments === 'string'
   ) {
     return {
       toolName: parsed.name,
-      args: parsed.arguments !== undefined ? parsed.arguments : toolCall.args,
+      args: parsed.arguments,
+      hasDispatchedMeta: false,
     };
   }
-  return { toolName: toolCall.name, args: toolCall.args };
+  return {
+    toolName: toolCall.name,
+    args: toolCall.args,
+    hasDispatchedMeta: false,
+  };
 }
 
 function isSdkManagedToolName(name: unknown): name is string {
@@ -3492,12 +3507,15 @@ export const formatAgentMessages = (
             continue;
           }
 
-          const { toolName, args: resolvedArgs } =
-            resolveDispatchedToolCallPart(
-              part.tool_call as ToolCallPart & {
-                dispatched?: { name?: unknown; args?: unknown };
-              }
-            );
+          const {
+            toolName,
+            args: resolvedArgs,
+            hasDispatchedMeta,
+          } = resolveDispatchedToolCallPart(
+            part.tool_call as ToolCallPart & {
+              dispatched?: { name?: unknown; args?: unknown };
+            }
+          );
 
           /**
            * If this is a tool_search result with output, extract discovered tool names
@@ -3516,10 +3534,14 @@ export const formatAgentMessages = (
             }
           }
 
-          if (
+          const outerName = part.tool_call.name;
+          const isAllowed =
             (toolName != null && discoveredTools.has(toolName)) ||
-            isSdkManagedToolName(toolName)
-          ) {
+            (!hasDispatchedMeta &&
+              outerName != null &&
+              discoveredTools.has(outerName)) ||
+            isSdkManagedToolName(toolName);
+          if (isAllowed) {
             filteredContent.push(part);
             filteredSourceContentPartIndices.push(partSourceContentIndices);
             if (
