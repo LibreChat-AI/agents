@@ -3074,4 +3074,72 @@ describe('call_tool dispatcher', () => {
       }),
     });
   });
+
+  it('retains ordinary host call_tool history beside a real handoff in a mixed dispatcher MultiAgentGraph', () => {
+    const graph = Object.create(MultiAgentGraph.prototype) as unknown as {
+      agentContexts: Map<string, { name: string; toolDispatch?: unknown }>;
+      handoffPromptLabels: Map<string, string>;
+      processHandoffReception: (
+        messages: Array<AIMessage | ToolMessage>,
+        agentId: string
+      ) => { filteredMessages: Array<AIMessage | ToolMessage> } | null;
+    };
+    graph.agentContexts = new Map([
+      ['dispatcher_agent', { name: 'Dispatcher', toolDispatch: true }],
+      ['plain_agent', { name: 'Plain', toolDispatch: false }],
+      ['worker', { name: 'Worker', toolDispatch: false }],
+    ]);
+    graph.handoffPromptLabels = new Map();
+
+    const ordinaryAi = new AIMessage({
+      content: [
+        {
+          type: 'tool_use',
+          id: 'call_ordinary_host',
+          name: 'call_tool',
+          input: {
+            name: `${Constants.LC_TRANSFER_TO_}worker`,
+            arguments: '{}',
+          },
+        },
+      ],
+      tool_calls: [
+        {
+          id: 'call_ordinary_host',
+          name: 'call_tool',
+          args: { name: `${Constants.LC_TRANSFER_TO_}worker`, arguments: '{}' },
+        },
+      ],
+    });
+    const ordinaryTool = new ToolMessage({
+      name: 'call_tool',
+      tool_call_id: 'call_ordinary_host',
+      content: 'ordinary host result',
+    });
+    const realTransferAi = new AIMessage({
+      content: '',
+      tool_calls: [
+        {
+          id: 'call_real_xfer',
+          name: `${Constants.LC_TRANSFER_TO_}worker`,
+          args: {},
+        },
+      ],
+    });
+    const realTransferTool = new ToolMessage({
+      name: `${Constants.LC_TRANSFER_TO_}worker`,
+      tool_call_id: 'call_real_xfer',
+      content: 'Transferred.',
+    });
+
+    const reception = graph.processHandoffReception(
+      [ordinaryAi, ordinaryTool, realTransferAi, realTransferTool],
+      'worker'
+    );
+    expect(reception).not.toBeNull();
+    const retainedToolIds = reception!.filteredMessages
+      .filter((m): m is ToolMessage => ToolMessage.isInstance(m))
+      .map((m) => m.tool_call_id);
+    expect(retainedToolIds).toEqual(['call_ordinary_host']);
+  });
 });

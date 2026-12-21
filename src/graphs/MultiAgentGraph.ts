@@ -161,7 +161,7 @@ function resolveDispatchedToolMessageName(
 function filterTransferToolUseBlocks(
   content: AIMessage['content'],
   transferToolCallIds: ReadonlySet<string>,
-  allowDispatcher = true
+  isDispatchedCall: (id: string | undefined) => boolean = () => true
 ): {
   content: AIMessage['content'];
   retainedContentPartIndices?: readonly number[];
@@ -184,7 +184,7 @@ function filterTransferToolUseBlocks(
       };
       const resolvedName = resolveDispatchedCallName(
         { name: toolUse.name, args: toolUse.input },
-        allowDispatcher
+        isDispatchedCall(toolUse.id)
       );
       if (
         (toolUse.id != null && transferToolCallIds.has(toolUse.id)) ||
@@ -1193,19 +1193,33 @@ export class MultiAgentGraph extends StandardGraph {
     const contexts = this.agentContexts as
       | Map<string, { toolDispatch?: unknown }>
       | undefined;
-    const hasDispatchedToolMessage = messages.some(
-      (msg) =>
-        msg.getType() === 'tool' &&
-        (msg as ToolMessage).name === TOOL_DISPATCHER_NAME &&
-        typeof (msg as ToolMessage).additional_kwargs[
-          DISPATCHED_TOOL_NAME_KEY
-        ] === 'string'
+    const toolMessagesById = new Map<string, ToolMessage>();
+    for (const msg of messages) {
+      if (msg.getType() === 'tool') {
+        const tm = msg as ToolMessage;
+        toolMessagesById.set(tm.tool_call_id, tm);
+      }
+    }
+    const isDispatchedToolMessage = (tm: ToolMessage): boolean =>
+      tm.name === TOOL_DISPATCHER_NAME &&
+      typeof tm.additional_kwargs[DISPATCHED_TOOL_NAME_KEY] === 'string';
+    const hasDispatchedToolMessage = Array.from(toolMessagesById.values()).some(
+      isDispatchedToolMessage
     );
-    const allowDispatcher =
+    const allowDispatcherFallback =
       hasDispatchedToolMessage ||
       contexts == null ||
       contexts.size === 0 ||
       Array.from(contexts.values()).some((ctx) => ctx.toolDispatch !== false);
+    const isDispatchedCallForId = (
+      id: string | undefined,
+      fallback: boolean
+    ): boolean => {
+      if (id != null && toolMessagesById.has(id)) {
+        return isDispatchedToolMessage(toolMessagesById.get(id)!);
+      }
+      return fallback;
+    };
     for (let i = messages.length - 1; i >= 0; i--) {
       const msg = messages[i];
       if (msg.getType() === 'tool') continue;
@@ -1213,7 +1227,10 @@ export class MultiAgentGraph extends StandardGraph {
       if (msg.getType() === 'ai') {
         const aiMsg = msg as AIMessage | AIMessageChunk;
         for (const toolCall of aiMsg.tool_calls ?? []) {
-          const callName = resolveDispatchedCallName(toolCall, allowDispatcher);
+          const callName = resolveDispatchedCallName(
+            toolCall,
+            isDispatchedCallForId(toolCall.id, allowDispatcherFallback)
+          );
           if (toolCall.id != null && isTransferToolName(callName)) {
             activeTransferToolCallIds.add(toolCall.id);
           }
@@ -1323,6 +1340,9 @@ export class MultiAgentGraph extends StandardGraph {
      * For parallel handoffs, we filter ALL transfer messages (not just ours)
      * to give the receiving agent a clean context without handoff noise.
      */
+    const handoffUsedDispatcher = isDispatchedToolMessage(toolMessage);
+    const isTransferDispatchedCall = (id: string | undefined): boolean =>
+      isDispatchedCallForId(id, handoffUsedDispatcher);
     const transferToolCallIds = new Set<string>([toolCallId]);
     for (const msg of messages) {
       if (msg.getType() === 'tool') {
@@ -1334,7 +1354,10 @@ export class MultiAgentGraph extends StandardGraph {
       } else if (msg.getType() === 'ai') {
         const aiMsg = msg as AIMessage | AIMessageChunk;
         for (const toolCall of aiMsg.tool_calls ?? []) {
-          const callName = resolveDispatchedCallName(toolCall, allowDispatcher);
+          const callName = resolveDispatchedCallName(
+            toolCall,
+            isTransferDispatchedCall(toolCall.id)
+          );
           if (toolCall.id != null && isTransferToolName(callName)) {
             transferToolCallIds.add(toolCall.id);
           }
@@ -1390,7 +1413,7 @@ export class MultiAgentGraph extends StandardGraph {
               const filteredContent = filterTransferToolUseBlocks(
                 aiMsg.content,
                 transferToolCallIds,
-                allowDispatcher
+                isTransferDispatchedCall
               );
               const filteredAiMsg = copyFilteredAIMessageProvenance(
                 aiMsg,
