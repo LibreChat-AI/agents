@@ -1,7 +1,10 @@
 import { concat } from '@langchain/core/utils/stream';
 import { AIMessageChunk } from '@langchain/core/messages';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
-import { ensureConfig, getCallbackManagerForConfig } from '@langchain/core/runnables';
+import {
+  ensureConfig,
+  getCallbackManagerForConfig,
+} from '@langchain/core/runnables';
 import type { Serialized } from '@langchain/core/load/serializable';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { ChatGeneration } from '@langchain/core/outputs';
@@ -222,7 +225,10 @@ async function dispatchBatchEvent(
     attempt.check();
   } catch (error) {
     attempt.check();
-    if (error instanceof StreamLimitExceededError || error instanceof PreparedSubagentError) {
+    if (
+      error instanceof StreamLimitExceededError ||
+      error instanceof PreparedSubagentError
+    ) {
       throw error;
     }
     const failure = new ProviderTextProtectionError('unavailable');
@@ -243,7 +249,8 @@ function withBatchCloseDeadline(
         async return(): Promise<IteratorResult<AIMessageChunk>> {
           // LangChain's iterator close can wait on an in-flight native callback.
           const closing = iterator.return?.();
-          if (closing != null) await attempt.wait(closing, false).catch(() => {});
+          if (closing != null)
+            await attempt.wait(closing, false).catch(() => {});
           return { done: true, value: undefined };
         },
       };
@@ -251,15 +258,29 @@ function withBatchCloseDeadline(
   };
 }
 
-function captureBatchStart(context: InvokeContext | undefined): {
-  callback: BaseCallbackHandler;
-  dispatch: (attempt: ProviderTextAttempt) => Promise<void>;
-} | undefined {
-  const handler = context?.handlerRegistry?.getHandler(GraphEvents.CHAT_MODEL_START);
+function captureBatchStart(context: InvokeContext | undefined):
+  | {
+      callback: BaseCallbackHandler;
+      dispatch: (attempt: ProviderTextAttempt) => Promise<void>;
+    }
+  | undefined {
+  const handler = context?.handlerRegistry?.getHandler(
+    GraphEvents.CHAT_MODEL_START
+  );
   if (handler == null) return;
-  let start: { messages: BaseMessage[][]; metadata?: Record<string, unknown> } | undefined;
+  let start:
+    | { messages: BaseMessage[][]; metadata?: Record<string, unknown> }
+    | undefined;
   const callback = BaseCallbackHandler.fromMethods({
-    handleChatModelStart(_llm, messages, _runId, _parentId, _extra, _tags, metadata): void {
+    handleChatModelStart(
+      _llm,
+      messages,
+      _runId,
+      _parentId,
+      _extra,
+      _tags,
+      metadata
+    ): void {
       start = { messages, metadata };
     },
   });
@@ -271,9 +292,14 @@ function captureBatchStart(context: InvokeContext | undefined): {
       const event = start;
       start = undefined;
       if (event == null) throw new ProviderTextProtectionError('incompatible');
-      return dispatchBatchEvent(attempt, () => handler.handle(
-        GraphEvents.CHAT_MODEL_START, { input: { messages: event.messages } }, event.metadata, context
-      ));
+      return dispatchBatchEvent(attempt, () =>
+        handler.handle(
+          GraphEvents.CHAT_MODEL_START,
+          { input: { messages: event.messages } },
+          event.metadata,
+          context
+        )
+      );
     },
   };
 }
@@ -570,7 +596,11 @@ async function endSealedModelRun(
   synthesizeSealedUsage(context, chunk, prompt, metadata);
   if (llmRunId != null) {
     try {
-      const runManager = await getModelCallbackRunManager(llmRunId, config, model);
+      const runManager = await getModelCallbackRunManager(
+        llmRunId,
+        config,
+        model
+      );
       if (runManager != null) {
         const generation: ChatGeneration = {
           text: getMessageText(chunk),
@@ -749,25 +779,31 @@ export async function attemptInvoke(
     },
   };
   const preparedRequest = resolveAttemptRequest(params, providerStampedConfig);
-  const batchConfig = policy?.batching == null ? undefined : ensureConfig(providerStampedConfig);
-  const batchStart = batchConfig == null ? undefined : captureBatchStart(params.context);
+  const batchConfig =
+    policy?.batching == null ? undefined : ensureConfig(providerStampedConfig);
+  const batchStart =
+    batchConfig == null ? undefined : captureBatchStart(params.context);
   let batchAttempt: ProviderTextAttempt | undefined;
   let unbindBatchSignal: (() => void) | undefined;
   let batchEntered = false;
   let finishBatch: (() => void) | undefined;
-  const batchInvocation = batchConfig == null ? undefined : {
-    getAttempt(signal?: AbortSignal): ProviderTextAttempt {
-      const attempt = batchAttempt;
-      if (attempt == null || batchEntered) throw new ProviderTextProtectionError('incompatible');
-      attempt.signal.throwIfAborted();
-      attempt.check();
-      unbindBatchSignal = attempt.followSignal(signal);
-      batchEntered = true;
-      finishBatch = attempt.holdFinish();
-      return attempt;
-    },
-    dispatchStart: batchStart?.dispatch,
-  };
+  const batchInvocation =
+    batchConfig == null
+      ? undefined
+      : {
+        getAttempt(signal?: AbortSignal): ProviderTextAttempt {
+          const attempt = batchAttempt;
+          if (attempt == null || batchEntered)
+            throw new ProviderTextProtectionError('incompatible');
+          attempt.signal.throwIfAborted();
+          attempt.check();
+          unbindBatchSignal = attempt.followSignal(signal);
+          batchEntered = true;
+          finishBatch = attempt.holdFinish();
+          return attempt;
+        },
+        dispatchStart: batchStart?.dispatch,
+      };
   const request =
     policy == null
       ? preparedRequest
@@ -787,7 +823,9 @@ export async function attemptInvoke(
     (typeof configuredModel === 'string' ? configuredModel : undefined);
   const stampedConfig: RunnableConfig = {
     ...(batchConfig ?? providerStampedConfig),
-    ...(batchStart != null && { callbacks: appendCallbacks(batchConfig?.callbacks, [batchStart.callback]) }),
+    ...(batchStart != null && {
+      callbacks: appendCallbacks(batchConfig?.callbacks, [batchStart.callback]),
+    }),
     metadata: {
       ...(batchConfig ?? providerStampedConfig).metadata,
       ...(modelId == null
@@ -845,7 +883,9 @@ export async function attemptInvoke(
         onModelComplete: params.onModelComplete,
         preemptAgentId: params.preemptAgentId,
         providerTextProtection: policy,
-        ...(batchInvocation != null && { batchAttempt: (): ProviderTextAttempt | undefined => batchAttempt }),
+        ...(batchInvocation != null && {
+          batchAttempt: (): ProviderTextAttempt | undefined => batchAttempt,
+        }),
       },
       stampedConfig
     );
@@ -856,11 +896,18 @@ export async function attemptInvoke(
   } catch (error) {
     if (policy != null && config?.signal?.aborted === true) {
       const reason: unknown = config.signal.reason;
-      if (reason instanceof StreamLimitExceededError || reason instanceof PreparedSubagentError) {
+      if (
+        reason instanceof StreamLimitExceededError ||
+        reason instanceof PreparedSubagentError
+      ) {
         prepared?.finish(preparedAttempt, undefined, reason);
         throw reason;
       }
-      const cancelled = new ProviderTextProtectionError(reason instanceof ProviderTextProtectionError ? reason.code : 'cancelled');
+      const cancelled = new ProviderTextProtectionError(
+        reason instanceof ProviderTextProtectionError
+          ? reason.code
+          : 'cancelled'
+      );
       prepared?.finish(preparedAttempt, undefined, cancelled);
       throw cancelled;
     }
@@ -873,7 +920,10 @@ export async function attemptInvoke(
       if (batchAttempt != null) {
         try {
           batchAttempt.check();
-          if (batchAttempt.hasPublishedText && !(error instanceof ProviderTextProtectionError)) {
+          if (
+            batchAttempt.hasPublishedText &&
+            !(error instanceof ProviderTextProtectionError)
+          ) {
             const unavailable = new ProviderTextProtectionError('unavailable');
             batchAttempt.stop(unavailable);
             failure = unavailable;
@@ -1186,7 +1236,11 @@ async function attemptInvokeBody(
         notePreemptRestartedRun(sealedRunId, finalChunk);
       }
       restartRoute = 'aborted';
-      restartController.abort(providerTextProtection == null ? undefined : createProviderTextRestartCancellation());
+      restartController.abort(
+        providerTextProtection == null
+          ? undefined
+          : createProviderTextRestartCancellation()
+      );
       return true;
     };
     const unsubscribeWake =
@@ -1225,11 +1279,15 @@ async function attemptInvokeBody(
        * close below is conditional.
        */
       if (!evaluatePreemptRestart()) {
-        const nativeStream = await model.stream(messagesForProvider, streamConfig);
+        const nativeStream = await model.stream(
+          messagesForProvider,
+          streamConfig
+        );
         const attempt = batchAttempt?.();
-        const stream = attempt == null
-          ? nativeStream
-          : withBatchCloseDeadline(nativeStream, attempt);
+        const stream =
+          attempt == null
+            ? nativeStream
+            : withBatchCloseDeadline(nativeStream, attempt);
         if (onChunk) {
           const attemptMetadata = config.metadata as
             | Record<string, unknown>
@@ -1251,7 +1309,10 @@ async function attemptInvokeBody(
             }
             const attempt = batchAttempt?.();
             if (attempt == null) await onChunk(chunk, attemptMetadata);
-            else await dispatchBatchEvent(attempt, () => onChunk(chunk, attemptMetadata));
+            else
+              await dispatchBatchEvent(attempt, () =>
+                onChunk(chunk, attemptMetadata)
+              );
             finalChunk = appendStreamChunk({
               current: finalChunk,
               next: chunk,
@@ -1262,10 +1323,14 @@ async function attemptInvokeBody(
           const metadata = config.metadata as
             | Record<string, unknown>
             | undefined;
-          const streamHandler = registeredStreamHandler ?? new ChatModelStreamHandler();
-          const observer = batchAttempt != null && registeredStreamHandler == null
-            ? context?.handlerRegistry?.getHandler(GraphEvents.CHAT_MODEL_STREAM)
-            : undefined;
+          const streamHandler =
+            registeredStreamHandler ?? new ChatModelStreamHandler();
+          const observer =
+            batchAttempt != null && registeredStreamHandler == null
+              ? context?.handlerRegistry?.getHandler(
+                GraphEvents.CHAT_MODEL_STREAM
+              )
+              : undefined;
           for await (const rawChunk of stream) {
             throwIfBreakerTripped();
             const chunk = snapshotValidatedModelChunk(rawChunk);
@@ -1291,12 +1356,31 @@ async function attemptInvokeBody(
               try {
                 const attempt = batchAttempt?.();
                 if (attempt == null) {
-                  await streamHandler.handle(GraphEvents.CHAT_MODEL_STREAM, { chunk: handlingChunk }, metadata, context);
+                  await streamHandler.handle(
+                    GraphEvents.CHAT_MODEL_STREAM,
+                    { chunk: handlingChunk },
+                    metadata,
+                    context
+                  );
                 } else {
                   const data = { chunk: handlingChunk };
-                  await dispatchBatchEvent(attempt, () => streamHandler.handle(GraphEvents.CHAT_MODEL_STREAM, data, metadata, context));
+                  await dispatchBatchEvent(attempt, () =>
+                    streamHandler.handle(
+                      GraphEvents.CHAT_MODEL_STREAM,
+                      data,
+                      metadata,
+                      context
+                    )
+                  );
                   if (observer != null) {
-                    await dispatchBatchEvent(attempt, () => observer.handle(GraphEvents.CHAT_MODEL_STREAM, data, metadata, context));
+                    await dispatchBatchEvent(attempt, () =>
+                      observer.handle(
+                        GraphEvents.CHAT_MODEL_STREAM,
+                        data,
+                        metadata,
+                        context
+                      )
+                    );
                   }
                 }
               } finally {
@@ -1466,7 +1550,8 @@ async function attemptInvokeBody(
         restartRoute === 'aborted' &&
         !(error instanceof StreamLimitExceededError) &&
         !(error instanceof PreparedSubagentError) &&
-        (!(error instanceof ProviderTextProtectionError) || isProviderTextRestartCancellation(error)) &&
+        (!(error instanceof ProviderTextProtectionError) ||
+          isProviderTextRestartCancellation(error)) &&
         config.signal?.aborted !== true;
       if (!ownAbort) {
         throw error;
@@ -1697,6 +1782,7 @@ export function getFallbackOverflowCandidates(
 export async function tryFallbackProviders({
   fallbacks,
   tools,
+  getTools,
   disableToolCalling,
   messages,
   config,
@@ -1715,6 +1801,7 @@ export async function tryFallbackProviders({
   /** Allows callers to retry or validate a completed provider attempt. */
   invokeModel?: typeof attemptInvoke;
   tools?: t.GraphTools;
+  getTools?: (fallback: t.FallbackConfig) => t.GraphTools | undefined;
   disableToolCalling?: boolean;
   messages: BaseMessage[];
   config?: RunnableConfig;
@@ -1761,7 +1848,11 @@ export async function tryFallbackProviders({
     config?: RunnableConfig;
   }) => BaseMessage[] | Promise<BaseMessage[]>;
 }): Promise<Partial<t.BaseGraphState> | undefined> {
-  if (primaryError instanceof ProviderTextProtectionError || isProviderCancellation(primaryError)) throw primaryError;
+  if (
+    primaryError instanceof ProviderTextProtectionError ||
+    isProviderCancellation(primaryError)
+  )
+    throw primaryError;
   config?.signal?.throwIfAborted();
   const isOverflow = (
     error: unknown,
@@ -1784,8 +1875,8 @@ export async function tryFallbackProviders({
       const fbModel = initializeModel({
         provider: fb.provider,
         clientOptions: fb.clientOptions,
-        tools,
-        ...(disableToolCalling == null ? {} : {disableToolCalling}),
+        tools: getTools != null ? getTools(fb) : tools,
+        ...(disableToolCalling == null ? {} : { disableToolCalling }),
       });
       /**
        * Stamp the fallback's configured model onto callback metadata so
