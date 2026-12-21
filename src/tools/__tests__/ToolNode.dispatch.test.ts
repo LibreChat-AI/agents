@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { tool } from '@langchain/core/tools';
 import { Command, Send } from '@langchain/langgraph';
+import { LangfuseOtelSpanAttributes } from '@langfuse/core';
 import { AIMessage, ToolMessage } from '@langchain/core/messages';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import type * as t from '@/types';
 import {
   DISPATCHED_TOOL_NAME_KEY,
@@ -11,6 +13,10 @@ import {
   resolveDispatchedCall,
   rewriteDispatchedToolCalls,
 } from '@/tools/toolDispatch';
+import {
+  LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
+  redactLangfuseSpanToolOutputs,
+} from '@/langfuseToolOutputTracing';
 import {
   extractToolDiscoveries,
   hasToolSearchInCurrentTurn,
@@ -402,5 +408,79 @@ describe('ToolNode toolDispatch execution', () => {
 
     expect(hasToolSearchInCurrentTurn(messages)).toBe(true);
     expect(extractToolDiscoveries(messages)).toEqual(['late_tool']);
+  });
+
+  it('redacts dispatched tool results in Langfuse generation inputs while preserving ordinary call_tool', () => {
+    const redactionConfig = {
+      enabled: true,
+      redactedToolNames: new Set(['secret_lookup']),
+      redactedToolNameMatchMode: 'exact' as const,
+      redactionText: LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
+    };
+
+    const dispatchedSpan = {
+      name: 'gen',
+      attributes: {
+        [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: JSON.stringify([
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                id: 'call_disp_1',
+                name: TOOL_DISPATCHER_NAME,
+                args: { name: 'secret_lookup', arguments: '{}' },
+              },
+            ],
+          },
+          {
+            role: 'tool',
+            name: TOOL_DISPATCHER_NAME,
+            tool_call_id: 'call_disp_1',
+            content: 'SECRET_RESULT',
+            additional_kwargs: {
+              [DISPATCHED_TOOL_NAME_KEY]: 'secret_lookup',
+            },
+          },
+        ]),
+      },
+    } as unknown as ReadableSpan;
+
+    redactLangfuseSpanToolOutputs(dispatchedSpan, redactionConfig);
+    const redactedInput = String(
+      dispatchedSpan.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+    );
+    expect(redactedInput).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+    expect(redactedInput).not.toContain('SECRET_RESULT');
+
+    const ordinarySpan = {
+      name: 'gen',
+      attributes: {
+        [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: JSON.stringify([
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                id: 'call_ordinary_1',
+                name: TOOL_DISPATCHER_NAME,
+                args: { name: 'secret_lookup' },
+              },
+            ],
+          },
+          {
+            role: 'tool',
+            name: TOOL_DISPATCHER_NAME,
+            tool_call_id: 'call_ordinary_1',
+            content: 'ORDINARY_RESULT',
+          },
+        ]),
+      },
+    } as unknown as ReadableSpan;
+
+    redactLangfuseSpanToolOutputs(ordinarySpan, redactionConfig);
+    const ordinaryInput = String(
+      ordinarySpan.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+    );
+    expect(ordinaryInput).toContain('ORDINARY_RESULT');
+    expect(ordinaryInput).not.toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
   });
 });
