@@ -36,6 +36,7 @@ import {
   extractToolDiscoveries,
   hasToolSearchInCurrentTurn,
 } from '@/messages/tools';
+import { applyCallerCapabilityDefinitionOverrides } from '@/tools/CallerCapabilities';
 import { bindableToolNames } from '@/tools/local/resolveLocalExecutionTools';
 import { formatAgentMessages, labelContentByAgent } from '@/messages/format';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
@@ -3141,5 +3142,66 @@ describe('call_tool dispatcher', () => {
       .filter((m): m is ToolMessage => ToolMessage.isInstance(m))
       .map((m) => m.tool_call_id);
     expect(retainedToolIds).toEqual(['call_ordinary_host']);
+  });
+
+  it('honors explicit disabled: undefined live overrides to clear schemaDef.disabled while preserving omitted overrides', async () => {
+    const requests: t.ToolCallRequest[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_TOOL_EXECUTE) {
+          const batch = data as t.ToolExecuteBatchRequest;
+          requests.push(...batch.toolCalls);
+          batch.resolve(
+            batch.toolCalls.map((tc) => ({
+              toolCallId: tc.id,
+              content: `ran:${tc.name}`,
+              status: 'success' as const,
+            }))
+          );
+        }
+      });
+
+    const schemaClear: t.LCTool = { name: 'clearable', disabled: {} };
+    const schemaKeep: t.LCTool = { name: 'kept_disabled', disabled: {} };
+    const liveRegistry: t.LCToolRegistry = new Map([
+      ['clearable', { name: 'clearable', disabled: undefined }],
+      ['kept_disabled', { name: 'kept_disabled' }],
+    ]);
+
+    const merged = applyCallerCapabilityDefinitionOverrides(
+      [schemaClear, schemaKeep],
+      liveRegistry.values()
+    );
+    expect(merged[0].disabled).toBeUndefined();
+    expect(merged[1].disabled).toEqual({});
+
+    const node = new ToolNode({
+      tools: [],
+      eventDrivenMode: true,
+      toolDefinitions: new Map([
+        [schemaClear.name, schemaClear],
+        [schemaKeep.name, schemaKeep],
+      ]),
+      toolRegistry: liveRegistry,
+      getToolRegistry: () => liveRegistry,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            { id: 'call_clear', name: 'clearable', args: {} },
+            { id: 'call_keep', name: 'kept_disabled', args: {} },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    expect(requests.map((r) => r.name)).toEqual(['clearable']);
+    const byId = new Map(result.messages.map((m) => [m.tool_call_id, m]));
+    expect(byId.get('call_clear')?.status).toBe('success');
+    expect(byId.get('call_keep')?.status).toBe('error');
   });
 });

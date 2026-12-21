@@ -59,7 +59,9 @@ export function applyCallerCapabilityDefinitionOverrides(
       ...toolDef,
       allowed_callers: override.allowed_callers,
       defer_loading: override.defer_loading,
-      ...(override.disabled !== undefined && { disabled: override.disabled }),
+      ...(Object.prototype.hasOwnProperty.call(override, 'disabled') && {
+        disabled: override.disabled,
+      }),
     };
   });
 }

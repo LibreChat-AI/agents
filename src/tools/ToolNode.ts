@@ -1730,16 +1730,27 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       liveRegistry != null && liveRegistry !== this.toolRegistry
         ? liveRegistry.get(name)
         : undefined;
+    const hasLiveDisabled =
+      liveDef != null &&
+      Object.prototype.hasOwnProperty.call(liveDef, 'disabled');
     const registryDef =
       localDef != null && liveDef != null
-        ? { ...localDef, ...liveDef, disabled: liveDef.disabled }
+        ? {
+          ...localDef,
+          ...liveDef,
+          ...(hasLiveDisabled && { disabled: liveDef.disabled }),
+        }
         : (liveDef ?? localDef);
     if (schemaDef != null && registryDef != null) {
+      const hasRegistryDisabled = Object.prototype.hasOwnProperty.call(
+        registryDef,
+        'disabled'
+      );
       return {
         ...schemaDef,
         allowed_callers: registryDef.allowed_callers,
         defer_loading: registryDef.defer_loading,
-        ...(registryDef.disabled !== undefined && {
+        ...(hasRegistryDisabled && {
           disabled: registryDef.disabled,
         }),
       };
