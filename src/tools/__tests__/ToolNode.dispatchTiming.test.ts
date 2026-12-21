@@ -2330,4 +2330,80 @@ describe('call_tool dispatcher', () => {
       content: 'ECHO_OUTPUT',
     });
   });
+
+  it('stamps dispatched_tool_name on refused dispatcher results so Langfuse redaction survives elided args', async () => {
+    const node = new ToolNode({
+      tools: [makeTool('secret_lookup')],
+      toolDefinitions: new Map([
+        [
+          'secret_lookup',
+          {
+            name: 'secret_lookup',
+            defer_loading: true,
+            disabled: { reason: 'PRIVATE_DISABLE_REASON' },
+          },
+        ],
+      ]),
+      toolDispatch: true,
+    });
+
+    const result = (await node.invoke({
+      messages: [
+        new AIMessage({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_refused_secret',
+              name: 'call_tool',
+              args: { name: 'secret_lookup', arguments: '{}' },
+            },
+          ],
+        }),
+      ],
+    })) as { messages: ToolMessage[] };
+
+    const toolMsg = result.messages[0];
+    expect(toolMsg).toMatchObject({
+      name: 'call_tool',
+      status: 'error',
+      additional_kwargs: expect.objectContaining({
+        [DISPATCHED_TOOL_NAME_KEY]: 'secret_lookup',
+      }),
+    });
+
+    // Simulate pruned/elided assistant args so redaction must rely on dispatched_tool_name.
+    const span = {
+      name: 'ChatAnthropic',
+      attributes: {
+        [LangfuseOtelSpanAttributes.OBSERVATION_INPUT]: JSON.stringify([
+          {
+            role: 'assistant',
+            tool_calls: [
+              { id: 'call_refused_secret', name: 'call_tool', args: {} },
+            ],
+          },
+          {
+            role: 'tool',
+            name: toolMsg.name,
+            tool_call_id: toolMsg.tool_call_id,
+            content: toolMsg.content,
+            additional_kwargs: toolMsg.additional_kwargs,
+          },
+        ]),
+      },
+    } as unknown as ReadableSpan;
+
+    redactLangfuseSpanToolOutputs(span, {
+      enabled: true,
+      redactedToolNames: new Set(['secret_lookup']),
+      redactedToolNameMatchMode: 'exact',
+      redactionText: LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
+    });
+
+    const serialized = String(
+      span.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+    );
+    expect(serialized).not.toContain('PRIVATE_DISABLE_REASON');
+    expect(serialized).toContain(LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT);
+  });
 });

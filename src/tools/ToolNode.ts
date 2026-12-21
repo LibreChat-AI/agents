@@ -1789,11 +1789,26 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   }
 
   private createRefusedToolMessage(call: ToolCall, error: string): ToolMessage {
+    const target =
+      this.toolDispatch !== false && call.name === TOOL_DISPATCHER_NAME
+        ? (call.args as { name?: unknown }).name
+        : undefined;
+    const dispatchedTarget =
+      typeof target === 'string' &&
+      target !== '' &&
+      target !== TOOL_DISPATCHER_NAME
+        ? target
+        : undefined;
     return new ToolMessage({
       status: 'error',
       content: formatToolErrorContent(error, this.maxToolResultChars),
       name: call.name,
       tool_call_id: call.id ?? '',
+      ...(dispatchedTarget != null && {
+        additional_kwargs: {
+          [DISPATCHED_TOOL_NAME_KEY]: dispatchedTarget,
+        },
+      }),
     });
   }
 
