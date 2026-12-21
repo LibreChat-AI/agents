@@ -179,6 +179,61 @@ describe('dispatched tool replay and handoff resolution', () => {
     expect(JSON.stringify(labeled)).toContain('ordinary result');
   });
 
+  it('does not fold issuing agent text into a refused dispatched transfer in labelContentByAgent', () => {
+    const transferName = `${Constants.LC_TRANSFER_TO_}worker`;
+    const refused = labelContentByAgent(
+      [
+        {
+          type: ContentTypes.TOOL_CALL,
+          tool_call: {
+            id: 'call_refused_transfer',
+            name: TOOL_DISPATCHER_NAME,
+            args: JSON.stringify({ name: transferName, arguments: '{}' }),
+            dispatched: { name: transferName, args: '{}' },
+            output: 'Tool "lc_transfer_to_worker" is disabled.',
+          },
+        },
+        {
+          type: ContentTypes.TEXT,
+          text: 'Transfer was refused, handling directly.',
+        },
+      ] as unknown as t.MessageContentComplex[],
+      { 0: 'supervisor', 1: 'supervisor' }
+    );
+    expect(refused).toHaveLength(2);
+    expect(
+      (refused[0] as { tool_call?: { output?: string } }).tool_call?.output
+    ).toBe('Tool "lc_transfer_to_worker" is disabled.');
+    expect((refused[1] as { text?: string }).text).toBe(
+      'Transfer was refused, handling directly.'
+    );
+
+    const transitioned = labelContentByAgent(
+      [
+        {
+          type: ContentTypes.TOOL_CALL,
+          tool_call: {
+            id: 'call_ok_transfer',
+            name: TOOL_DISPATCHER_NAME,
+            args: JSON.stringify({ name: transferName, arguments: '{}' }),
+            dispatched: { name: transferName, args: '{}' },
+            output: 'Transferred.',
+          },
+        },
+        {
+          type: ContentTypes.TEXT,
+          text: 'Worker completed the task.',
+        },
+      ] as unknown as t.MessageContentComplex[],
+      { 0: 'supervisor', 1: 'worker' },
+      { supervisor: 'Supervisor', worker: 'Worker' }
+    );
+    expect(transitioned).toHaveLength(1);
+    expect(
+      (transitioned[0] as { tool_call?: { output?: string } }).tool_call?.output
+    ).toContain('Worker completed the task.');
+  });
+
   it('exits in O(1) without scanning earlier history when no handoff is pending', () => {
     const graph = Object.create(MultiAgentGraph.prototype) as unknown as {
       agentContexts: Map<string, { name: string; toolDispatch?: unknown }>;

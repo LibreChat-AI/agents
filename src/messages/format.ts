@@ -2724,17 +2724,20 @@ export const labelContentByAgent = (
   let agentContentBuffer: MessageContentComplex[] = [];
   let transferToolCallIndex: number | undefined;
   let transferToolCallId: string | undefined;
+  let transferSourceAgentId: string | undefined;
 
   const flushAgentBuffer = (): void => {
     if (agentContentBuffer.length === 0) {
       return;
     }
 
-    // If this is content from a transferred agent, format it specially
+    // If this is content from a transferred agent (not the issuing agent continuing after a refusal), format it specially
     if (
       currentAgentId != null &&
       currentAgentId !== '' &&
-      transferToolCallIndex !== undefined
+      transferToolCallIndex !== undefined &&
+      (transferSourceAgentId == null ||
+        currentAgentId !== transferSourceAgentId)
     ) {
       const agentName = (agentNames?.[currentAgentId] ?? '') || currentAgentId;
       const formattedParts: string[] = [];
@@ -2791,6 +2794,7 @@ export const labelContentByAgent = (
     agentContentBuffer = [];
     transferToolCallIndex = undefined;
     transferToolCallId = undefined;
+    transferSourceAgentId = undefined;
   };
 
   for (let i = 0; i < contentParts.length; i++) {
@@ -2833,6 +2837,7 @@ export const labelContentByAgent = (
       // Mark that the next agent's content should be captured
       transferToolCallIndex = result.length - 1;
       transferToolCallId = (part as ToolCallContent).tool_call?.id;
+      transferSourceAgentId = agentId;
       currentAgentId = undefined; // Reset to capture the next agent
     } else if (part.type === ContentTypes.STEER) {
       /**
@@ -2848,6 +2853,7 @@ export const labelContentByAgent = (
       flushAgentBuffer();
       transferToolCallIndex = undefined;
       transferToolCallId = undefined;
+      transferSourceAgentId = undefined;
       currentAgentId = undefined;
       result.push(part);
     } else {
