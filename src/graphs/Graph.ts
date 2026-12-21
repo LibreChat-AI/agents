@@ -5059,7 +5059,12 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             () =>
               tryFallbackProviders({
                 fallbacks,
-                tools: agentContext.tools,
+                getToolsForFallback: (provider, clientOptions) =>
+                  this.getPreparedToolsForBinding(
+                    agentContext,
+                    provider,
+                    clientOptions
+                  ),
                 messages: fallbackBaseMessages,
                 config: invokeConfig,
                 primaryError,
