@@ -19,6 +19,7 @@ import {
   normalizeToBashIdentifier,
 } from '@/tools/BashProgrammaticToolCalling';
 import {
+  resolveProgrammaticRuntime,
   resolveProgrammaticToolDefinitions,
   selectProgrammaticTools,
   type ProgrammaticInvocationParams,
@@ -156,13 +157,6 @@ function constantTimeEquals(a: string, b: string): boolean {
 type LocalProgrammaticRuntime = 'python' | 'bash';
 
 type LocalProgrammaticParams = ProgrammaticInvocationParams;
-
-function resolveRuntime(
-  params: LocalProgrammaticParams
-): LocalProgrammaticRuntime {
-  const rawRuntime = params.lang ?? params.runtime ?? params.language ?? 'bash';
-  return rawRuntime === 'py' || rawRuntime === 'python' ? 'python' : 'bash';
-}
 
 function toSerializable(value: unknown): unknown {
   if (value === undefined) {
@@ -622,7 +616,7 @@ export function createLocalProgrammaticToolCallingTool(
         params,
         config,
         localConfig,
-        runtime: resolveRuntime(params),
+        runtime: resolveProgrammaticRuntime(params),
       });
     },
     {
