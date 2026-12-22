@@ -34,6 +34,7 @@ import type { BaseMessage, BaseMessageLike } from '@langchain/core/messages';
 import type { LangGraphRunnableConfig } from '@langchain/langgraph';
 import type {
   ToolOutputResolveView,
+  ResolveOptions,
   ToolOutputReferenceState,
   PreResolvedArgsMap,
   ResolvedArgsByCallId,
@@ -2449,9 +2450,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       args: T
     ) => ResolveResult<T>;
     let resolveFn: ResolveFn | undefined;
-    const resolveOptions = {
-      substituteIntentKey: this.toolDeclaresBusinessIntent(call.name),
-    };
+    const resolveOptions = this.getReferenceOptions(call);
     if (preBatchSnapshot != null) {
       resolveFn = <T>(_runId: string | undefined, args: T): ResolveResult<T> =>
         preBatchSnapshot.resolve(args, resolveOptions);
@@ -3171,9 +3170,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     // value the PreToolUse hook observes matches the value the
     // (later-awaited) `runTool` will actually run with — both are
     // anchored to the pre-batch registry state.
-    const hookResolveOptions = {
-      substituteIntentKey: this.toolDeclaresBusinessIntent(call.name),
-    };
+    const hookResolveOptions = this.getReferenceOptions(call);
     const referenceView =
       batchContext.preBatchSnapshot ??
       this.toolOutputRegistry?.snapshot(registryRunId);
@@ -4337,9 +4334,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           unresolvedByCallId.set(call.id, pre.unresolved);
         }
       } else if (registry != null) {
-        const options = {
-          substituteIntentKey: this.toolDeclaresBusinessIntent(call.name),
-        };
+        const options = this.getReferenceOptions(call);
         const { resolved, unresolved } = referenceView!.resolve(
           originalArgs,
           options
@@ -4673,9 +4668,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             (before != null && serializeForComparison(nextArgs) !== before);
           const { resolved, unresolved } = referenceView!.resolve(nextArgs, {
             previouslyResolved: referenceBaselines?.get(entry),
-            substituteIntentKey: this.toolDeclaresBusinessIntent(
-              entry.call.name
-            ),
+            ...this.getReferenceOptions(entry.call),
           });
           entry.args = this.coerceEventToolArgs(
             entry.call.name,
@@ -5951,6 +5944,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       : { args: serialized, resolved_args: resolved };
   }
 
+  /** How `{{tool<i>turn<n>}}` references in a call's arguments are resolved. */
+  private getReferenceOptions({ name, id }: ToolCall): ResolveOptions {
+    return {
+      substituteIntentKey: this.toolDeclaresBusinessIntent(name),
+      call: { name, id: id ?? '' },
+    };
+  }
+
   /**
    * Whether `name`'s own schema declares a BUSINESS parameter called
    * `intent` (declared, and not the injected label contract — see
@@ -6995,11 +6996,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             if (entry.call.id != null) {
               const { resolved, unresolved } = preBatchSnapshot.resolve(
                 entry.call.args as Record<string, unknown>,
-                {
-                  substituteIntentKey: this.toolDeclaresBusinessIntent(
-                    entry.call.name
-                  ),
-                }
+                this.getReferenceOptions(entry.call)
               );
               preResolvedEventArgs.set(entry.call.id, {
                 resolved: resolved as Record<string, unknown>,

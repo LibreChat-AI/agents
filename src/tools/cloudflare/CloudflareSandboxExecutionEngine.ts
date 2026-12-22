@@ -14,6 +14,10 @@ import {
   LOCAL_SPAWN_TIMEOUT_MS,
   validateBashCommand,
 } from '@/tools/local/LocalExecutionEngine';
+import {
+  isolateReferenceFiles,
+  stripReferenceFiles,
+} from '@/tools/shellReferences';
 
 const DEFAULT_WORKSPACE_ROOT = '/workspace';
 const DEFAULT_TIMEOUT_MS = 60000;
@@ -773,7 +777,10 @@ export async function validateCloudflareBashCommand(
   config: t.CloudflareSandboxExecutionConfig
 ): Promise<void> {
   const localConfig = createCloudflareLocalExecutionConfig(config);
-  const validation = await validateBashCommand(command, localConfig);
+  const validation = await validateBashCommand(
+    stripReferenceFiles(command),
+    localConfig
+  );
   if (!validation.valid) {
     throw new Error(validation.errors.join('\n'));
   }
@@ -799,11 +806,12 @@ export async function executeCloudflareBash(
 ): Promise<SpawnResult> {
   await validateCloudflareBashCommand(command, args, config);
   const ctx = await getRuntimeContext(config);
+  const isolated = isolateReferenceFiles(command, args);
   const shellCommand =
     args.length > 0
-      ? `${ctx.shell} -lc ${quote(command)} -- ${args.map(quote).join(' ')}`
-      : `${ctx.shell} -lc ${quote(command)}`;
-  const result = await execWithClientTimeout(
+      ? `${ctx.shell} -lc ${quote(isolated.script)} -- ${isolated.args.map(quote).join(' ')}`
+      : `${ctx.shell} -lc ${quote(isolated.script)}`;
+  const execution = execWithClientTimeout(
     ctx.sandbox,
     withInSandboxTimeout(shellCommand, ctx.timeoutMs),
     {
@@ -814,6 +822,18 @@ export async function executeCloudflareBash(
     clientExecTimeoutMs(ctx.timeoutMs),
     'cloudflare sandbox bash exec'
   );
+  const result = await execution.finally(async () => {
+    if (isolated.directories.length === 0) {
+      return;
+    }
+    await execWithClientTimeout(
+      ctx.sandbox,
+      `rm -rf ${isolated.directories.map(quote).join(' ')}`,
+      { cwd: ctx.workspaceRoot, env: ctx.env, timeout: ctx.timeoutMs },
+      clientExecTimeoutMs(ctx.timeoutMs),
+      'cloudflare sandbox reference cleanup'
+    ).catch(() => undefined);
+  });
   return {
     stdout: truncateOutput(result.stdout, ctx.maxOutputChars),
     stderr: truncateOutput(result.stderr, ctx.maxOutputChars),

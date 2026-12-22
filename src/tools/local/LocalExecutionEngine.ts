@@ -8,6 +8,7 @@ import type { ChildProcess } from 'child_process';
 import type { WorkspaceFS } from './workspaceFS';
 import type * as t from '@/types';
 import { nodeWorkspaceFS, realpathOfPathOrAncestor } from './workspaceFS';
+import { runWithReferenceFiles } from '@/tools/shellReferences';
 import { runBashAstChecks, bashAstFindingsToErrors } from './bashAst';
 
 const DEFAULT_TIMEOUT_MS = 60000;
@@ -1025,12 +1026,14 @@ export async function executeLocalBash(
   command: string,
   config: t.LocalExecutionConfig = {}
 ): Promise<SpawnResult> {
-  const validation = await validateBashCommand(command, config);
-  if (!validation.valid) {
-    throw new Error(validation.errors.join('\n'));
-  }
-  const shell = config.shell ?? DEFAULT_SHELL;
-  return spawnLocalProcess(shell, ['-lc', command], config);
+  return runWithReferenceFiles({ script: command, args: [] }, async (script) => {
+    const validation = await validateBashCommand(script, config);
+    if (!validation.valid) {
+      throw new Error(validation.errors.join('\n'));
+    }
+    const shell = config.shell ?? DEFAULT_SHELL;
+    return spawnLocalProcess(shell, ['-lc', script], config);
+  });
 }
 
 /**
@@ -1067,6 +1070,16 @@ const DESTRUCTIVE_OP_IN_COMMAND_RE =
   /\b(?:rm\s+-[^\s]*[rf]|chmod\s+-R|chown\s+-R)\b/;
 
 export async function executeLocalBashWithArgs(
+  command: string,
+  args: readonly string[],
+  config: t.LocalExecutionConfig = {}
+): Promise<SpawnResult> {
+  return runWithReferenceFiles({ script: command, args }, (script, scriptArgs) =>
+    runLocalBashWithArgs(script, scriptArgs, config)
+  );
+}
+
+async function runLocalBashWithArgs(
   command: string,
   args: readonly string[],
   config: t.LocalExecutionConfig = {}
