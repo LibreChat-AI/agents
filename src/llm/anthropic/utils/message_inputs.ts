@@ -44,6 +44,7 @@ import {
 import { isAnthropicServerToolResultType } from '@/messages/anthropicServerTools';
 import { isReasoningContentBlock } from '@/messages/reasoningTypes';
 import { HARD_MAX_TOOL_RESULT_CHARS } from '@/utils/truncation';
+import { modelDisallowsAssistantPrefill } from './versions';
 import { Constants } from '@/common';
 
 type StandardTextBlock = Data.StandardTextBlock;
@@ -60,15 +61,6 @@ type GoogleFunctionCallBlock = MessageContentComplex & {
 };
 
 const ANTHROPIC_EMPTY_TEXT_PLACEHOLDER = '_';
-/**
- * Name-first Claude ids (`claude-sonnet-4-6`, `claude-haiku-5.5`, Bedrock and
- * Vertex forms included). The minor is one or two digits so an 8-digit release
- * date (`claude-opus-4-20250514`) reads as major only. Number-first ids
- * (`claude-3-5-sonnet`) predate 4.6 and never match.
- */
-const CLAUDE_FAMILY_VERSION_PATTERN =
-  /claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:[-.](\d{1,2}))?(?!\d)/i;
-
 function _formatImage(imageUrl: string) {
   const parsed = parseBase64DataUrl({ dataUrl: imageUrl });
   if (parsed) {
@@ -393,7 +385,9 @@ function _ensureMessageContents(
             : { content: undefined, cacheControl: undefined };
         const cacheControl = unwrapped.cacheControl ?? innerCacheControl;
         const resultContent =
-          hoistedContent != null ? toPlainTextResult(hoistedContent) : undefined;
+          hoistedContent != null
+            ? toPlainTextResult(hoistedContent)
+            : undefined;
         updatedMsgs.push(
           new HumanMessage({
             content: [
@@ -744,7 +738,7 @@ function _formatContent(message: BaseMessage) {
       if (
         isServerResult ||
         ((contentPart.type === 'text' || contentPart.type === 'tool_result') &&
-        'tool_use_id' in contentPart &&
+          'tool_use_id' in contentPart &&
           typeof contentPart.tool_use_id === 'string' &&
           contentPart.tool_use_id.startsWith(
             Constants.ANTHROPIC_SERVER_TOOL_PREFIX
@@ -1320,25 +1314,14 @@ export function dropOrphanDocumentCitations(
       if (kept.length === block.citations.length) continue;
       pruned ??= content.slice();
       const { citations: _dropped, ...rest } = block;
-      pruned[blockIndex] = kept.length > 0 ? { ...rest, citations: kept } : rest;
+      pruned[blockIndex] =
+        kept.length > 0 ? { ...rest, citations: kept } : rest;
     }
     if (pruned != null) {
       result[index] = { ...result[index], content: pruned };
     }
   }
   return result;
-}
-
-/** Claude 4.6 and every later release (5.x, Fable, Mythos) reject a trailing assistant prefill. */
-export function modelDisallowsAssistantPrefill(model?: string): boolean {
-  const match = CLAUDE_FAMILY_VERSION_PATTERN.exec(model ?? '');
-  if (!match) {
-    return false;
-  }
-  const [, majorText, minorText = '0'] = match;
-  const major = Number(majorText);
-  const minor = Number(minorText);
-  return major > 4 || (major === 4 && minor >= 6);
 }
 
 function messagesHaveCacheControl(

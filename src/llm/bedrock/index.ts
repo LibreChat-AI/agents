@@ -45,15 +45,15 @@ import {
   handleConverseStreamMetadata,
 } from './utils';
 import {
-  resolveBedrockPromptCacheTtl,
-  supportsBedrockToolCache,
-  type PromptCacheTtl,
-} from '@/messages/cache';
-import {
   applyCachePointsToConversePayload,
   toolCachePointYields,
   stripUnsupportedConversePrefill,
 } from './cachePoints';
+import {
+  resolveBedrockPromptCacheTtl,
+  supportsBedrockToolCache,
+  type PromptCacheTtl,
+} from '@/messages/cache';
 import {
   smoothStream,
   resolveStreamDelay,
@@ -63,12 +63,12 @@ import {
   isBedrockOpenAIModel,
   replaysBedrockReasoning,
 } from './utils/message_inputs';
-import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/message_inputs';
-import { linkStreamLimitCanonical } from '@/llm/streamLimits';
+import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/versions';
 import { isReasoningRejection, stripReplayedReasoning } from './reasoningRetry';
-import { Providers } from '@/common';
+import { linkStreamLimitCanonical } from '@/llm/streamLimits';
 import { neutralizeHarmonyToolConfig } from './utils/harmony';
 import { insertBedrockToolCachePoint } from './toolCache';
+import { Providers } from '@/common';
 
 /**
  * A `200 OK` ConverseStream whose event stream closes before a single event: no

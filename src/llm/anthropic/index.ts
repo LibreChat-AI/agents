@@ -24,6 +24,10 @@ import type {
 import type { AnthropicUsageData } from './utils/message_outputs';
 import type { SmoothItem } from '@/llm/stream/smoother';
 import {
+  anthropicResponseToChatMessages,
+  _makeMessageChunkFromAnthropicEvent,
+} from './utils/message_outputs';
+import {
   _convertMessagesToAnthropicPayload,
   stripUnsupportedAssistantPrefill,
 } from './utils/message_inputs';
@@ -32,10 +36,7 @@ import {
   resolveStreamDelay,
   isSignalAborted,
 } from '@/llm/stream/smoother';
-import {
-  anthropicResponseToChatMessages,
-  _makeMessageChunkFromAnthropicEvent,
-} from './utils/message_outputs';
+import { bindsThinkingByDefault, isAdaptiveOnlyModel } from './utils/versions';
 import { convertAnthropicStream } from './utils/stream_events';
 import { getCurrentClaudeDefaultMaxTokens } from './defaults';
 import { withCurrentTurnContainer } from './utils/container';
@@ -65,7 +66,8 @@ type BoundThinkingConfig = Anthropic.ThinkingConfigParam & {
 };
 
 /** The `block_binding` field is a 400 without this beta header, so they are sent together. */
-const THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01' as AnthropicBeta;
+const THINKING_BINDING_BETA =
+  'thinking-binding-controls-2026-08-01' as AnthropicBeta;
 
 const ANTHROPIC_TOOL_BETAS: Partial<Record<string, AnthropicBeta>> = {
   tool_search_tool_regex_20251119: 'advanced-tool-use-2025-11-20',
@@ -138,10 +140,6 @@ function isThinkingEnabled(thinking: Anthropic.ThinkingConfigParam): boolean {
   return thinking.type === 'enabled' || thinking.type === 'adaptive';
 }
 
-function isOpus47Model(model?: string): boolean {
-  return /^claude-opus-4-7(?:-|$)/.test(model ?? '');
-}
-
 function resolveDefaultMaxTokens(model: string, inherited: number): number {
   const current = getCurrentClaudeDefaultMaxTokens(model);
   return current == null ? inherited : Math.max(inherited, current);
@@ -187,7 +185,7 @@ function getTaskBudgetBetas(
   model: string,
   outputConfig?: AnthropicOutputConfig
 ): AnthropicBeta[] {
-  return isOpus47Model(model) &&
+  return isAdaptiveOnlyModel(model) &&
     outputConfig != null &&
     'task_budget' in outputConfig &&
     outputConfig.task_budget != null
@@ -216,31 +214,32 @@ function validateInvocationParamCompatibility({
   topP?: number | null;
   temperature?: number;
 }): void {
-  const opus47 = isOpus47Model(model);
-  if (opus47 && thinking.type === 'enabled') {
+  const adaptiveOnly = isAdaptiveOnlyModel(model);
+  if (adaptiveOnly && thinking.type === 'enabled') {
     throw new Error(
-      'thinking.type="enabled" is not supported for claude-opus-4-7; use thinking.type="adaptive" instead'
+      `thinking.type="enabled" is not supported for ${model}; use thinking.type="adaptive" instead`
     );
   }
-  if (opus47 && 'budget_tokens' in thinking) {
+  if (adaptiveOnly && 'budget_tokens' in thinking) {
     throw new Error(
-      'thinking.budget_tokens is not supported for claude-opus-4-7; use outputConfig.effort instead'
+      `thinking.budget_tokens is not supported for ${model}; use outputConfig.effort instead`
     );
   }
-  if (opus47) {
+  if (adaptiveOnly) {
     if (isSetSamplingValue(topK)) {
       throw new Error(
-        'topK is not supported for claude-opus-4-7; omit topK/topP/temperature or use model prompting instead'
+        `topK is not supported for ${model}; omit topK/topP/temperature or use model prompting instead`
       );
     }
-    if (isSetSamplingValue(topP) && topP !== 1) {
+    // The API still takes 0.99 here, so it is omitted like the default.
+    if (isSetSamplingValue(topP) && topP !== 1 && topP !== 0.99) {
       throw new Error(
-        'topP is not supported for claude-opus-4-7 when set to non-default values'
+        `topP is not supported for ${model} when set to non-default values`
       );
     }
     if (isNonDefaultTemperature(temperature)) {
       throw new Error(
-        'temperature is not supported for claude-opus-4-7 when set to non-default values'
+        `temperature is not supported for ${model} when set to non-default values`
       );
     }
   }
@@ -275,7 +274,7 @@ function getSamplingParams({
   top_k?: number;
   top_p?: number;
 } {
-  if (isThinkingEnabled(thinking) || isOpus47Model(model)) {
+  if (isThinkingEnabled(thinking) || isAdaptiveOnlyModel(model)) {
     return {};
   }
   return {
@@ -544,10 +543,15 @@ export class CustomAnthropic extends ChatAnthropicMessages {
     const requestedThinking = this.thinkingExplicitlySet
       ? this.thinking
       : undefined;
+    // Omitting `thinking` on these models means adaptive, so the binding can
+    // be sent with it spelled out.
+    const effectiveThinking: Anthropic.ThinkingConfigParam | undefined =
+      requestedThinking ??
+      (bindsThinkingByDefault(this.model) ? { type: 'adaptive' } : undefined);
     const bindsThinking =
       this.dropMismatchedThinkingBlocks === true &&
-      requestedThinking != null &&
-      isThinkingEnabled(requestedThinking);
+      effectiveThinking != null &&
+      isThinkingEnabled(effectiveThinking);
     const sharedParams = {
       tools: formattedTools,
       tool_choice,
@@ -555,7 +559,7 @@ export class CustomAnthropic extends ChatAnthropicMessages {
       // `{ type: 'disabled' }` (an unsupported param on some models) by default.
       thinking: bindsThinking
         ? ({
-          ...requestedThinking,
+          ...effectiveThinking,
           block_binding: { prefix_mismatch_behavior: 'drop_block' },
         } as BoundThinkingConfig)
         : requestedThinking,
