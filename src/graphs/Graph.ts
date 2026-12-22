@@ -801,6 +801,10 @@ export abstract class Graph<
     metadata: Record<string, unknown> | undefined
   ): string;
   abstract getStepKey(metadata: Record<string, unknown> | undefined): string;
+  abstract hasToolCallStep(
+    toolCallId: string,
+    metadata?: Record<string, unknown>
+  ): boolean;
   abstract checkKeyList(keyList: (string | number | undefined)[]): boolean;
   abstract getStepIdByKey(stepKey: string, index?: number): string;
   abstract getRunStep(stepId: string): t.RunStep | undefined;
@@ -848,6 +852,8 @@ export abstract class Graph<
   toolCallStepIds: Map<string, string> = new Map();
   /** Model-call step base key -> round id stamped on its tool-calls steps. */
   toolRoundIds: Map<string, string> = new Map();
+  /** Model call (see `getModelCallKey`) that opened each tool call step. */
+  protected toolStepModelCalls: Map<string, string> = new Map();
   /** Step ID -> tool call IDs whose completions have not yet arrived. */
   pendingToolCallsByStep: Map<string, Set<string>> = new Map();
   /**
@@ -985,6 +991,7 @@ export abstract class Graph<
     this.contentIndexMap = new Map();
     this.stepKeyIds = new Map();
     this.toolRoundIds = new Map();
+    this.toolStepModelCalls = new Map();
     this.toolCallStepIds.clear();
     this.pendingToolCallsByStep.clear();
     this.latestCompletionByStep.clear();
@@ -1906,6 +1913,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
     this.stepKeyIds = resetIfNotEmpty(this.stepKeyIds, new Map());
     this.toolRoundIds = resetIfNotEmpty(this.toolRoundIds, new Map());
+    this.toolStepModelCalls = resetIfNotEmpty(
+      this.toolStepModelCalls,
+      new Map()
+    );
     /**
      * Clear in-place instead of replacing with a new Map to preserve the
      * shared reference held by ToolNode (passed at construction time).
@@ -2817,6 +2828,38 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
     this.toolRoundIds.set(baseKey, stepId);
     return stepId;
+  }
+
+  private getModelCallKey(metadata: Record<string, unknown>): string {
+    return joinKeys(this.getBaseKeyList(metadata));
+  }
+
+  /**
+   * Whether this model call already has a step for the tool call. Providers may
+   * repeat a call id in a later round; once the earlier step is closed, the
+   * repeated id is a new call and needs a step of its own.
+   */
+  hasToolCallStep(
+    toolCallId: string,
+    metadata?: Record<string, unknown>
+  ): boolean {
+    const stepId = this.toolCallStepIds.get(toolCallId);
+    if (stepId == null) {
+      return false;
+    }
+    if (metadata == null) {
+      return true;
+    }
+    const runStep = this.getRunStep(stepId);
+    if (
+      runStep != null &&
+      (runStep.status == null || runStep.status === 'in_progress')
+    ) {
+      return true;
+    }
+    return (
+      this.toolStepModelCalls.get(stepId) === this.getModelCallKey(metadata)
+    );
   }
 
   getStepIdByKey(stepKey: string, index?: number): string {
@@ -6732,11 +6775,14 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
 
     const [stepId, stepIndex] = this.generateStepId(stepKey);
+    if (stepDetails.type === StepTypes.TOOL_CALLS && metadata != null) {
+      this.toolStepModelCalls.set(stepId, this.getModelCallKey(metadata));
+    }
     if (stepDetails.type === StepTypes.TOOL_CALLS && stepDetails.tool_calls) {
       let pendingToolCalls: Set<string> | undefined;
       for (const tool_call of stepDetails.tool_calls) {
         const toolCallId = tool_call.id ?? '';
-        if (!toolCallId || this.toolCallStepIds.has(toolCallId)) {
+        if (!toolCallId || this.hasToolCallStep(toolCallId, metadata)) {
           continue;
         }
         this.toolCallStepIds.set(toolCallId, stepId);

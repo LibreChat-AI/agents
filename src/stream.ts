@@ -2630,6 +2630,31 @@ export function createContentAggregator(): t.ContentAggregatorResult {
     syncSeededContent();
     return toolCallContentIndexMap.get(toolCallId);
   };
+  /**
+   * The content index of a call announced by `runStep`. Providers may repeat a
+   * call id in a later round, so a finished part of another round is not this
+   * call's: its id is released and the call gets a part of its own.
+   */
+  const claimToolCallContentIndex = (
+    toolCallId: string | undefined,
+    { roundId }: t.RunStep
+  ): number | undefined => {
+    const contentIndex = getToolCallContentIndex(toolCallId);
+    if (contentIndex == null || toolCallId == null || roundId == null) {
+      return contentIndex;
+    }
+    const part = contentParts[contentIndex];
+    if (
+      part?.type !== ContentTypes.TOOL_CALL ||
+      part.tool_call?.progress !== 1 ||
+      part.tool_call.roundId === roundId
+    ) {
+      return contentIndex;
+    }
+    toolCallContentIndexMap.delete(toolCallId);
+    providerItemsByToolCallId.delete(toolCallId);
+    return undefined;
+  };
   const allocateContentIndex = (minimumIndex = 0): number => {
     syncSeededContent();
     const contentIndex = Math.max(nextContentIndex, minimumIndex);
@@ -3046,7 +3071,10 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       if (toolCalls && toolCalls.length > 0) {
         for (let index = 0; index < toolCalls.length; index++) {
           const toolCallId = toolCalls[index].id;
-          let contentIndex = getToolCallContentIndex(toolCallId);
+          let contentIndex = claimToolCallContentIndex(
+            toolCallId,
+            incomingRunStep
+          );
           if (contentIndex == null) {
             contentIndex =
               index === 0
@@ -3168,7 +3196,10 @@ export function createContentAggregator(): t.ContentAggregatorResult {
             toolCallDelta.id != null && toolCallDelta.id !== ''
               ? toolCallDelta.id
               : undefined;
-          let contentIndex = getToolCallContentIndex(explicitToolCallId);
+          let contentIndex = claimToolCallContentIndex(
+            explicitToolCallId,
+            runStep
+          );
           if (contentIndex == null && chunkIndex != null) {
             contentIndex = toolStepContent.chunkIndices.get(chunkIndex);
           }

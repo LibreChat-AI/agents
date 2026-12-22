@@ -554,6 +554,7 @@ function describeOfferedShape(value: unknown): string {
 
 type AssistantBatch = {
   message: AIMessage;
+  index: number;
 };
 
 function findAssistantBatch(
@@ -562,7 +563,7 @@ function findAssistantBatch(
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (isAIMessage(message)) {
-      return { message };
+      return { message, index: i };
     }
   }
   return undefined;
@@ -6739,17 +6740,20 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         );
       }
 
-      const toolMessageIds: Set<string> = new Set(
-        messages
-          .filter((msg) => msg._getType() === 'tool')
-          .map((msg) => (msg as ToolMessage).tool_call_id)
-      );
-
       const assistantBatch = findAssistantBatch(messages);
       if (assistantBatch == null) {
         throw new Error('ToolNode only accepts AIMessages as input.');
       }
       const aiMessage = assistantBatch.message;
+      /** Providers may repeat a call id in a later round, so only results that
+       *  follow this assistant message answer its calls. */
+      const toolMessageIds = new Set<string>();
+      for (let i = assistantBatch.index + 1; i < messages.length; i++) {
+        const message = messages[i];
+        if (message._getType() === 'tool') {
+          toolMessageIds.add((message as ToolMessage).tool_call_id);
+        }
+      }
       replayBatchKey =
         getToolBatchReplayScope(config) == null
           ? undefined
@@ -7199,6 +7203,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           typeof result.content === 'string' ? result.content : '',
           config
         );
+      }
+      /** The batch finished, so no resume can re-enter it: a later round that
+       *  repeats one of these ids takes a turn of its own. */
+      for (const call of filteredCalls) {
+        this.directPathTurns.delete(call.id ?? '');
       }
     }
 
