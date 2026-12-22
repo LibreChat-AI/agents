@@ -1801,8 +1801,11 @@ export async function tryFallbackProviders({
   prepareProviderRequest: prepareFallbackRequest,
   prepareProviderMessages,
   invokeModel = attemptInvoke,
+  toolNameMaxLength,
 }: {
   fallbacks: t.FallbackConfig[];
+  /** The primary's limit, used by each fallback that sets none. */
+  toolNameMaxLength?: number;
   /** Allows callers to retry or validate a completed provider attempt. */
   invokeModel?: typeof attemptInvoke;
   tools?: t.GraphTools;
@@ -1879,7 +1882,10 @@ export async function tryFallbackProviders({
       config?.signal?.throwIfAborted();
       const fbModel = initializeModel({
         provider: fb.provider,
-        clientOptions: fb.clientOptions,
+        clientOptions:
+          toolNameMaxLength == null
+            ? fb.clientOptions
+            : { toolNameMaxLength, ...fb.clientOptions },
         tools: getTools != null ? getTools(fb) : tools,
         ...(disableToolCalling == null ? {} : { disableToolCalling }),
       });

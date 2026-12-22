@@ -189,10 +189,16 @@ function buildSummarizationClientConfig(
     separateSummarizationParameters(parameters);
 
   const isSelfSummarize = provider === (agentContext.provider as string);
+  /** The agent's tools are bound here too, whichever provider summarizes. */
+  const toolNameMaxLength = (
+    agentContext.clientOptions as t.ToolNameOptions | undefined
+  )?.toolNameMaxLength;
+  const inheritedOptions: Record<string, unknown> =
+    toolNameMaxLength == null ? {} : { toolNameMaxLength };
   const baseOptions: Record<string, unknown> =
     isSelfSummarize && agentContext.clientOptions
       ? { ...agentContext.clientOptions }
-      : {};
+      : inheritedOptions;
 
   const clientOptions: Record<string, unknown> = withSummarizationRetryOwner(
     provider,
@@ -1175,6 +1181,9 @@ async function runSummarizationAttempts(
         const fallbackTools = agentContext.getToolsForBinding();
         const fbResult = await tryFallbackProviders({
           fallbacks: boundedFallbacks,
+          toolNameMaxLength: (
+            clientConfig.clientOptions as t.ToolNameOptions | undefined
+          )?.toolNameMaxLength,
           disableToolCalling: true,
           tools: fallbackTools,
           messages,
