@@ -39,6 +39,7 @@ import type * as t from '@langchain/openai';
 import type { SmoothItem, SmoothPiece } from '@/llm/stream/smoother';
 import type { ResponsesReplayPosition } from '@/messages/core';
 import type { SeenScalarMetadata } from './streamMetadata';
+import type { ManagedRequestOptions } from '@/types/llm';
 import type { HeaderValue, HeadersLike } from './types';
 import type { PromptCacheTtl } from '@/messages/cache';
 import {
@@ -67,6 +68,10 @@ import {
   hasToolCallChunks,
   getReasoningKwargsText,
 } from '@/llm/stream/chunkAdapters';
+import {
+  projectStableInstructions,
+  supportsStableBreakpoint,
+} from '@/messages/stableInstructions';
 import {
   splitTypedDeltaContent,
   flattenTypedMessageContent,
@@ -131,24 +136,20 @@ type OpenAICompletionParam =
 type OpenAIClientConfig = NonNullable<
   ConstructorParameters<typeof OpenAIClient>[0]
 >;
-type LibreChatOpenAIFields = t.ChatOpenAIFields & {
-  _lc_stream_delay?: number;
-  firstPartyEndpoint?: boolean;
-  includeReasoningContent?: boolean;
-  includeReasoningDetails?: boolean;
-  convertReasoningDetailsToContent?: boolean;
-  preserveToolCacheControl?: boolean;
-  responsesPromptCache?: boolean;
-  responsesPromptCacheTtl?: PromptCacheTtl;
-  promptCacheExplicit?: boolean;
-  safety_identifier?: string;
-};
-type LibreChatAzureOpenAIFields = t.AzureOpenAIInput & {
-  _lc_stream_delay?: number;
-  firstPartyEndpoint?: boolean;
-  promptCacheExplicit?: boolean;
-  safety_identifier?: string;
-};
+type LibreChatOpenAIFields = t.ChatOpenAIFields &
+  ManagedRequestOptions & {
+    _lc_stream_delay?: number;
+    includeReasoningContent?: boolean;
+    includeReasoningDetails?: boolean;
+    convertReasoningDetailsToContent?: boolean;
+    preserveToolCacheControl?: boolean;
+    responsesPromptCache?: boolean;
+    responsesPromptCacheTtl?: PromptCacheTtl;
+  };
+type LibreChatAzureOpenAIFields = t.AzureOpenAIInput &
+  ManagedRequestOptions & {
+    _lc_stream_delay?: number;
+  };
 type ReasoningCallOptions = {
   reasoning?: OpenAIClient.Reasoning;
   reasoningEffort?: OpenAIClient.Reasoning['effort'];
@@ -232,6 +233,7 @@ function stripResponsesToolCacheControl<T>(tools: T): T {
 }
 
 type ResponsesReplayTarget = {
+  stableBreakpoint?: boolean;
   replayOrigin: string;
   zdrEnabled?: boolean;
 };
@@ -240,6 +242,9 @@ function projectOpenAIResponsesProviderMessages(
   messages: BaseMessage[],
   target: ResponsesReplayTarget
 ): BaseMessage[] {
+  if (target.stableBreakpoint === true) {
+    messages = projectStableInstructions(messages);
+  }
   return projectOpenAIResponsesToolMessageContent(
     stripAnthropicCacheControl(
       stripBedrockCacheControl(projectToolStreamContentForProvider(messages))
@@ -2542,6 +2547,7 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
 
 class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
   protected firstPartyEndpoint?: boolean;
+  readonly stableBreakpoint: boolean;
 
   get replayOrigin(): string {
     return getResponsesReplayOrigin(
@@ -2562,6 +2568,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
 
   constructor(fields?: LibreChatOpenAIFields) {
     super(fields);
+    this.stableBreakpoint = supportsStableBreakpoint(fields);
     this.promptCacheExplicit = fields?.promptCacheExplicit;
     this.firstPartyEndpoint = fields?.firstPartyEndpoint;
     this.responsesPromptCache = fields?.responsesPromptCache;
@@ -2879,6 +2886,7 @@ class LibreChatAzureOpenAICompletions extends OriginalAzureChatOpenAICompletions
 
 class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
   protected firstPartyEndpoint?: boolean;
+  readonly stableBreakpoint: boolean;
 
   get replayOrigin(): string {
     return getResponsesReplayOrigin(
@@ -2904,6 +2912,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
 
   constructor(fields?: LibreChatAzureOpenAIFields) {
     super(fields);
+    this.stableBreakpoint = supportsStableBreakpoint(fields);
     this.promptCacheExplicit = fields?.promptCacheExplicit;
     this.firstPartyEndpoint = fields?.firstPartyEndpoint;
     this.safetyIdentifier = fields?.safety_identifier;
