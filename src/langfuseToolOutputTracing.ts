@@ -35,6 +35,7 @@ import {
   resolveLangfuseConfigForSpan,
 } from '@/langfuseRuntimeScope';
 import { LANGFUSE_OPERATION_METADATA_KEY } from '@/langfuseOperation';
+import { isDroppedThinkingMetadata } from '@/llm/droppedThinking';
 import { DECISION_PROMPT_PREFIX } from '@/decisions/traceMarker';
 import { maskLangfuseSpan } from '@/langfuseMask';
 
@@ -1097,7 +1098,10 @@ function isFlattenedTraceIdentity(value: unknown): boolean {
   }
 }
 
-function redactFlattenedMetadata(attributes: Record<string, unknown>): void {
+function redactFlattenedMetadata(
+  span: ReadableSpan,
+  attributes: Record<string, unknown>
+): void {
   const prefixes = [
     `${LangfuseOtelSpanAttributes.OBSERVATION_METADATA}.`,
     `${LangfuseOtelSpanAttributes.TRACE_METADATA}.`,
@@ -1107,9 +1111,12 @@ function redactFlattenedMetadata(attributes: Record<string, unknown>): void {
     if (prefix == null) {
       continue;
     }
+    const name = key.slice(prefix.length);
     if (
-      PRESERVED_TRACE_IDENTITY_KEY_SET.has(key.slice(prefix.length)) &&
-      isFlattenedTraceIdentity(attributes[key])
+      (prefix === prefixes[0] &&
+        isDroppedThinkingMetadata(span, name, attributes[key])) ||
+      (PRESERVED_TRACE_IDENTITY_KEY_SET.has(name) &&
+        isFlattenedTraceIdentity(attributes[key]))
     ) {
       continue;
     }
@@ -1165,7 +1172,7 @@ function redactLangfuseSpanContent(
         attributes[key] = preserveTraceIdentity(attributes[key], redactionText);
       }
     }
-    redactFlattenedMetadata(attributes);
+    redactFlattenedMetadata(span, attributes);
     redactLangfuseSpanStatusContent(span, redactionText);
   } catch {
     for (const key of [...contentKeys, ...metadataKeys]) {
@@ -1174,7 +1181,7 @@ function redactLangfuseSpanContent(
       }
     }
     try {
-      redactFlattenedMetadata(attributes);
+      redactFlattenedMetadata(span, attributes);
       redactLangfuseSpanStatusContent(span, redactionText);
     } catch {
       // Status redaction is best-effort; content attributes above are the

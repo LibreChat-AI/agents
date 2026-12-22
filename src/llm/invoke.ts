@@ -34,6 +34,7 @@ import {
   ProviderTextAttempt,
   createProviderTextRestartCancellation,
   isProviderTextRestartCancellation,
+  getRefusedField,
 } from '@/protection/providerText';
 import {
   inspectProviderMessageProjection,
@@ -65,14 +66,18 @@ import {
   getProviderFamily,
   providerUsesManualToolStream,
 } from '@/llm/providers';
+import {
+  getDroppedThinking,
+  removeDroppedThinking,
+} from '@/llm/droppedThinking';
 import { getContextOverflowInfo, isProviderCancellation } from '@/utils/errors';
 import { ChatModelStreamHandler, dispatchesChatModelStream } from '@/stream';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
+import { emitAgentLog, safeDispatchCustomEvent } from '@/utils/events';
 import { withProviderTextBoundary } from '@/llm/providerTextBoundary';
 import { getModelCallbackRunManager } from '@/llm/modelCallbackRun';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { resolveClientOptionsModel } from '@/llm/request';
-import { safeDispatchCustomEvent } from '@/utils/events';
 import { appendCallbacks } from '@/utils/callbacks';
 import { composeAbortSignals } from '@/utils/misc';
 import { initializeModel } from '@/llm/init';
@@ -897,6 +902,7 @@ export async function attemptInvoke(
     prepared?.finish(preparedAttempt, calls);
     return result;
   } catch (error) {
+    reportRefusedField(error, provider, stampedConfig);
     if (policy != null && config?.signal?.aborted === true) {
       const reason: unknown = config.signal.reason;
       if (
@@ -954,6 +960,58 @@ export async function attemptInvoke(
       releaseStreamLimitGeneration(leaseTarget, generationKey);
     }
   }
+}
+
+function getLogIds(config: RunnableConfig): {
+  runId?: string;
+  agentId?: string;
+} {
+  const runId: unknown = config.configurable?.run_id;
+  const agentId: unknown = config.metadata?.agentId;
+  return {
+    ...(typeof runId === 'string' ? { runId } : {}),
+    ...(typeof agentId === 'string' ? { agentId } : {}),
+  };
+}
+
+/** Names the response field that text protection refused. The error itself does not. */
+function reportRefusedField(
+  error: unknown,
+  provider: t.ProviderName,
+  config: RunnableConfig
+): void {
+  const field = getRefusedField(error);
+  if (field == null) {
+    return;
+  }
+  emitAgentLog(
+    config,
+    'warn',
+    'protection',
+    'Text protection refused a provider response field',
+    { provider, field },
+    getLogIds(config)
+  );
+}
+
+/** One log per model call in which the provider dropped thinking blocks from the request. */
+function reportDroppedThinking(
+  message: BaseMessage | undefined,
+  config: RunnableConfig
+): void {
+  const dropped = getDroppedThinking(message);
+  if (dropped == null) {
+    return;
+  }
+  const { model, count, reasons, firstPath } = dropped;
+  emitAgentLog(
+    config,
+    'warn',
+    'thinking',
+    'Provider dropped thinking blocks from the request',
+    { model, dropped: count, reasons, firstPath },
+    getLogIds(config)
+  );
 }
 
 async function attemptInvokeBody(
@@ -1560,6 +1618,7 @@ async function attemptInvokeBody(
         throw error;
       }
     } finally {
+      reportDroppedThinking(finalChunk, config);
       attemptActive = false;
       unsubscribeWake?.();
       clearTimeout(restartGraceTimer);
@@ -1692,6 +1751,7 @@ async function attemptInvokeBody(
       throw new Error(EMPTY_PROVIDER_RESPONSE_MESSAGE);
     }
 
+    removeDroppedThinking(finalChunk);
     if (preemptAction === 'none') {
       onModelComplete?.(snapshotValidatedModelChunk(finalChunk));
     }
@@ -1711,6 +1771,8 @@ async function attemptInvokeBody(
     await model.invoke(messagesForProvider, invocationConfig),
     false
   );
+  reportDroppedThinking(finalMessage, config);
+  removeDroppedThinking(finalMessage);
   onModelComplete?.(finalMessage);
   if ((finalMessage.tool_calls?.length ?? 0) > 0) {
     finalMessage.tool_calls = finalMessage.tool_calls?.filter(

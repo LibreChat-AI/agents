@@ -48,6 +48,7 @@ import {
   resolveStreamDelay,
   isSignalAborted,
 } from '@/llm/stream/smoother';
+import { FINAL_DROPPED_THINKING_KEY } from '@/llm/droppedThinking';
 import { convertAnthropicStream } from './utils/stream_events';
 import { getCurrentClaudeDefaultMaxTokens } from './defaults';
 import { withCurrentTurnContainer } from './utils/container';
@@ -790,7 +791,14 @@ export class CustomAnthropic extends ChatAnthropicMessages {
       content,
       additionalKwargs
     );
-    const { role: _role, type: _type, ...rest } = additionalKwargs;
+    const {
+      role: _role,
+      type: _type,
+      input_transformations: _transformations,
+      ...rest
+    } = additionalKwargs as typeof additionalKwargs & {
+      input_transformations?: unknown;
+    };
     return { generations, llmOutput: rest };
   }
 
@@ -904,7 +912,8 @@ export class CustomAnthropic extends ChatAnthropicMessages {
           (token === '' &&
             (chunk.usage_metadata != null ||
               chunk.id != null ||
-              chunk.additional_kwargs.container != null))
+              chunk.additional_kwargs.container != null ||
+              chunk.additional_kwargs[FINAL_DROPPED_THINKING_KEY] != null))
         ) {
           yield {
             text: '',
