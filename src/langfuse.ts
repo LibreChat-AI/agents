@@ -18,11 +18,14 @@ import type {
   UsageMetadata,
 } from '@langchain/core/messages';
 import type {
+  LangfuseGeneration,
+  PropagateAttributesParams,
+} from '@langfuse/tracing';
+import type {
   ChatGeneration,
   Generation,
   LLMResult,
 } from '@langchain/core/outputs';
-import type { PropagateAttributesParams } from '@langfuse/tracing';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { Context, SpanContext } from '@opentelemetry/api';
 import type { ToolCall } from '@langchain/core/messages/tool';
@@ -54,9 +57,10 @@ import {
   readPreemptRestartedRun,
   PREEMPT_RESTART_CONTROL_FLOW,
 } from '@/llm/preempt';
+import { getDroppedThinkingMetadata } from '@/llm/droppedThinking';
 import { filterCallbacks, findCallback } from '@/utils/callbacks';
-import { isPresent, parseBooleanEnv } from '@/utils/misc';
 import { AGENT_MODEL_CALL_RUN_NAME, Constants } from '@/common';
+import { isPresent, parseBooleanEnv } from '@/utils/misc';
 
 export {
   hasLangfuseConfigCredentials,
@@ -739,6 +743,20 @@ class ScopedLangfuseCallbackHandler extends CallbackHandler {
     return super.handleChainEnd(...args);
   }
 
+  /** Written before the base handler ends the span, and from the unmasked message. */
+  private recordDroppedThinking(output: LLMResult, runId: string): void {
+    const generation = output.generations.at(-1)?.at(-1) as
+      | Partial<ChatGeneration>
+      | undefined;
+    const metadata = getDroppedThinkingMetadata(generation?.message);
+    if (metadata != null) {
+      const observation = this['runMap'].get(runId) as
+        | LangfuseGeneration
+        | undefined;
+      observation?.update({ metadata });
+    }
+  }
+
   /** Keeps usage and response metadata so cost tracking survives the mask. */
   private maskGenerations(output: LLMResult): LLMResult {
     const mask = this.generationMask;
@@ -853,6 +871,7 @@ class ScopedLangfuseCallbackHandler extends CallbackHandler {
     runId: string,
     parentRunId?: string
   ): Promise<void> {
+    this.recordDroppedThinking(output, runId);
     return super.handleLLMEnd(
       this.maskGenerations(normalizeBedrockUsageForLangfuse(output)),
       runId,

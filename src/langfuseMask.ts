@@ -3,6 +3,7 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import type { AttributeValue } from '@opentelemetry/api';
 import type { JsonValue } from '@/session/types';
 import type * as t from '@/types';
+import { isDroppedThinkingMetadata } from '@/llm/droppedThinking';
 
 const A = LangfuseOtelSpanAttributes;
 
@@ -46,7 +47,8 @@ const KEPT = new Set<string>([
 ]);
 
 /** Metadata also rides flattened, one attribute per entry. */
-const FLATTENED = [`${A.OBSERVATION_METADATA}.`, `${A.TRACE_METADATA}.`];
+const METADATA_PREFIX = `${A.OBSERVATION_METADATA}.`;
+const FLATTENED = [METADATA_PREFIX, `${A.TRACE_METADATA}.`];
 
 /** Content blocks that carry media, which no text scan can read. */
 const MEDIA = new Set([
@@ -260,6 +262,14 @@ function flattened(key: string): string | undefined {
   return FLATTENED.find((prefix) => key.startsWith(prefix));
 }
 
+/** A count and known reason names this package wrote itself, so there is nothing to mask. */
+function isKeptMetadata(key: string, value: unknown): boolean {
+  return (
+    key.startsWith(METADATA_PREFIX) &&
+    isDroppedThinkingMetadata(key.slice(METADATA_PREFIX.length), value)
+  );
+}
+
 /**
  * The part that needs no scan, done before the first await: whatever is not
  * classified is removed, and failure text is replaced.
@@ -273,6 +283,9 @@ function close(
   for (const key of Object.keys(span.attributes)) {
     if (REPLACED.has(key)) {
       span.attributes[key] = redaction;
+      continue;
+    }
+    if (isKeptMetadata(key, span.attributes[key])) {
       continue;
     }
     if (SCANNED.has(key) || flattened(key) != null) {
@@ -344,7 +357,7 @@ function blank(span: MutableSpan, pending: string[], redaction: string): void {
     span.attributes[key] = redaction;
   }
   for (const key of Object.keys(span.attributes)) {
-    if (flattened(key) != null) {
+    if (flattened(key) != null && !isKeptMetadata(key, span.attributes[key])) {
       delete span.attributes[key];
     }
   }

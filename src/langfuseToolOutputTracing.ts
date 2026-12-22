@@ -35,6 +35,7 @@ import {
   resolveLangfuseConfigForSpan,
 } from '@/langfuseRuntimeScope';
 import { LANGFUSE_OPERATION_METADATA_KEY } from '@/langfuseOperation';
+import { isDroppedThinkingMetadata } from '@/llm/droppedThinking';
 import { DECISION_PROMPT_PREFIX } from '@/decisions/traceMarker';
 import { maskLangfuseSpan } from '@/langfuseMask';
 
@@ -1107,9 +1108,11 @@ function redactFlattenedMetadata(attributes: Record<string, unknown>): void {
     if (prefix == null) {
       continue;
     }
+    const name = key.slice(prefix.length);
     if (
-      PRESERVED_TRACE_IDENTITY_KEY_SET.has(key.slice(prefix.length)) &&
-      isFlattenedTraceIdentity(attributes[key])
+      isDroppedThinkingMetadata(name, attributes[key]) ||
+      (PRESERVED_TRACE_IDENTITY_KEY_SET.has(name) &&
+        isFlattenedTraceIdentity(attributes[key]))
     ) {
       continue;
     }
