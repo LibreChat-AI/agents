@@ -105,8 +105,12 @@ export function getDroppedThinking(
 
 /** Keeps the summary out of graph state, and so out of anything stored or sent again. */
 export function removeDroppedThinking(message: BaseMessage): void {
-  const kwargs = message.additional_kwargs;
+  // A host's own model can return a message without this record.
+  const kwargs = message.additional_kwargs as
+    | BaseMessage['additional_kwargs']
+    | undefined;
   if (
+    kwargs == null ||
     !(DROPPED_THINKING_KEY in kwargs || FINAL_DROPPED_THINKING_KEY in kwargs)
   ) {
     return;
@@ -134,23 +138,29 @@ export function getDroppedThinkingMetadata(
     };
 }
 
+/** What this package wrote on each span. Nothing a caller supplies is ever added here. */
+const recorded = new WeakMap<object, Record<string, string | number>>();
+
+export function markDroppedThinkingMetadata(
+  span: object,
+  metadata: Record<string, string | number>
+): void {
+  recorded.set(span, metadata);
+}
+
 /**
- * Whether an exported metadata entry is one written above. The value is checked too, so content
- * filed under the same name is still masked.
+ * Whether an exported metadata entry is the one this package wrote on this span. The name and the
+ * look of the value are not enough: a caller or a tool can use the same name.
  */
 export function isDroppedThinkingMetadata(
+  span: object,
   key: string,
   value: unknown
 ): boolean {
-  if (key === DROPPED_THINKING_COUNT_METADATA) {
-    return /^\d+$/.test(String(value));
-  }
+  const written = recorded.get(span);
   return (
-    key === DROPPED_THINKING_REASONS_METADATA &&
-    typeof value === 'string' &&
-    value
-      .replace(/^"|"$/g, '')
-      .split(',')
-      .every((reason) => REASONS.includes(reason))
+    written != null &&
+    Object.hasOwn(written, key) &&
+    String(value).replace(/^"|"$/g, '') === String(written[key])
   );
 }

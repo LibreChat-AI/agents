@@ -1,10 +1,14 @@
+import { inspect } from 'node:util';
 import { HumanMessage } from '@langchain/core/messages';
+import { RunnableLambda } from '@langchain/core/runnables';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
+import type { RunnableConfig } from '@langchain/core/runnables';
 import type { ProviderTextProtection } from '@/protection/providerText';
 import type * as t from '@/types';
 import { attemptInvoke, tryFallbackProviders } from '@/llm/invoke';
 import { CustomAnthropic } from '@/llm/anthropic';
-import { Providers } from '@/common';
+import { GraphEvents, Providers } from '@/common';
+import { Run } from '@/run';
 
 type Fields = Record<string, unknown>;
 type Parts = {
@@ -168,12 +172,16 @@ const options = (response: Response, streaming: boolean): t.ClientOptions =>
 /** Everything the caller, a stream consumer, and a callback receive. */
 async function call(
   parts: Parts,
-  path: 'streaming' | 'non-streaming' | 'fallback'
+  path: 'streaming' | 'non-streaming' | 'fallback',
+  logs: unknown[] = []
 ): Promise<{ message: t.BaseGraphState['messages'][number]; seen: string }> {
   const seen: string[] = [];
   const callback = BaseCallbackHandler.fromMethods({
     handleLLMEnd: (output): void => {
       seen.push(JSON.stringify(output));
+    },
+    handleCustomEvent: (name, data): void => {
+      if (name === GraphEvents.ON_AGENT_LOG) logs.push(data);
     },
   });
   callback.awaitHandlers = true;
@@ -191,16 +199,17 @@ async function call(
     },
     providerTextProtection: policy,
   };
-  const config = { callbacks: [callback] };
-  const result =
+  const attempt = (
+    config: RunnableConfig
+  ): Promise<Partial<t.BaseGraphState> | undefined> =>
     path === 'fallback'
-      ? await tryFallbackProviders({
+      ? tryFallbackProviders({
         ...shared,
         fallbacks: [{ provider: Providers.ANTHROPIC, clientOptions }],
         primaryError: new Error('overloaded'),
         config,
       })
-      : await attemptInvoke(
+      : attemptInvoke(
         {
           ...shared,
           model: model as unknown as t.ChatModel,
@@ -208,6 +217,18 @@ async function call(
         },
         config
       );
+  let result: Partial<t.BaseGraphState> | undefined;
+  let error: unknown;
+  // Custom events are dispatched only inside a parent run.
+  await RunnableLambda.from(async (_input: string, config) => {
+    try {
+      result = await attempt(config);
+    } catch (caught) {
+      error = caught;
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  }).invoke('', { callbacks: [callback] });
+  if (error != null) throw error;
   const message = result!.messages![0];
   seen.push(JSON.stringify(message));
   return { message, seen: seen.join('\n') };
@@ -281,37 +302,153 @@ describe.each(paths)(
       expect(seen).not.toContain('opaque-token');
     });
 
-    it.each<[string, Parts]>([
-      ['an unknown field', { message: { note: PROSE } }],
-      ['an unknown field that is null', { message: { note: null } }],
-      ['text in usage', { usage: { service_tier: PROSE } }],
-      ['an unknown text field in usage', { usage: { note: 'text' } }],
+    it.each<[string, Parts, string]>([
+      ['an unknown field', { message: { note: PROSE } }, 'note'],
+      ['an unknown field that is null', { message: { note: null } }, 'note'],
+      [
+        'a field whose name is text',
+        { message: { [PROSE]: null } },
+        '(unreadable name)',
+      ],
+      [
+        'text in usage',
+        { usage: { service_tier: PROSE } },
+        'usage.service_tier',
+      ],
+      [
+        'an unknown text field in usage',
+        { usage: { note: 'text' } },
+        'usage.note',
+      ],
       [
         'text in a container',
         { message: { container: { ...container, id: PROSE } } },
+        'container.id',
       ],
       [
         'an unknown container field',
         { message: { container: { ...container, note: 'x' } } },
+        'container.note',
       ],
       [
         'text in a context edit',
         {
           message: { context_management: { applied_edits: [{ type: PROSE }] } },
         },
+        'context_management',
       ],
       [
         'text in diagnostics',
         { message: { diagnostics: { cache_miss_reason: { type: PROSE } } } },
+        'diagnostics.cache_miss_reason',
       ],
       [
         'text in a refusal category',
         { message: { stop_details: { ...refusal, category: PROSE } } },
+        'stop_details.category',
       ],
-    ])('still refuses %s', async (_name, parts) => {
-      await expect(call(parts, path)).rejects.toMatchObject({
-        name: 'ProviderTextProtectionError',
-      });
-    });
+    ])(
+      'still refuses %s and logs only its name',
+      async (_name, parts, field) => {
+        const logs: unknown[] = [];
+        const error: unknown = await call(parts, path, logs).catch(
+          (reason: unknown) => reason
+        );
+
+        expect(error).toMatchObject({
+          name: 'ProviderTextProtectionError',
+          message: 'Provider text protection: unsupported',
+        });
+        expect(inspect(error, { showHidden: true })).not.toContain(field);
+        expect(logs).toEqual([
+          {
+            level: 'warn',
+            scope: 'protection',
+            message: 'Text protection refused a provider response field',
+            data: { provider: Providers.ANTHROPIC, field },
+          },
+        ]);
+      }
+    );
   }
 );
+
+/** A protected run with a host handler for one event. */
+async function runWith(
+  parts: Parts,
+  event: string
+): Promise<{
+  seen: unknown[];
+  error: unknown;
+}> {
+  const seen: unknown[] = [];
+  const run = await Run.create<t.IState>({
+    runId: 'protected-run',
+    graphConfig: {
+      type: 'standard',
+      llmConfig: {
+        ...options(stream(parts), true),
+        provider: Providers.ANTHROPIC,
+      } as t.LLMConfig,
+      instructions: 'x',
+      tools: [],
+    },
+    providerTextProtection: policy,
+    customHandlers: {
+      [event]: {
+        handle: (_event, data): void => {
+          seen.push(data);
+        },
+      },
+    },
+  });
+  const error: unknown = await run
+    .processStream(
+      { messages: [new HumanMessage('q')] },
+      { version: 'v2', configurable: { thread_id: 'protected-run' } }
+    )
+    .then(
+      () => undefined,
+      (reason: unknown) => reason
+    );
+  return { seen, error };
+}
+
+it('gives the host the refusal category when the model call ends', async () => {
+  const { seen, error } = await runWith(
+    { delta: { stop_reason: 'refusal', stop_details: refusal } },
+    GraphEvents.CHAT_MODEL_END
+  );
+
+  expect(error).toBeUndefined();
+  expect(seen).toEqual([
+    expect.objectContaining({
+      output: expect.objectContaining({
+        additional_kwargs: expect.objectContaining({
+          stop_reason: 'refusal',
+          stop_details: expect.objectContaining({ category: 'cyber' }),
+        }),
+      }),
+    }),
+  ]);
+  expect(JSON.stringify(seen)).not.toContain(PROSE);
+});
+
+it('gives the host the name of a refused field before the run fails', async () => {
+  const { seen, error } = await runWith(
+    { message: { note: PROSE } },
+    GraphEvents.ON_AGENT_LOG
+  );
+
+  expect(error).toMatchObject({
+    message: 'Provider text protection: unsupported',
+  });
+  expect(seen).toContainEqual(
+    expect.objectContaining({
+      scope: 'protection',
+      runId: 'protected-run',
+      data: { provider: Providers.ANTHROPIC, field: 'note' },
+    })
+  );
+  expect(JSON.stringify(seen)).not.toContain(PROSE);
+});

@@ -17,7 +17,6 @@ import { createLangfuseSpanProcessor } from '@/langfuseToolOutputTracing';
 import { getLangfuseSpanProcessorParams } from '@/langfuseSpanRegistry';
 import { attemptInvoke, tryFallbackProviders } from '@/llm/invoke';
 import { withLangfuseRuntimeScope } from '@/langfuseRuntimeScope';
-import { isDroppedThinkingMetadata } from '@/llm/droppedThinking';
 import { CustomAnthropic } from '@/llm/anthropic';
 import { GraphEvents, Providers } from '@/common';
 import { Run } from '@/run';
@@ -454,7 +453,8 @@ describe('dropped thinking in Langfuse', () => {
   async function trace(
     start: unknown,
     privacy?: t.LangfusePrivacyConfig,
-    label = false
+    label = false,
+    callerMetadata?: Record<string, unknown>
   ): Promise<ReadableSpan> {
     const spans: ReadableSpan[] = [];
     const exporter: SpanExporter = {
@@ -504,7 +504,7 @@ describe('dropped thinking in Langfuse', () => {
             provider: Providers.ANTHROPIC,
             onChunk: () => undefined,
           },
-          { callbacks: [handler] }
+          { callbacks: [handler], metadata: callerMetadata }
         )
       );
       await processor.forceFlush();
@@ -565,14 +565,39 @@ describe('dropped thinking in Langfuse', () => {
 
     expect(Object.keys(attributes).join()).not.toContain('droppedThinking');
   });
-});
 
-it('still masks content filed under the same metadata names', () => {
-  expect(
-    isDroppedThinkingMetadata('droppedThinkingBlocks', '"my secret"')
-  ).toBe(false);
-  expect(
-    isDroppedThinkingMetadata('droppedThinkingReasons', '"my secret"')
-  ).toBe(false);
-  expect(isDroppedThinkingMetadata('other', '2')).toBe(false);
+  const caller = {
+    droppedThinkingBlocks: 4815162342,
+    droppedThinkingReasons: 'prefix_binding_mismatch',
+  };
+
+  it('exports what a caller files under the same names when nothing is masked', async () => {
+    const { attributes } = await trace([], undefined, false, caller);
+
+    expect(JSON.stringify(attributes)).toContain('4815162342');
+  });
+
+  it.each([
+    ['metrics only', { mode: 'metricsOnly' }],
+    ['masked text', { mode: 'masked', mask: () => (): string => '[x]' }],
+    ['masked text without a mask', { mode: 'masked' }],
+  ] as const)(
+    'masks what a caller files under the same names with %s',
+    async (_name, privacy) => {
+      for (const start of [[], list]) {
+        const { attributes } = await trace(
+          start,
+          privacy as t.LangfusePrivacyConfig,
+          false,
+          caller
+        );
+        const exported = JSON.stringify(attributes);
+
+        expect(exported).not.toContain('4815162342');
+        expect(exported.includes('prefix_binding_mismatch')).toBe(
+          start.length > 0
+        );
+      }
+    }
+  );
 });

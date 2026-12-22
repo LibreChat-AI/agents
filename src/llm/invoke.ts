@@ -34,6 +34,7 @@ import {
   ProviderTextAttempt,
   createProviderTextRestartCancellation,
   isProviderTextRestartCancellation,
+  getRefusedField,
 } from '@/protection/providerText';
 import {
   inspectProviderMessageProjection,
@@ -901,6 +902,7 @@ export async function attemptInvoke(
     prepared?.finish(preparedAttempt, calls);
     return result;
   } catch (error) {
+    reportRefusedField(error, provider, stampedConfig);
     if (policy != null && config?.signal?.aborted === true) {
       const reason: unknown = config.signal.reason;
       if (
@@ -960,6 +962,38 @@ export async function attemptInvoke(
   }
 }
 
+function getLogIds(config: RunnableConfig): {
+  runId?: string;
+  agentId?: string;
+} {
+  const runId: unknown = config.configurable?.run_id;
+  const agentId: unknown = config.metadata?.agentId;
+  return {
+    ...(typeof runId === 'string' ? { runId } : {}),
+    ...(typeof agentId === 'string' ? { agentId } : {}),
+  };
+}
+
+/** Names the response field that text protection refused. The error itself does not. */
+function reportRefusedField(
+  error: unknown,
+  provider: t.ProviderName,
+  config: RunnableConfig
+): void {
+  const field = getRefusedField(error);
+  if (field == null) {
+    return;
+  }
+  emitAgentLog(
+    config,
+    'warn',
+    'protection',
+    'Text protection refused a provider response field',
+    { provider, field },
+    getLogIds(config)
+  );
+}
+
 /** One log per model call in which the provider dropped thinking blocks from the request. */
 function reportDroppedThinking(
   message: BaseMessage | undefined,
@@ -970,18 +1004,13 @@ function reportDroppedThinking(
     return;
   }
   const { model, count, reasons, firstPath } = dropped;
-  const runId: unknown = config.configurable?.run_id;
-  const agentId: unknown = config.metadata?.agentId;
   emitAgentLog(
     config,
     'warn',
     'thinking',
     'Provider dropped thinking blocks from the request',
     { model, dropped: count, reasons, firstPath },
-    {
-      ...(typeof runId === 'string' ? { runId } : {}),
-      ...(typeof agentId === 'string' ? { agentId } : {}),
-    }
+    getLogIds(config)
   );
 }
 

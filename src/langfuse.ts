@@ -54,10 +54,13 @@ import {
   LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
 } from '@/langfuseToolOutputTracing';
 import {
+  getDroppedThinkingMetadata,
+  markDroppedThinkingMetadata,
+} from '@/llm/droppedThinking';
+import {
   readPreemptRestartedRun,
   PREEMPT_RESTART_CONTROL_FLOW,
 } from '@/llm/preempt';
-import { getDroppedThinkingMetadata } from '@/llm/droppedThinking';
 import { filterCallbacks, findCallback } from '@/utils/callbacks';
 import { AGENT_MODEL_CALL_RUN_NAME, Constants } from '@/common';
 import { isPresent, parseBooleanEnv } from '@/utils/misc';
@@ -753,7 +756,11 @@ class ScopedLangfuseCallbackHandler extends CallbackHandler {
       const observation = this['runMap'].get(runId) as
         | LangfuseGeneration
         | undefined;
-      observation?.update({ metadata });
+      if (observation == null) {
+        return;
+      }
+      markDroppedThinkingMetadata(observation.otelSpan, metadata);
+      observation.update({ metadata });
     }
   }
 

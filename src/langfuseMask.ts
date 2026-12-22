@@ -263,10 +263,14 @@ function flattened(key: string): string | undefined {
 }
 
 /** A count and known reason names this package wrote itself, so there is nothing to mask. */
-function isKeptMetadata(key: string, value: unknown): boolean {
+function isKeptMetadata(span: MutableSpan, key: string): boolean {
   return (
     key.startsWith(METADATA_PREFIX) &&
-    isDroppedThinkingMetadata(key.slice(METADATA_PREFIX.length), value)
+    isDroppedThinkingMetadata(
+      span,
+      key.slice(METADATA_PREFIX.length),
+      span.attributes[key]
+    )
   );
 }
 
@@ -285,7 +289,7 @@ function close(
       span.attributes[key] = redaction;
       continue;
     }
-    if (isKeptMetadata(key, span.attributes[key])) {
+    if (isKeptMetadata(span, key)) {
       continue;
     }
     if (SCANNED.has(key) || flattened(key) != null) {
@@ -357,7 +361,7 @@ function blank(span: MutableSpan, pending: string[], redaction: string): void {
     span.attributes[key] = redaction;
   }
   for (const key of Object.keys(span.attributes)) {
-    if (flattened(key) != null && !isKeptMetadata(key, span.attributes[key])) {
+    if (flattened(key) != null && !isKeptMetadata(span, key)) {
       delete span.attributes[key];
     }
   }

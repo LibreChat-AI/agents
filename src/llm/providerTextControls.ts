@@ -194,6 +194,27 @@ export function withoutRefusalText<T extends Record<string, unknown>>(
   return { ...record, stop_details: rest };
 }
 
+/**
+ * Names a refused field for the server log: its key, and the key inside it when that one alone is
+ * the cause. Never a value. A key that does not look like a field name is not repeated.
+ */
+export function refusedField(
+  key: string,
+  value: unknown,
+  valid: (value: unknown) => boolean = (): boolean => false
+): string {
+  const label = (field: string): string =>
+    /^\w{1,64}$/.test(field) ? field : '(unreadable name)';
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) {
+    return label(key);
+  }
+  const cause = Object.keys(value).find((child) => {
+    const { [child]: _removed, ...rest } = value as Record<string, unknown>;
+    return valid(rest);
+  });
+  return cause == null ? label(key) : `${label(key)}.${label(cause)}`;
+}
+
 const scalarKeys = new Set([
   'id',
   'model',

@@ -22,6 +22,7 @@ import {
   usageMetadata,
   anthropicControls,
   withoutRefusalText,
+  refusedField,
 } from '@/llm/providerTextControls';
 import {
   getStreamedToolCallAdapter,
@@ -29,6 +30,11 @@ import {
   STREAMED_TOOL_CALL_ADAPTER_METADATA_KEY,
   STREAMED_TOOL_CALL_SEAL_METADATA_KEY,
 } from '@/tools/streamedToolCallSeals';
+import {
+  createRefusedFieldError,
+  ProviderTextAttempt,
+  ProviderTextProtectionError,
+} from '@/protection/providerText';
 import {
   GEMINI_PARTS,
   GEMINI_REPLAY_UNSUPPORTED,
@@ -39,10 +45,6 @@ import {
   FINAL_DROPPED_THINKING_KEY,
   isDroppedThinking,
 } from '@/llm/droppedThinking';
-import {
-  ProviderTextAttempt,
-  ProviderTextProtectionError,
-} from '@/protection/providerText';
 import { isProviderTextInput } from '@/protection/providerTextInput';
 import { createProviderTextChunk } from '@/llm/providerTextChunk';
 import { preserveModelInvocationContext } from '@/llm/invocation';
@@ -203,7 +205,11 @@ function validateMetadata(
           typeof value === 'string' ||
           (typeof value === 'number' && Number.isFinite(value)));
     }
-    if (!valid) throw new ProviderTextProtectionError('unsupported');
+    if (!valid) {
+      throw createRefusedFieldError(
+        refusedField(key, value, additionalControls[key])
+      );
+    }
   }
 }
 
@@ -322,7 +328,7 @@ class Candidate {
         (key === '__openai_function_call_ids__' ? stringMap : undefined) ??
         additionalControls[key];
       if (validate == null || !validate(kwargs[key])) {
-        throw new ProviderTextProtectionError('unsupported');
+        throw createRefusedFieldError(refusedField(key, kwargs[key], validate));
       }
     }
     let content: AIMessageChunk['content'];
