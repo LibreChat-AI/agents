@@ -20,8 +20,10 @@ import {
   selectProgrammaticTools,
   type ProgrammaticInvocationParams,
 } from '@/tools/ProgrammaticCallerPolicy';
+import { runWithReferenceFiles } from '@/tools/shellReferences';
 import { Constants } from '@/common';
 import {
+  cleanUpCloudflareReferences,
   clientExecTimeoutMs,
   execWithClientTimeout,
   executeCloudflareCode,
@@ -165,16 +167,21 @@ async function executeGeneratedCloudflareBash(
   const workspaceRoot = getCloudflareWorkspaceRoot(config);
   const shell = config.shell ?? 'bash';
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT;
-  const result = await execWithClientTimeout(
-    sandbox,
-    withInSandboxTimeout(`${shell} -lc ${quoteShell(command)}`, timeoutMs),
-    {
-      cwd: workspaceRoot,
-      env: config.env,
-      timeout: outerTimeoutMs(timeoutMs),
-    },
-    clientExecTimeoutMs(timeoutMs),
-    'cloudflare bash programmatic exec'
+  const result = await runWithReferenceFiles(
+    { script: command },
+    (script) =>
+      execWithClientTimeout(
+        sandbox,
+        withInSandboxTimeout(`${shell} -lc ${quoteShell(script)}`, timeoutMs),
+        {
+          cwd: workspaceRoot,
+          env: config.env,
+          timeout: outerTimeoutMs(timeoutMs),
+        },
+        clientExecTimeoutMs(timeoutMs),
+        'cloudflare bash programmatic exec'
+      ),
+    (cleanUp) => cleanUpCloudflareReferences(cleanUp, config)
   );
   const maxOutputChars = config.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
   return {

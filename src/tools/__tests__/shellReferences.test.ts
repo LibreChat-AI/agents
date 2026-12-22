@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { existsSync } from 'fs';
-import { execFileSync, spawnSync } from 'child_process';
+import { execFileSync, spawn, spawnSync } from 'child_process';
 import { tool } from '@langchain/core/tools';
 import { AIMessage } from '@langchain/core/messages';
 import type { ToolMessage } from '@langchain/core/messages';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type * as t from '@/types';
 import { Constants } from '@/common';
+import { createCloudflareBashProgrammaticToolCallingTool } from '@/tools/cloudflare/CloudflareProgrammaticToolCalling';
 import { executeCloudflareBash } from '@/tools/cloudflare/CloudflareSandboxExecutionEngine';
 import { createLocalBashExecutionTool } from '@/tools/local';
 import { isolateReferenceFiles } from '@/tools/shellReferences';
@@ -24,6 +25,20 @@ const resolveFor = <T>(toolName: string, args: T): T => {
   expect(unresolved).toEqual([]);
   return resolved;
 };
+
+const createSandbox = (): t.CloudflareSandboxRuntime =>
+  ({
+    exec: async (line: string) => {
+      const { status, stdout, stderr } = spawnSync('bash', ['-c', line], {
+        encoding: 'utf8',
+      });
+      return { exitCode: status ?? 1, stdout, stderr };
+    },
+  }) as unknown as t.CloudflareSandboxRuntime;
+
+/** The path a command printed after a `|`. */
+const readPath = (text: string): string =>
+  /\|(\/tmp\/\S+)/.exec(text)?.[1] ?? '/';
 
 describe('tool output references in shell tools', () => {
   it.each([
@@ -95,7 +110,7 @@ describe('tool output references in shell tools', () => {
 
     for (const text of texts) {
       expect(text).toContain(OUTPUT);
-      expect(existsSync(/\|(\/tmp\/\S+)/.exec(text)?.[1] ?? '/')).toBe(false);
+      expect(existsSync(readPath(text))).toBe(false);
     }
   });
 
@@ -121,25 +136,59 @@ describe('tool output references in shell tools', () => {
     const { command } = resolveFor(Constants.BASH_TOOL, {
       command: 'cat {{tool0turn0}}; echo "|{{tool0turn0}}"; exit 3',
     });
-    const sandbox = {
-      exec: async (line: string) => {
-        const { status, stdout, stderr } = spawnSync('bash', ['-c', line], {
-          encoding: 'utf8',
-        });
-        return { exitCode: status ?? 1, stdout, stderr };
-      },
-    } as unknown as t.CloudflareSandboxRuntime;
-
     const result = await executeCloudflareBash(command, {
-      sandbox,
+      sandbox: createSandbox(),
       workspaceRoot: '/',
     });
 
     expect(result.exitCode).toBe(3);
     expect(result.stdout).toContain(OUTPUT);
-    expect(existsSync(/\|(\/tmp\/\S+)/.exec(result.stdout)?.[1] ?? '/')).toBe(
-      false
+    expect(existsSync(readPath(result.stdout))).toBe(false);
+  });
+
+  it('removes the files after run_tools_with_bash in a remote sandbox', async () => {
+    const bash = createCloudflareBashProgrammaticToolCallingTool({
+      sandbox: createSandbox(),
+      workspaceRoot: '/',
+    });
+
+    const text = String(
+      await bash.invoke(
+        resolveFor(Constants.BASH_PROGRAMMATIC_TOOL_CALLING, {
+          code: 'cat {{tool0turn0}}; echo "|{{tool0turn0}}"',
+        })
+      )
     );
+
+    expect(text).toContain(OUTPUT);
+    expect(existsSync(readPath(text))).toBe(false);
+  });
+
+  it('writes the files where a configured launcher runs the command', async () => {
+    const present: boolean[] = [];
+    const launch = ((command, args, options) => {
+      const path = /\/tmp\/\S+-[0-9a-f-]{36}\/tool0turn0/.exec(args.join(' '))?.[0];
+      if (path != null) {
+        present.push(existsSync(path));
+      }
+      return spawn(command, args, options);
+    }) as t.LocalSpawn;
+    const bash = createLocalBashExecutionTool({
+      config: { readOnly: true, exec: { spawn: launch } },
+    });
+
+    const text = String(
+      await bash.invoke(
+        resolveFor(Constants.BASH_TOOL, {
+          command: 'cat {{tool0turn0}}; echo "|{{tool0turn0}}"',
+        })
+      )
+    );
+
+    expect(text).toContain(OUTPUT);
+    /** Nothing is on this machine before the launcher starts the command. */
+    expect(present).not.toContain(true);
+    expect(existsSync(readPath(text))).toBe(false);
   });
 
   it.each([

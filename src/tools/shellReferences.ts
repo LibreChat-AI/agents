@@ -124,21 +124,31 @@ export function isolateReferenceFiles(
 }
 
 /**
- * Writes the referenced outputs directly, runs the rest of the script and
- * removes the files. A local command then needs no write access of its own to
- * read a reference, and nothing stays behind on the machine.
+ * Runs a script with its referenced outputs in files, and removes the files.
+ *
+ * When Node shares the machine with the shell it writes the files itself, so
+ * the command needs no write access of its own to read a reference. Elsewhere
+ * the script writes them where it runs, and `cleanUp` runs a command there.
  */
 export async function runWithReferenceFiles<T>(
-  input: { script: string; args: readonly string[] },
-  run: (script: string, args: string[]) => Promise<T>
+  input: { script: string; args?: readonly string[] },
+  run: (script: string, args: string[]) => Promise<T>,
+  cleanUp?: (command: string) => Promise<unknown>
 ): Promise<T> {
   const { script, args, directories } = isolateReferenceFiles(
     input.script,
-    input.args
+    input.args ?? []
   );
-  if (process.platform === 'win32' && directories.length > 0) {
-    /** The shell's `/tmp` is not a path Node can write to there. */
-    return run(`trap 'rm -rf ${directories.join(' ')}' EXIT\n${script}`, args);
+  if (directories.length === 0) {
+    return run(script, args);
+  }
+  if (cleanUp != null) {
+    try {
+      return await run(script, args);
+    } finally {
+      /** A failed cleanup must not replace the result of the command. */
+      await cleanUp(`rm -rf ${directories.join(' ')}`).catch(() => undefined);
+    }
   }
   try {
     for (const [, directory, , key, output] of script.matchAll(FILE_BLOCK)) {
