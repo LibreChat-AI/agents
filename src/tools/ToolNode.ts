@@ -3595,6 +3595,57 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 approvalBaseline
               ),
             };
+            const editedReferenceError = this.unresolvedReferenceMessage(
+              call,
+              inputResolution,
+              referenceView
+            );
+            if (editedReferenceError != null)
+              return persistOutput(editedReferenceError);
+            const editedArgs = effectiveCall.args as Record<string, unknown>;
+            const editedBaseline =
+              referenceView == null
+                ? undefined
+                : snapshotResolvedArgs(editedArgs);
+            const beforeRecheck = serializeForComparison(editedArgs);
+            const recheck = await this.recheckEditedInput({
+              call,
+              args: editedArgs,
+              stepId,
+              turn,
+              runId,
+              threadId,
+            });
+            const newContexts = recheck.additionalContexts.filter(
+              (context) => !preResult.additionalContexts.includes(context)
+            );
+            replayAdditionalContexts.push(...newContexts);
+            batchContext.additionalContextsSink?.push(...newContexts);
+            if (recheck.decision === 'deny') {
+              return persistOutput(
+                this.blockDirectCall({
+                  call,
+                  resolvedArgs: editedArgs,
+                  reason: recheck.reason ?? 'Blocked by hook',
+                  hookRegistry,
+                  runId,
+                  threadId,
+                }),
+                editedArgs
+              );
+            }
+            /** As in the first pass, a hook may also edit the input in place. */
+            const recheckedArgs = recheck.updatedInput ?? editedArgs;
+            if (
+              recheck.updatedInput != null ||
+              serializeForComparison(editedArgs) !== beforeRecheck
+            ) {
+              templateArgs = recheckedArgs;
+            }
+            effectiveCall = {
+              ...call,
+              args: resolveDirectArgs(recheckedArgs, editedBaseline),
+            };
             // fall through to executing the edited call
           }
           if (declaredType !== 'approve' && declaredType !== 'edit') {
@@ -3826,6 +3877,50 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       decision: 'ask',
       reason: 'Approval policy could not be evaluated',
     };
+  }
+
+  /**
+   * Runs the `PreToolUse` hooks on arguments an approver edited, which the hooks
+   * have not seen. A deny and an `updatedInput` rewrite apply as usual; an ask
+   * needs no second prompt, since the approver has just answered it. One-shot
+   * hooks already ran for this call and are not run again. The edit may contain
+   * a hook's earlier rewrite, so rewrites should give the same result twice.
+   */
+  private async recheckEditedInput(args: {
+    call: ToolCall;
+    args: Record<string, unknown>;
+    stepId: string;
+    turn: number;
+    runId: string;
+    threadId: string | undefined;
+  }): Promise<AggregatedHookResult> {
+    const { call, stepId, turn, runId, threadId } = args;
+    const unchanged: AggregatedHookResult = {
+      additionalContexts: [],
+      injectedMessages: [],
+      errors: [],
+    };
+    if (this.hookRegistry?.hasHookFor('PreToolUse', runId) !== true) {
+      return unchanged;
+    }
+    return executeHooks({
+      registry: this.hookRegistry,
+      input: {
+        hook_event_name: 'PreToolUse',
+        runId,
+        threadId,
+        agentId: this.agentId,
+        executionContext: this.executionContext,
+        executingAgentId: this.executingAgentId,
+        toolName: call.name,
+        toolInput: args.args,
+        toolUseId: call.id ?? '',
+        stepId,
+        turn,
+      },
+      sessionId: runId,
+      matchQuery: call.name,
+    }).catch(() => unchanged);
   }
 
   private blockDirectCall(args: {
@@ -5057,6 +5152,28 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             }
             applyInputOverride(entry, updatedInput as Record<string, unknown>);
             if (rejectReferences(entry)) continue;
+            referenceBaselines?.set(entry, snapshotResolvedArgs(entry.args));
+            const recheck = await this.recheckEditedInput({
+              call: entry.call,
+              args: entry.args,
+              stepId: entry.stepId,
+              turn: this.toolUsageCount.get(entry.call.name) ?? 0,
+              runId,
+              threadId,
+            });
+            for (const context of recheck.additionalContexts) {
+              if (!batchAdditionalContexts.includes(context)) {
+                batchAdditionalContexts.push(context);
+              }
+            }
+            if (recheck.decision === 'deny') {
+              blockEntry(entry, recheck.reason ?? 'Blocked by hook');
+              continue;
+            }
+            if (recheck.updatedInput != null || referenceView != null) {
+              applyInputOverride(entry, recheck.updatedInput ?? entry.args);
+              if (rejectReferences(entry)) continue;
+            }
             approvedEntries.push(entry);
             continue;
           }
