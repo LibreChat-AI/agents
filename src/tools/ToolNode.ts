@@ -5948,8 +5948,16 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private getReferenceOptions({ name, id }: ToolCall): ResolveOptions {
     return {
       substituteIntentKey: this.toolDeclaresBusinessIntent(name),
-      call: { name, id: id ?? '' },
+      call: { name, id: id ?? '', defaultLang: this.getDefaultLang(name) },
     };
+  }
+
+  /** The default a tool declares for its `lang` parameter, if it has one. */
+  private getDefaultLang(name: string): string | undefined {
+    const instance = this.toolMap.get(name) as
+      | { schema?: { properties?: { lang?: { default?: string } } } }
+      | undefined;
+    return instance?.schema?.properties?.lang?.default;
   }
 
   /**

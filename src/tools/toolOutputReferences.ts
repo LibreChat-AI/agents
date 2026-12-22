@@ -192,7 +192,7 @@ export type ResolveOptions = {
   previouslyResolved?: Record<string, unknown> | string;
   /** The call the arguments belong to. If it runs a shell script, references
    *  become files the script can read. */
-  call?: { name: string; id: string };
+  call?: { name: string; id: string; defaultLang?: string };
 };
 
 /**
@@ -565,7 +565,8 @@ export class ToolOutputReferenceRegistry {
       call != null
         ? getShellScriptKey(
           call.name,
-          typeof args === 'string' ? parseStringifiedArgsObject(args) : args
+          typeof args === 'string' ? parseStringifiedArgsObject(args) : args,
+          call.defaultLang
         )
         : undefined;
     const files =

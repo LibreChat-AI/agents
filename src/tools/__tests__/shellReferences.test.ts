@@ -9,7 +9,11 @@ import type * as t from '@/types';
 import { Constants } from '@/common';
 import { createCloudflareBashProgrammaticToolCallingTool } from '@/tools/cloudflare/CloudflareProgrammaticToolCalling';
 import { executeCloudflareBash } from '@/tools/cloudflare/CloudflareSandboxExecutionEngine';
-import { createLocalBashExecutionTool } from '@/tools/local';
+import { createCloudflareProgrammaticToolCallingTool } from '@/tools/cloudflare';
+import {
+  createLocalBashExecutionTool,
+  createLocalProgrammaticToolCallingTool,
+} from '@/tools/local';
 import { isolateReferenceFiles } from '@/tools/shellReferences';
 import { ToolNode } from '@/tools/ToolNode';
 import { ToolOutputReferenceRegistry } from '@/tools/toolOutputReferences';
@@ -40,6 +44,31 @@ const createSandbox = (): t.CloudflareSandboxRuntime =>
 const readPath = (text: string): string =>
   /\|(\/tmp\/\S+)/.exec(text)?.[1] ?? '/';
 
+/** Calls a tool, or `lookup` (which returns OUTPUT), through one ToolNode. */
+const createRun = (
+  shell: t.GenericTool
+): ((name: string, args: ToolCall['args']) => Promise<string>) => {
+  const lookup = tool(async () => OUTPUT, {
+    name: 'lookup',
+    schema: z.object({}),
+  });
+  const node = new ToolNode({
+    tools: [lookup, shell],
+    toolOutputReferences: { enabled: true },
+  });
+  return async (name, args) => {
+    const { messages } = (await node.invoke(
+      {
+        messages: [
+          new AIMessage({ content: '', tool_calls: [{ id: name, name, args }] }),
+        ],
+      },
+      { configurable: { run_id: 'run' } }
+    )) as { messages: ToolMessage[] };
+    return String(messages[0].content);
+  };
+};
+
 describe('tool output references in shell tools', () => {
   it.each([
     { toolName: Constants.BASH_TOOL, key: 'command', extra: {} },
@@ -55,10 +84,6 @@ describe('tool output references in shell tools', () => {
     },
   ])('reads the exact output from a file ($toolName)', async (variant) => {
     const { toolName, key, extra } = variant;
-    const lookup = tool(async () => OUTPUT, {
-      name: 'lookup',
-      schema: z.object({}),
-    });
     const shell = tool(
       async (input) =>
         execFileSync('bash', [
@@ -67,27 +92,45 @@ describe('tool output references in shell tools', () => {
         ]).toString(),
       { name: toolName, schema: z.object({ [key]: z.string(), lang: z.string().optional() }) }
     );
-    const node = new ToolNode({
-      tools: [lookup, shell],
-      toolOutputReferences: { enabled: true },
-    });
-    const run = async (name: string, args: ToolCall['args']): Promise<string> => {
-      const { messages } = (await node.invoke(
-        {
-          messages: [
-            new AIMessage({ content: '', tool_calls: [{ id: name, name, args }] }),
-          ],
-        },
-        { configurable: { run_id: 'run' } }
-      )) as { messages: ToolMessage[] };
-      return String(messages[0].content);
-    };
+    const run = createRun(shell as unknown as t.GenericTool);
 
     await run('lookup', {});
 
     expect(
       await run(toolName, { ...extra, [key]: 'cat \'{{tool0turn0}}\' "{{tool0turn0}}"' })
     ).toContain(OUTPUT + OUTPUT);
+  });
+
+  it.each([
+    { engine: 'local', create: () => createLocalProgrammaticToolCallingTool() },
+    {
+      engine: 'Cloudflare',
+      create: () =>
+        createCloudflareProgrammaticToolCallingTool({
+          sandbox: createSandbox(),
+          workspaceRoot: '/',
+        }),
+    },
+  ])('uses a file in run_tools_with_code with bash ($engine)', async ({ create }) => {
+    const run = createRun(create());
+    const name = Constants.PROGRAMMATIC_TOOL_CALLING;
+    await run('lookup', {});
+
+    expect(
+      await run(name, { code: 'cat {{tool0turn0}}', tool_manifest: [] })
+    ).toContain(OUTPUT);
+  });
+
+  it('inserts the output itself in run_tools_with_code with Python', async () => {
+    const run = createRun(createLocalProgrammaticToolCallingTool());
+    await run('lookup', {});
+
+    const text = await run(Constants.PROGRAMMATIC_TOOL_CALLING, {
+      lang: 'py',
+      code: 'print(r\'\'\'{{tool0turn0}}\'\'\')',
+      tool_manifest: [],
+    });
+    expect(text).toContain('"quoted" $(echo expanded)');
   });
 
   it('keeps identical local calls that overlap apart and removes their files', async () => {
@@ -194,6 +237,8 @@ describe('tool output references in shell tools', () => {
   it.each([
     { toolName: 'search', extra: {} },
     { toolName: Constants.EXECUTE_CODE, extra: { lang: 'py' } },
+    /** Without a tool that defaults to bash, this is the Python engine. */
+    { toolName: Constants.PROGRAMMATIC_TOOL_CALLING, extra: {} },
   ])('still inserts the output itself in $toolName', ({ toolName, extra }) => {
     expect(resolveFor(toolName, { ...extra, code: 'a {{tool0turn0}}' })).toEqual(
       { ...extra, code: `a ${OUTPUT}` }

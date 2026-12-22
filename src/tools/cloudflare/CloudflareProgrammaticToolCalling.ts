@@ -16,6 +16,7 @@ import {
   normalizeToBashIdentifier,
 } from '@/tools/BashProgrammaticToolCalling';
 import {
+  resolveProgrammaticRuntime,
   resolveProgrammaticToolDefinitions,
   selectProgrammaticTools,
   type ProgrammaticInvocationParams,
@@ -221,11 +222,6 @@ function createCloudflareBashProgrammaticToolCallingSchema(
       timeout: createTimeoutSchema(config.timeoutMs),
     },
   } as const;
-}
-
-function resolveRuntime(params: ProgrammaticParams): 'python' | 'bash' {
-  const raw = params.lang ?? params.runtime ?? params.language ?? 'bash';
-  return raw === 'py' || raw === 'python' ? 'python' : 'bash';
 }
 
 function filterNativeTools(toolDefs: t.LCTool[]): t.LCTool[] {
@@ -1136,7 +1132,7 @@ export function createCloudflareProgrammaticToolCallingTool(
         params,
         config,
         cloudflareConfig,
-        runtime: resolveRuntime(params),
+        runtime: resolveProgrammaticRuntime(params),
       });
     },
     {

@@ -1,6 +1,7 @@
 import { join } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { mkdir, rm, writeFile } from 'fs/promises';
+import { resolveProgrammaticRuntime } from '@/tools/ProgrammaticCallerPolicy';
 import { Constants } from '@/common';
 
 /** Argument that holds the script, for each tool that only runs shell scripts. */
@@ -12,11 +13,22 @@ const SCRIPT_KEYS: Readonly<Record<string, string | undefined>> = {
 const FILE_BLOCK =
   /^mkdir -p -m 700 (\/tmp\/lc-ref-([0-9a-f]{32})(?:-[0-9a-f-]{36})?)\nhead -c \d+ > \1\/(tool\d+turn\d+) << 'LC_REF_\2'\n([\s\S]*?)\nLC_REF_\2\n/gm;
 
-/** The argument that holds the call's shell script, if the call runs one. */
+/**
+ * The argument that holds the call's shell script, if the call runs one.
+ * `defaultLang` is the default the tool declares for its `lang` parameter.
+ */
 export function getShellScriptKey(
   toolName: string,
-  args: unknown
+  args: unknown,
+  defaultLang?: string
 ): string | undefined {
+  if (toolName === Constants.PROGRAMMATIC_TOOL_CALLING) {
+    /** Only the engines that default to bash can run it here. */
+    return defaultLang === 'bash' &&
+      resolveProgrammaticRuntime(args ?? {}) === 'bash'
+      ? 'code'
+      : undefined;
+  }
   if (toolName === Constants.EXECUTE_CODE) {
     return (args as { lang?: unknown } | null)?.lang === 'bash'
       ? 'code'
