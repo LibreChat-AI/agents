@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
+import { AIMessageChunk } from '@langchain/core/messages';
+import { ChatGenerationChunk } from '@langchain/core/outputs';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager';
 import type { ChatModelStreamEvent } from '@langchain/core/language_models/event';
-import type { ChatGenerationChunk, ChatResult } from '@langchain/core/outputs';
+import type { ChatResult } from '@langchain/core/outputs';
+import type { ToolCallChunk } from '@langchain/core/messages/tool';
 import type { BaseMessage } from '@langchain/core/messages';
 import { GEMINI_PARTS } from '@/llm/google/utils/signatures';
 
@@ -30,6 +33,7 @@ const CALL_BLOCK_TYPES: ReadonlySet<unknown> = new Set([
   'tool_call_chunk',
   'invalid_tool_call',
   'function_call',
+  'custom_tool_call',
 ]);
 
 const CALL_BLOCK_KEYS = ['functionCall', 'functionResponse', 'toolUse'] as const;
@@ -40,7 +44,9 @@ const CALL_LIST_KEYS = [
   'invalid_tool_calls',
 ] as const;
 
-const CHOICE_KEYS = [
+/** Call options that name tools. */
+const OPTION_KEYS = [
+  'tools',
   'tool_choice',
   'allowedFunctionNames',
   'allowed_function_names',
@@ -168,16 +174,33 @@ class ToolNames {
 
   constructor(
     readonly limit: number,
-    tools: readonly unknown[] = []
+    tools?: unknown
   ) {
+    if (tools != null) this.reserve(tools);
+  }
+
+  /** Short names must be known up front, since a long one may not take them. */
+  private reserve(tools: unknown): void {
     const long: string[] = [];
     renameTool(tools, (name) => {
-      if (name.length > limit) long.push(name);
+      if (name.length > this.limit) long.push(name);
       else this.taken.add(name);
       return name;
     });
     /** Sorted so that a digest clash resolves the same way in any tool order. */
     for (const name of long.sort()) this.shorten(name);
+  }
+
+  /** Tools can be given, and one of them forced, on binding or on each call. */
+  shortenOptions<T extends object>(options: T): T {
+    const { tools } = options as Fields;
+    if (tools != null) this.reserve(tools);
+    return withFields(
+      options,
+      mapFields(options, OPTION_KEYS, (value) =>
+        renameTool(value, this.shorten)
+      )
+    );
   }
 
   readonly shorten: Rename = (name) => {
@@ -203,7 +226,7 @@ class ToolNames {
 
   /** Whether `text` could still grow into a short name. */
   isPartial(text: string): boolean {
-    if (this.taken.has(text)) return false;
+    if (this.full.has(text)) return false;
     for (const name of this.full.keys()) {
       if (name.startsWith(text)) return true;
     }
@@ -211,59 +234,134 @@ class ToolNames {
   }
 }
 
+/** The part of a streamed call that holds its name and arguments. */
+function getCallBody(call: Fields): Fields {
+  return isRecord(call.function) ? call.function : call;
+}
+
+function mergeCall(held: Fields | undefined, call: Fields): Fields {
+  const merged: Fields = { ...held };
+  for (const key of Object.keys(call)) {
+    if (call[key] != null) merged[key] = call[key];
+  }
+  return merged;
+}
+
 /**
  * Restores streamed names. Some OpenAI-compatible providers split a name over
- * several chunks, so a fragment is held until it completes a short name or can
- * no longer become one.
+ * several chunks, so a call is held back while its name could still grow into a
+ * short one, and released whole with its first arguments or at the end.
  */
 class StreamNames {
-  private readonly held = new Map<string, string>();
+  /** The provider and its callbacks hand over the same chunk separately. */
+  private readonly restored = new WeakMap<object, ChatGenerationChunk>();
+  private readonly heldChunks = new Map<unknown, Fields>();
+  private readonly heldCalls = new Map<unknown, Fields>();
 
   constructor(private readonly names: ToolNames) {}
 
-  restore(chunk: ChatGenerationChunk | undefined): void {
-    if (chunk == null) return;
-    const message = chunk.message as BaseMessage & {
-      tool_call_chunks?: unknown;
+  restore(chunk: ChatGenerationChunk): ChatGenerationChunk {
+    const known = this.restored.get(chunk);
+    if (known != null) return known;
+    const message = chunk.message as AIMessageChunk;
+    const joined = this.getJoinedFields(message);
+    const fields = {
+      ...joined,
+      ...getRenamedFields(withFields(message, joined), this.names.restore),
     };
-    const chunks = this.join(message.tool_call_chunks, 'chunk');
-    if (chunks !== message.tool_call_chunks) {
-      assignFields(message, { tool_call_chunks: chunks });
-    }
-    const kwargs = message.additional_kwargs;
-    const calls = this.join(kwargs.tool_calls, 'raw');
-    if (calls !== kwargs.tool_calls) {
-      message.additional_kwargs = {
-        ...kwargs,
-        tool_calls: calls as typeof kwargs.tool_calls,
-      };
-    }
-    restoreMessage(message, this.names);
+    const restored =
+      Object.keys(fields).length === 0
+        ? chunk
+        : withFields(chunk, {
+          message: withFields(message, {
+            ...fields,
+            lc_kwargs: { ...message.lc_kwargs, ...fields },
+          }),
+        });
+    this.restored.set(chunk, restored);
+    return restored;
   }
 
-  private join(value: unknown, source: string): unknown {
-    if (!Array.isArray(value)) return value;
-    return mapList(value, (call) => {
-      if (!isRecord(call)) return call;
-      const key = `${source}:${String(call.index ?? call.id ?? '')}`;
-      if (!isRecord(call.function)) return this.joinCall(call, call.args, key);
-      const fn = this.joinCall(call.function, call.function.arguments, key);
-      return fn === call.function ? call : withFields(call, { function: fn });
+  /** The calls still held when the stream ends. */
+  flush(): ChatGenerationChunk | undefined {
+    if (this.heldChunks.size === 0 && this.heldCalls.size === 0) return;
+    const message = new AIMessageChunk({
+      content: '',
+      tool_call_chunks: [...this.heldChunks.values()] as ToolCallChunk[],
+      additional_kwargs: { tool_calls: [...this.heldCalls.values()] as never },
+    });
+    return new ChatGenerationChunk({
+      text: '',
+      message: withFields(
+        message,
+        getRenamedFields(message, this.names.restore)
+      ),
     });
   }
 
-  private joinCall(call: Fields, args: unknown, key: string): Fields {
-    const held = this.held.get(key) ?? '';
-    const part = typeof call.name === 'string' ? call.name : '';
-    if (held === '' && part === '') return call;
-    const name = held + part;
-    /** Arguments follow the whole name, so a fragment cannot grow past them. */
-    if ((args == null || args === '') && this.names.isPartial(name)) {
-      this.held.set(key, name);
-      return withFields(call, { name: '' });
+  private getJoinedFields(message: AIMessageChunk): Fields {
+    const fields: Fields = {};
+    const { tool_call_chunks: chunks, additional_kwargs: kwargs } = message;
+    const joinedChunks = this.join(chunks, this.heldChunks);
+    if (joinedChunks !== chunks) {
+      const { tool_calls, invalid_tool_calls, tool_call_chunks } =
+        new AIMessageChunk({
+          content: '',
+          tool_call_chunks: joinedChunks as typeof chunks,
+        });
+      Object.assign(fields, {
+        tool_calls,
+        invalid_tool_calls,
+        tool_call_chunks,
+      });
     }
-    this.held.delete(key);
-    return name === part ? call : withFields(call, { name });
+    const calls = this.join(kwargs.tool_calls, this.heldCalls);
+    if (calls !== kwargs.tool_calls) {
+      fields.additional_kwargs = { ...kwargs, tool_calls: calls };
+    }
+    return fields;
+  }
+
+  private join(value: unknown, held: Map<unknown, Fields>): unknown {
+    const calls: unknown[] = Array.isArray(value) ? value : [];
+    const joined: unknown[] = [];
+    for (const call of calls) {
+      if (!isRecord(call)) {
+        joined.push(call);
+        continue;
+      }
+      const key = call.index ?? call.id;
+      const earlier = held.get(key);
+      held.delete(key);
+      const whole = this.joinCall(earlier, call);
+      const { name, args, arguments: input } = getCallBody(whole);
+      /** Arguments follow the whole name, so it cannot grow past them. */
+      const isOpen = (args ?? input ?? '') === '';
+      if (
+        isOpen &&
+        typeof name === 'string' &&
+        name !== '' &&
+        this.names.isPartial(name)
+      ) {
+        held.set(key, whole);
+      } else {
+        joined.push(whole);
+      }
+    }
+    const isSame =
+      joined.length === calls.length &&
+      joined.every((call, index) => call === calls[index]);
+    return isSame ? value : joined;
+  }
+
+  private joinCall(earlier: Fields | undefined, call: Fields): Fields {
+    if (earlier == null) return call;
+    const before = getCallBody(earlier);
+    const body = getCallBody(call);
+    const name = `${before.name ?? ''}${body.name ?? ''}`;
+    const whole = mergeCall(earlier, call);
+    if (!isRecord(whole.function)) return { ...whole, name };
+    return { ...whole, function: { ...mergeCall(before, body), name } };
   }
 }
 
@@ -294,8 +392,7 @@ function restoreEvent(
 /** Providers hand chunks to the run manager themselves, ahead of the caller. */
 function withRestoredTokens(
   manager: CallbackManagerForLLMRun | undefined,
-  stream: StreamNames,
-  seen: WeakSet<object>
+  stream: StreamNames
 ): CallbackManagerForLLMRun | undefined {
   if (manager == null) return undefined;
   const handleLLMNewToken: CallbackManagerForLLMRun['handleLLMNewToken'] = (
@@ -306,33 +403,21 @@ function withRestoredTokens(
     tags,
     fields
   ) => {
-    const chunk = fields?.chunk as ChatGenerationChunk | undefined;
-    if (chunk != null && !seen.has(chunk)) {
-      seen.add(chunk);
-      stream.restore(chunk);
-    }
+    const chunk = fields?.chunk;
     return manager.handleLLMNewToken(
       token,
       idx,
       runId,
       parentRunId,
       tags,
-      fields
+      chunk != null && 'message' in chunk
+        ? { ...fields, chunk: stream.restore(chunk) }
+        : fields
     );
   };
   return Object.assign(Object.create(manager) as CallbackManagerForLLMRun, {
     handleLLMNewToken,
   });
-}
-
-/** A tool can be forced when binding tools or on a single call. */
-function shortenChoice<T extends object>(options: T, names: ToolNames): T {
-  return withFields(
-    options,
-    mapFields(options, CHOICE_KEYS, (choice) =>
-      renameTool(choice, names.shorten)
-    )
-  );
 }
 
 function wrapModel<T extends object>(model: T, names: ToolNames): T {
@@ -353,8 +438,8 @@ function wrapModel<T extends object>(model: T, names: ToolNames): T {
     _generate: async (messages, options, runManager): Promise<ChatResult> => {
       const result = await source._generate(
         shortenAll(messages),
-        shortenChoice(options, names),
-        withRestoredTokens(runManager, new StreamNames(names), new WeakSet())
+        names.shortenOptions(options),
+        withRestoredTokens(runManager, new StreamNames(names))
       );
       for (const { message } of result.generations) {
         restoreMessage(message, names);
@@ -374,8 +459,8 @@ function wrapModel<T extends object>(model: T, names: ToolNames): T {
     ): AsyncGenerator<ChatModelStreamEvent> {
       for await (const event of source._streamChatModelEvents(
         shortenAll(messages),
-        shortenChoice(options, names),
-        withRestoredTokens(runManager, new StreamNames(names), new WeakSet())
+        names.shortenOptions(options),
+        withRestoredTokens(runManager, new StreamNames(names))
       )) {
         yield restoreEvent(event, names);
       }
@@ -389,7 +474,7 @@ function wrapModel<T extends object>(model: T, names: ToolNames): T {
       const bindNames = new ToolNames(names.limit, tools);
       const bound = source.bindTools!(
         renameTool(tools, bindNames.shorten) as typeof tools,
-        kwargs && shortenChoice(kwargs, bindNames)
+        kwargs && bindNames.shortenOptions(kwargs)
       );
       return wrapModel(bound, bindNames);
     };
@@ -404,18 +489,24 @@ function wrapModel<T extends object>(model: T, names: ToolNames): T {
       runManager
     ): AsyncGenerator<ChatGenerationChunk> {
       const stream = new StreamNames(names);
-      const seen = new WeakSet<object>();
       for await (const chunk of source._streamResponseChunks(
         shortenAll(messages),
-        shortenChoice(options, names),
-        withRestoredTokens(runManager, stream, seen)
+        names.shortenOptions(options),
+        withRestoredTokens(runManager, stream)
       )) {
-        if (!seen.has(chunk)) {
-          seen.add(chunk);
-          stream.restore(chunk);
-        }
-        yield chunk;
+        yield stream.restore(chunk);
       }
+      const last = stream.flush();
+      if (last == null) return;
+      yield last;
+      await runManager?.handleLLMNewToken(
+        '',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { chunk: last }
+      );
     };
   }
   return withFields(model, overrides as Fields);

@@ -385,6 +385,7 @@ class ChunkModel extends FakeListChatModel {
       text: '',
       message: new AIMessageChunk({
         content: '',
+        response_metadata: { output: [{ type: 'custom_tool_call', name }] },
         tool_call_chunks: [
           { index: 0, id: 'call_1', name, args: '{}', type: 'tool_call_chunk' },
         ],
@@ -587,39 +588,105 @@ describe('initializeModel with toolNameMaxLength', () => {
     }
   });
 
-  it('restores a short name the provider splits over chunks', async () => {
-    const { options } = capture(({ tools }) => {
-      const { name } = tools[0].function;
-      const delta = (fields: Frame): Frame => ({
-        id: 'chatcmpl_1',
-        object: 'chat.completion.chunk',
-        choices: [
-          {
-            index: 0,
-            delta: {
-              role: 'assistant',
-              tool_calls: [{ index: 0, ...fields }],
-            },
-            finish_reason: null,
-          },
-        ],
-      });
-      return [
-        delta({
-          id: 'call_1',
-          type: 'function',
-          function: { name: name.slice(0, 20), arguments: '' },
-        }),
-        delta({ function: { name: name.slice(20), arguments: '' } }),
-        delta({ function: { arguments: '{}' } }),
-      ];
+  it('shortens tools given on a single call along with the forced one', async () => {
+    const { requests, options } = capture(answer);
+    const model = initializeModel({
+      provider: Providers.OPENAI,
+      clientOptions: { ...options, toolNameMaxLength: LIMIT },
     });
-    const message = await send(
-      { ...options, toolNameMaxLength: LIMIT },
-      functions(LONG)
-    );
+    const callOptions = {
+      tools: functions(LONG),
+      tool_choice: { type: 'function', function: { name: LONG } },
+    } as Parameters<typeof model.stream>[1];
+    for await (const chunk of await model.stream('hi', callOptions)) {
+      expect(chunk).toBeDefined();
+    }
 
-    expect(message.tool_calls?.map(({ name }) => name)).toEqual([LONG]);
+    const [{ tools, tool_choice }] = requests;
+    expect(tools[0].function.name).toMatch(ACCEPTED);
+    expect(tool_choice?.function.name).toBe(tools[0].function.name);
+  });
+
+  describe('when a name arrives before its arguments', () => {
+    const PREFIX = LONG.slice(0, 20);
+    const delta = (fields: Frame): Frame => ({
+      id: 'chatcmpl_1',
+      object: 'chat.completion.chunk',
+      choices: [
+        {
+          index: 0,
+          delta: { role: 'assistant', tool_calls: [{ index: 0, ...fields }] },
+          finish_reason: null,
+        },
+      ],
+    });
+    const start = (name: string): Frame =>
+      delta({
+        id: 'call_1',
+        type: 'function',
+        function: { name, arguments: '' },
+      });
+
+    it.each([
+      {
+        title: 'joins a short name split where another tool name ends',
+        frames: (name: string): Frame[] => [
+          start(PREFIX),
+          delta({ function: { name: name.slice(20), arguments: '' } }),
+          delta({ function: { arguments: '{}' } }),
+        ],
+        called: LONG,
+      },
+      {
+        title: 'joins a name around chunks of a parallel call and text',
+        frames: (name: string): Frame[] => [
+          start(PREFIX),
+          delta({
+            index: 1,
+            id: 'call_2',
+            type: 'function',
+            function: { name: SHORT, arguments: '{}' },
+          }),
+          {
+            id: 'chatcmpl_1',
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: { content: 'x' }, finish_reason: null }],
+          },
+          delta({ function: { name: name.slice(20), arguments: '' } }),
+        ],
+        called: LONG,
+        ids: ['call_1', 'call_2'],
+      },
+      {
+        title: 'keeps a tool whose name starts a short name',
+        frames: (): Frame[] => [
+          start(PREFIX),
+          delta({ function: { arguments: '{}' } }),
+        ],
+        called: PREFIX,
+      },
+      {
+        title: 'keeps that tool when the stream ends without arguments',
+        frames: (): Frame[] => [start(PREFIX)],
+        called: PREFIX,
+      },
+    ])('$title', async ({ frames, called, ids = ['call_1'] }) => {
+      const { options } = capture(({ tools }) =>
+        frames(tools[1].function.name)
+      );
+      const message = await send(
+        { ...options, toolNameMaxLength: LIMIT },
+        functions(PREFIX, LONG, SHORT)
+      );
+
+      expect(message.tool_calls).toContainEqual({
+        id: 'call_1',
+        name: called,
+        args: {},
+        type: 'tool_call',
+      });
+      expect(message.tool_calls?.map(({ id }) => id).sort()).toEqual(ids);
+    });
   });
 
   it('restores names in callbacks and events of a chunk-only model', async () => {
