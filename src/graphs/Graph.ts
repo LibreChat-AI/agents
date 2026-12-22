@@ -5108,6 +5108,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             () =>
               tryFallbackProviders({
                 fallbacks,
+                toolNameMaxLength: (
+                  agentContext.clientOptions as t.ToolNameOptions | undefined
+                )?.toolNameMaxLength,
                 getTools: (fallback) =>
                   this.getPreparedToolsForBinding(
                     agentContext,

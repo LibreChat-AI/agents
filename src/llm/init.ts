@@ -8,6 +8,7 @@ import {
 } from '@/utils';
 import { getProviderFamily } from '@/llm/providerRegistry';
 import { getChatModelClass } from '@/llm/providers';
+import { limitToolNames } from '@/llm/toolNames';
 import { Providers } from '@/common';
 
 type InitializeModelParams<P extends t.ProviderName> = {
@@ -59,10 +60,14 @@ export function initializeModel<P extends t.ProviderName>({
   disableToolCalling,
   override,
 }: InitializeModelParams<P>): Runnable {
+  const { toolNameMaxLength, ...providerOptions } = (clientOptions ??
+    {}) as t.ToolNameOptions;
   const model =
     override ??
     new (getChatModelClass(provider))(
-      (clientOptions ?? {}) as t.ProviderOptionsFor<P>
+      (toolNameMaxLength == null
+        ? (clientOptions ?? {})
+        : providerOptions) as t.ProviderOptionsFor<P>
     );
 
   if (isOpenAILike(provider) && isLibreChatOpenAIModel(model)) {
@@ -87,11 +92,16 @@ export function initializeModel<P extends t.ProviderName>({
     }
   }
 
+  const served =
+    toolNameMaxLength == null
+      ? model
+      : limitToolNames(model, toolNameMaxLength);
+
   if (!tools || tools.length === 0) {
-    return model;
+    return served;
   }
 
-  if (!('bindTools' in model) || typeof model.bindTools !== 'function') {
+  if (!('bindTools' in served) || typeof served.bindTools !== 'function') {
     throw new TypeError(
       `LLM provider does not support tool binding: ${provider}`
     );
@@ -103,13 +113,13 @@ export function initializeModel<P extends t.ProviderName>({
     family === 'google' ||
     provider === Providers.MOONSHOT;
   if (disableToolCalling === true && canDisableTools)
-    return model.bindTools(tools, { tool_choice: 'none' });
+    return served.bindTools(tools, { tool_choice: 'none' });
   const options =
     disableToolCalling !== true && isOpenAILike(provider)
       ? getToolCallOptions(clientOptions)
       : undefined;
-  if (!options) return model.bindTools(tools);
-  return model.bindTools(tools, options);
+  if (!options) return served.bindTools(tools);
+  return served.bindTools(tools, options);
 }
 
 type ToolCallOptions = Pick<
