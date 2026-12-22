@@ -85,6 +85,12 @@ export type GoogleThinkingConfig = {
  *  Azure wrappers that both read them. */
 export type ManagedRequestOptions = {
   promptCacheExplicit?: boolean;
+  /**
+   * Preserve implicit caching and mark the generated stable instructions on
+   * first-party Responses requests. For Azure, the host must verify both
+   * GPT-5.6 and Standard PAYG because the wire model can be a deployment alias.
+   */
+  promptCacheBreakpoint?: 'openai' | 'azure-standard';
   safety_identifier?: string;
   /**
    * Declares that this client talks to the first-party OpenAI or Azure surface.

@@ -86,6 +86,7 @@ import { flattenLegacyContent, isLegacyConvertible } from '@/messages/content';
 import { normalizeToPythonIdentifier } from '@/tools/ProgrammaticToolCalling';
 import { createExactTokenCountCache } from '@/llm/contextPressureMeter';
 import { omitImageBlocks, omitArtifactImages } from '@/messages/vision';
+import { markStableInstructions } from '@/messages/stableInstructions';
 import { markProviderTextInput } from '@/protection/providerTextInput';
 import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { buildSummaryCarrierText } from '@/summarization/shared';
@@ -1877,11 +1878,20 @@ export class AgentContext {
       return new SystemMessage({ content } as BaseMessageFields);
     }
 
-    return new SystemMessage(
+    const message = new SystemMessage(
       [stableInstructions, conversationInstructions, dynamicInstructions]
         .filter((part) => part !== '')
         .join('\n\n')
     );
+    if (
+      stableInstructions &&
+      this.clientOptions &&
+      'promptCacheBreakpoint' in this.clientOptions &&
+      this.clientOptions.promptCacheBreakpoint
+    ) {
+      markStableInstructions(message, stableInstructions);
+    }
+    return message;
   }
 
   /**
