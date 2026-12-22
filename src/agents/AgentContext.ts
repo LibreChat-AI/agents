@@ -142,6 +142,15 @@ type AgentSystemContentBlock =
   | AgentSystemTextBlock
   | { cachePoint: { type: 'default'; ttl?: '1h' } };
 
+export type InlineTextState = {
+  /** Model attempt this state belongs to */
+  attempt?: number;
+  /** Whether the attempt has streamed any text yet */
+  started: boolean;
+  /** Opening text withheld because a `<think>` tag may still follow */
+  held: string;
+};
+
 type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;
 
 /** Anthropic's limit of cache_control blocks per request. */
@@ -661,8 +670,10 @@ export class AgentContext {
   conversationInstructions?: string;
   /** Reasoning key for this agent */
   reasoningKey: 'reasoning_content' | 'reasoning' = 'reasoning_content';
-  /** Last token for reasoning detection */
+  /** End of the inline `<think>` reasoning streamed so far, for finding its closing tag */
   lastToken?: string;
+  /** Inline `<think>` detection for the current model attempt */
+  inlineText?: InlineTextState;
   /** Token type switch state */
   tokenTypeSwitch?: 'reasoning' | 'content';
   /** Tracks how many reasoning→text transitions have occurred (ensures unique post-reasoning step keys) */
@@ -670,8 +681,7 @@ export class AgentContext {
   /** Streamed reasoning carries signed provider blocks (`provider_replay`). */
   providerReasoningReplay = false;
   /** Current token type being processed */
-  currentTokenType: ContentTypes.TEXT | ContentTypes.THINK | 'think_and_text' =
-    ContentTypes.TEXT;
+  currentTokenType: ContentTypes.TEXT | ContentTypes.THINK = ContentTypes.TEXT;
   /** Whether tools should end the workflow */
   toolEnd: boolean = false;
   /** Cached system runnable (created lazily) */
@@ -1907,6 +1917,7 @@ export class AgentContext {
     this.cachedSystemRunnable = undefined;
     this.systemRunnableStale = true;
     this.lastToken = undefined;
+    this.inlineText = undefined;
     this.indexTokenCountMap = { ...this.baseIndexTokenCountMap };
     this.currentUsage = undefined;
     this.pruneMessages = undefined;

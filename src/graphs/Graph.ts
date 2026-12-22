@@ -2899,10 +2899,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
 
     const keyList = this.getInvocationKeyList(metadata);
     const agentContext = this.getAgentContext(metadata);
-    if (
-      agentContext.currentTokenType === ContentTypes.THINK ||
-      agentContext.currentTokenType === 'think_and_text'
-    ) {
+    if (agentContext.currentTokenType === ContentTypes.THINK) {
       // Reasoning resumed after text keeps its own part, so replayed blocks stay in order
       keyList.push(
         agentContext.providerReasoningReplay &&
