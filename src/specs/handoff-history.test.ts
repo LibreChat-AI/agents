@@ -1,6 +1,8 @@
-import { HumanMessage } from '@langchain/core/messages';
+import { tool } from '@langchain/core/tools';
+import { Command } from '@langchain/langgraph';
+import { HumanMessage, ToolMessage } from '@langchain/core/messages';
 import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager';
-import type { AIMessage, BaseMessage, ToolMessage } from '@langchain/core/messages';
+import type { AIMessage, BaseMessage } from '@langchain/core/messages';
 import type { ChatGenerationChunk } from '@langchain/core/outputs';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type * as t from '@/types';
@@ -55,10 +57,24 @@ const resultIds = (messages: BaseMessage[]): string[] =>
     message.getType() === 'tool' ? [(message as ToolMessage).tool_call_id] : []
   );
 
+/** Returns its result inside a state update instead of as a plain message. */
+const note = tool(
+  async () =>
+    new Command({
+      update: {
+        messages: [
+          new ToolMessage({ content: 'noted', tool_call_id: 'call_note' }),
+        ],
+      },
+    }),
+  { name: 'note', schema: { type: 'object', properties: {} } as const }
+);
+
 const agent = (agentId: string): t.AgentInputs => ({
   agentId,
   provider: Providers.OPENAI,
   clientOptions: { model: 'gpt-5-mini', apiKey: 'offline' },
+  graphTools: [note],
   toolDefinitions: [
     {
       name: 'lookup',
@@ -87,6 +103,7 @@ describe('history after a handoff', () => {
       });
       const model = new RouterModel([
         call('lookup'),
+        call('note'),
         ...transfers.map(transferTo),
       ]);
       const run = await Run.create<t.IState>({
@@ -133,7 +150,9 @@ describe('history after a handoff', () => {
 
       expect(model.received).toHaveLength(readers);
       for (const messages of model.received) {
-        expect(resultIds(messages)).toContain('call_lookup');
+        expect(resultIds(messages)).toEqual(
+          expect.arrayContaining(['call_lookup', 'call_note'])
+        );
         expect(resultIds(messages).sort()).toEqual(callIds(messages).sort());
         expect(
           messages.filter(({ content }) => content === 'Keep it short')

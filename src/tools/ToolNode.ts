@@ -7244,8 +7244,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       );
     }
 
-    const batchMessages = outputs.filter(
-      (output): output is BaseMessage => !isCommand(output)
+    const batchMessages = outputs.flatMap((output) =>
+      isCommand(output) ? getCommandToolMessages(output) : [output]
     );
     outputs = outputs.map((output) =>
       isCommand(output)
@@ -7748,6 +7748,20 @@ function patchCommandUpdateForPromotedInvalidCalls(
     goto: nextGoto,
     resume: command.resume,
     update: nextUpdate,
+  });
+}
+
+/** Tool results a command writes to the message history. */
+function getCommandToolMessages(command: Command): BaseMessage[] {
+  const update: unknown = command.update;
+  const entries: unknown[] = Array.isArray(update)
+    ? update.map((entry) =>
+      Array.isArray(entry) && entry[0] === 'messages' ? entry[1] : undefined
+    )
+    : [(update as { messages?: unknown } | null | undefined)?.messages];
+  return entries.flat().flatMap((entry) => {
+    const message = coerceCommandMessageEntry(entry);
+    return message?.getType() === 'tool' ? [message] : [];
   });
 }
 
