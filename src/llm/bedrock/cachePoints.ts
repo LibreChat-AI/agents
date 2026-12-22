@@ -6,7 +6,7 @@ import type {
 } from '@langchain/aws';
 import type * as Bedrock from '@aws-sdk/client-bedrock-runtime';
 import type { BaseMessage } from '@langchain/core/messages';
-import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/message_inputs';
+import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/versions';
 import { isNovaModelId } from '@/messages/cache';
 
 function isConverseCachePoint(block: unknown): boolean {
@@ -97,7 +97,9 @@ const MAX_CONVERSE_CACHE_POINTS = 4;
  * point's prefix reads the tools back as well, while the message points read and write the
  * conversation. Stops counting once the request is known to be over.
  */
-export function toolCachePointYields(messages: readonly BaseMessage[]): boolean {
+export function toolCachePointYields(
+  messages: readonly BaseMessage[]
+): boolean {
   let systemPoints = 0;
   let points = 0;
   for (const message of messages) {
