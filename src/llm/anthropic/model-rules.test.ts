@@ -3,7 +3,6 @@ import {
   HumanMessage,
   ToolMessage,
 } from '@langchain/core/messages';
-import type { AnthropicMessageStreamEvent } from './types';
 import type { CustomAnthropicInput } from './index';
 import {
   _convertMessagesToAnthropicPayload,
@@ -227,7 +226,7 @@ describe('Claude 5.6 under the version-based rules', () => {
         index: 2,
         delta: { type: 'input_json_delta', partial_json: '{"q":"x"}' },
       },
-    ] as AnthropicMessageStreamEvent[];
+    ] as Parameters<typeof _makeMessageChunkFromAnthropicEvent>[0][];
     const turn = events
       .map(
         (event) =>
