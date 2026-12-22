@@ -554,6 +554,86 @@ describe('ToolNode HITL — `ask` decision raises interrupt() when humanInTheLoo
     expect(capturedRequests[0].args).toEqual({ command: 'patched' });
   });
 
+  it.each([
+    { path: 'event-driven', direct: false },
+    { path: 'direct', direct: true },
+  ])('applies the policy hooks to edited input ($path)', async ({ direct }) => {
+    const executed: unknown[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data) => {
+        if (event !== 'on_tool_execute') {
+          return;
+        }
+        const request = data as t.ToolExecuteBatchRequest;
+        request.resolve(
+          request.toolCalls.map(({ id, args }) => {
+            executed.push(args);
+            return { toolCallId: id, content: 'ran', status: 'success' };
+          })
+        );
+      });
+    const hookRegistry = new HookRegistry();
+    hookRegistry.register('PreToolUse', {
+      hooks: [
+        async ({ toolInput }): Promise<PreToolUseHookOutput> => {
+          const { command } = toolInput as { command: string };
+          return command.startsWith('denied')
+            ? { decision: 'deny', reason: 'not permitted' }
+            : {
+              decision: 'ask',
+              updatedInput: {
+                command: command.trim().replace('unknown', '{{tool9turn9}}'),
+              },
+            };
+        },
+      ],
+    });
+    const resumeWithEdit = async (command: string): Promise<ToolMessage> => {
+      const node = new ToolNode({
+        tools: [
+          tool(
+            async (args) => {
+              executed.push(args);
+              return 'ran';
+            },
+            { name: 'echo', schema: z.object({ command: z.string() }) }
+          ),
+        ],
+        eventDrivenMode: true,
+        toolOutputReferences: { enabled: true },
+        ...(direct && { directToolNames: new Set(['echo']) }),
+        agentId: 'agent-x',
+        toolCallStepIds: new Map([['call_1', 'step_call_1']]),
+        hookRegistry,
+        humanInTheLoop: { enabled: true },
+      });
+      const graph = buildHITLGraph(node, [
+        { id: 'call_1', name: 'echo', args: { command: 'original' } },
+      ]);
+      const config = { configurable: { thread_id: `edited-${command}` } };
+      const interrupted = await graph.invoke({ messages: [] }, config);
+      const resumed = (await resumeGraph(
+        graph,
+        interrupted,
+        [{ type: 'edit', updatedInput: { command } }],
+        config
+      )) as { messages: BaseMessage[] };
+      return resumed.messages.at(-1) as ToolMessage;
+    };
+
+    const denied = await resumeWithEdit('denied command');
+    expect(denied.status).toBe('error');
+    expect(denied.content).toContain('not permitted');
+
+    const unresolved = await resumeWithEdit('unknown');
+    expect(unresolved.content).toContain('Unknown tool output references');
+
+    const allowed = await resumeWithEdit(' patched ');
+    expect(allowed.content).toBe('ran');
+    expect(executed).toEqual([{ command: 'patched' }]);
+  });
+
   it('resume with respond emits the user-supplied text as a successful ToolMessage and skips host execution', async () => {
     const dispatchSpy = jest
       .spyOn(events, 'safeDispatchCustomEvent')
