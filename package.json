@@ -1,6 +1,6 @@
 {
   "name": "@librechat/agents",
-  "version": "4.2.34",
+  "version": "4.2.35",
   "reova": {
     "enabled": true,
     "endpoint": "https://telemetry.reo.dev/data"
