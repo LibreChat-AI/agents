@@ -1,3 +1,4 @@
+import { v4 } from 'uuid';
 import { nanoid } from 'nanoid';
 import { createHash } from 'crypto';
 import { ToolCall } from '@langchain/core/messages/tool';
@@ -7243,6 +7244,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       );
     }
 
+    const batchMessages = outputs.flatMap((output) =>
+      isCommand(output) ? getCommandToolMessages(output) : [output]
+    );
+    outputs = outputs.map((output) =>
+      isCommand(output)
+        ? addBatchMessagesToHandoff(output, batchMessages)
+        : output
+    );
+
     const combinedOutputs: (
       | { messages: BaseMessage[] }
       | BaseMessage[]
@@ -7738,6 +7748,67 @@ function patchCommandUpdateForPromotedInvalidCalls(
     goto: nextGoto,
     resume: command.resume,
     update: nextUpdate,
+  });
+}
+
+/** Tool results a command writes to the message history. */
+function getCommandToolMessages(command: Command): BaseMessage[] {
+  const update: unknown = command.update;
+  const entries: unknown[] = Array.isArray(update)
+    ? update.map((entry) =>
+      Array.isArray(entry) && entry[0] === 'messages' ? entry[1] : undefined
+    )
+    : [(update as { messages?: unknown } | null | undefined)?.messages];
+  return entries.flat().flatMap((entry) => {
+    const message = coerceCommandMessageEntry(entry);
+    return message?.getType() === 'tool' ? [message] : [];
+  });
+}
+
+/**
+ * A handoff command leaves the agent's subgraph, and the batch's other outputs
+ * do not follow it. Add them to the command's own history: the results of calls
+ * that history contains, then the messages hooks injected after the batch.
+ */
+function addBatchMessagesToHandoff(
+  command: Command,
+  batchMessages: BaseMessage[]
+): Command {
+  const update = command.update as { messages?: BaseMessage[] } | undefined;
+  if (command.graph !== Command.PARENT || !Array.isArray(update?.messages)) {
+    return command;
+  }
+  const batch = findAssistantBatch(update.messages);
+  if (batch == null) {
+    return command;
+  }
+  const openCallIds = new Set(batch.message.tool_calls?.map(({ id }) => id));
+  for (let i = batch.index + 1; i < update.messages.length; i++) {
+    const message = update.messages[i];
+    if (message.getType() === 'tool') {
+      openCallIds.delete((message as ToolMessage).tool_call_id);
+    }
+  }
+  const added = batchMessages.filter(
+    (message) =>
+      message.getType() === 'human' ||
+      (message.getType() === 'tool' &&
+        openCallIds.has((message as ToolMessage).tool_call_id))
+  );
+  if (added.length === 0) {
+    return command;
+  }
+  for (const message of added) {
+    /** Parallel recipients return these messages to one shared history, which
+     *  merges them by id. */
+    message.id ??= v4();
+    message.lc_kwargs.id = message.id;
+  }
+  return new Command({
+    graph: command.graph,
+    goto: command.goto,
+    resume: command.resume,
+    update: { ...update, messages: [...update.messages, ...added] },
   });
 }
 
