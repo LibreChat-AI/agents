@@ -1,5 +1,4 @@
 import { tool } from '@langchain/core/tools';
-import { PromptTemplate } from '@langchain/core/prompts';
 import {
   AIMessage,
   ToolMessage,
@@ -1887,12 +1886,8 @@ export class MultiAgentGraph extends StandardGraph {
                 getBufferString(resultsMessages),
                 maxRoutingPromptChars
               );
-              const promptTemplate = PromptTemplate.fromTemplate(prompt);
-              const result = await promptTemplate.invoke({
-                results: resultsString,
-              });
               promptText = serializeToolContentBounded(
-                result.value,
+                prompt.replace(/\{results\}/g, () => resultsString),
                 maxRoutingPromptChars
               );
               effectiveExcludeResults =
