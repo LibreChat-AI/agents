@@ -37,6 +37,16 @@ export function isAdaptiveOnlyModel(model?: string): boolean {
   return isClaudeVersionAtLeast(model, 4, () => 7);
 }
 
+/** Opus and Sonnet from 5.5, Fable and Mythos from 5.1 answer a forced `tool_choice` with a 400. */
+export function rejectsForcedToolUse(model?: string): boolean {
+  return isClaudeVersionAtLeast(model, 5, (family) => {
+    if (family === 'haiku') {
+      return Infinity;
+    }
+    return family === 'fable' || family === 'mythos' ? 1 : 5;
+  });
+}
+
 /**
  * Models that think when `thinking` is omitted and bind each thinking block to
  * the conversation before it: Opus, Sonnet and Haiku from 5.5, Fable and Mythos

@@ -58,6 +58,10 @@ import {
   prepareProviderRequest,
 } from '@/llm/prepareProviderRequest';
 import {
+  assertNotTruncatedToolCall,
+  assertSchemaEnforced,
+} from '@/llm/truncation';
+import {
   getProviderFamily,
   providerUsesManualToolStream,
 } from '@/llm/providers';
@@ -67,7 +71,6 @@ import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
 import { withProviderTextBoundary } from '@/llm/providerTextBoundary';
 import { getModelCallbackRunManager } from '@/llm/modelCallbackRun';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
-import { assertNotTruncatedToolCall } from '@/llm/truncation';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { safeDispatchCustomEvent } from '@/utils/events';
 import { appendCallbacks } from '@/utils/callbacks';
@@ -1699,6 +1702,7 @@ async function attemptInvokeBody(
       );
     }
 
+    assertSchemaEnforced(finalChunk);
     assertNotTruncatedToolCall(finalChunk, provider);
     return { messages: [finalChunk] };
   }
@@ -1713,6 +1717,7 @@ async function attemptInvokeBody(
       (tool_call: ToolCall) => !!tool_call.name
     );
   }
+  assertSchemaEnforced(finalMessage);
   assertNotTruncatedToolCall(finalMessage, provider);
   return { messages: [finalMessage] };
 }

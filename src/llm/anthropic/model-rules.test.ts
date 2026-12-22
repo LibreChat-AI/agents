@@ -116,7 +116,9 @@ describe('Claude 4.7 and later request rules', () => {
       block_binding: { prefix_mismatch_behavior: 'drop_block' },
     });
     expect(params.betas).toContain('thinking-binding-controls-2026-08-01');
-    expect(paramsFor(model, {}).thinking).toBeUndefined();
+    expect(
+      paramsFor(model, { dropMismatchedThinkingBlocks: false }).thinking
+    ).toBeUndefined();
   });
 
   test.each([

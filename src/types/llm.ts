@@ -143,7 +143,8 @@ export type AnthropicClientOptions = Omit<AnthropicInput, 'thinking'> &
     promptCacheTtl?: PromptCacheTtl;
     /**
      * Ask the API to drop replayed thinking blocks that no longer match the
-     * conversation prefix instead of rejecting the request. Set by the SDK
+     * conversation prefix instead of rejecting the request. On by default for
+     * models that check this, unless `createClient` is set; also set by the SDK
      * when `AgentInputs.providerReasoningReplay` is enabled.
      */
     dropMismatchedThinkingBlocks?: boolean;
@@ -169,8 +170,8 @@ export type BedrockAnthropicInput = ChatBedrockConverseInput &
     promptCacheTtl?: PromptCacheTtl;
     /**
      * Retry a request once without signed reasoning when Bedrock rejects the
-     * replayed blocks. Set by the SDK when `AgentInputs.providerReasoningReplay`
-     * is enabled.
+     * replayed blocks. On by default for Claude models that check them; also
+     * set by the SDK when `AgentInputs.providerReasoningReplay` is enabled.
      */
     retryWithoutReasoningOnRejection?: boolean;
   };

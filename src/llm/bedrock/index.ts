@@ -55,6 +55,10 @@ import {
   type PromptCacheTtl,
 } from '@/messages/cache';
 import {
+  bindsThinkingByDefault,
+  modelDisallowsAssistantPrefill,
+} from '@/llm/anthropic/utils/versions';
+import {
   smoothStream,
   resolveStreamDelay,
   isSignalAborted,
@@ -63,7 +67,6 @@ import {
   isBedrockOpenAIModel,
   replaysBedrockReasoning,
 } from './utils/message_inputs';
-import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/versions';
 import { isReasoningRejection, stripReplayedReasoning } from './reasoningRetry';
 import { linkStreamLimitCanonical } from '@/llm/streamLimits';
 import { neutralizeHarmonyToolConfig } from './utils/harmony';
@@ -139,8 +142,8 @@ export interface CustomChatBedrockConverseInput
 
   /**
    * Retry a request once without signed reasoning blocks when Bedrock rejects
-   * them as not matching the conversation. Set by the SDK for agents that
-   * replay provider reasoning; Bedrock has no way to drop such blocks itself.
+   * them as not matching the conversation. On by default for Claude models
+   * that check this; set by the SDK for agents that replay provider reasoning.
    */
   retryWithoutReasoningOnRejection?: boolean;
 
@@ -230,7 +233,8 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
     this.applicationInferenceProfile = fields?.applicationInferenceProfile;
     this.serviceTier = fields?.serviceTier;
     this.retryWithoutReasoningOnRejection =
-      fields?.retryWithoutReasoningOnRejection;
+      fields?.retryWithoutReasoningOnRejection ??
+      (bindsThinkingByDefault(this.model) || undefined);
     // `super(fields)` initializes `this.model` to LangChain's default Claude
     // model when `fields.model` is omitted, so fall back to it rather than ''
     // (which would treat the default Claude model as tool-cache-unsupported).
