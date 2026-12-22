@@ -1,6 +1,6 @@
 import axios from 'axios';
 import type * as t from './types';
-import { createDefaultLogger } from './utils';
+import { createDefaultLogger, normalizeUrlKey, setUrlResult } from './utils';
 
 const DEFAULT_TINYFISH_SCRAPE_TIMEOUT = 30000;
 const TINYFISH_DEFAULT_FETCH_URL = 'https://api.fetch.tinyfish.ai';
@@ -25,30 +25,6 @@ const getPerUrlTimeout = (timeout: number): number | undefined => {
       ? timeout - PER_URL_TIMEOUT_HEADROOM_MS
       : timeout;
   return Math.min(Math.max(1, Math.floor(budget)), MAX_PER_URL_TIMEOUT_MS);
-};
-
-const normalizeUrlKey = (url: string): string => {
-  try {
-    const parsedUrl = new URL(url);
-    parsedUrl.hash = '';
-    if (parsedUrl.pathname.length > 1) {
-      parsedUrl.pathname = parsedUrl.pathname.replace(/\/+$/, '');
-    }
-    return parsedUrl.toString();
-  } catch {
-    return url;
-  }
-};
-
-const setByUrl = <T extends { url: string }>(
-  map: Map<string, T>,
-  entry: T
-): void => {
-  map.set(entry.url, entry);
-  const normalizedUrl = normalizeUrlKey(entry.url);
-  if (!map.has(normalizedUrl)) {
-    map.set(normalizedUrl, entry);
-  }
 };
 
 const getByUrl = <T>(map: Map<string, T>, url: string): T | undefined =>
@@ -174,10 +150,10 @@ export class TinyFishScraper implements t.BaseScraper {
       const successMap = new Map<string, t.TinyFishFetchResult>();
       const errorMap = new Map<string, t.TinyFishFetchError>();
       for (const result of response.data.results ?? []) {
-        setByUrl(successMap, result);
+        setUrlResult(successMap, result);
       }
       for (const error of response.data.errors ?? []) {
-        setByUrl(errorMap, error);
+        setUrlResult(errorMap, error);
       }
 
       return urls.map((url): [string, t.TinyFishScrapeResponse] => {

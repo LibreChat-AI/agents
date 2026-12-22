@@ -137,7 +137,6 @@ export const createTinyFishAPI = (
             result.publisher ??
             result.site_name ??
             getHostname(result.url ?? ''),
-          imageUrl: result.thumbnail_url,
           position: result.position ?? i + 1,
         }));
         return {

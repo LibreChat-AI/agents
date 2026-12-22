@@ -249,7 +249,6 @@ describe('TinyFish search API', () => {
         snippet: 'The release notes.',
         date: '2026-12-01',
         source: 'Example News',
-        imageUrl: undefined,
         position: 1,
       },
     ]);

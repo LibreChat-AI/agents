@@ -330,7 +330,6 @@ export interface TinyFishSearchResultItem {
   url?: string;
   date?: string;
   publisher?: string;
-  thumbnail_url?: string;
 }
 
 export interface TinyFishSearchResponse {
