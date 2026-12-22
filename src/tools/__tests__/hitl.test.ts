@@ -578,6 +578,10 @@ describe('ToolNode HITL — `ask` decision raises interrupt() when humanInTheLoo
       hooks: [
         async ({ toolInput }): Promise<PreToolUseHookOutput> => {
           const { command } = toolInput as { command: string };
+          if (command === 'in place') {
+            toolInput.command = '{{tool9turn9}}';
+            return {};
+          }
           return command.startsWith('denied')
             ? { decision: 'deny', reason: 'not permitted' }
             : {
@@ -626,8 +630,10 @@ describe('ToolNode HITL — `ask` decision raises interrupt() when humanInTheLoo
     expect(denied.status).toBe('error');
     expect(denied.content).toContain('not permitted');
 
-    const unresolved = await resumeWithEdit('unknown');
-    expect(unresolved.content).toContain('Unknown tool output references');
+    for (const command of ['unknown', 'in place']) {
+      const unresolved = await resumeWithEdit(command);
+      expect(unresolved.content).toContain('Unknown tool output references');
+    }
 
     const allowed = await resumeWithEdit(' patched ');
     expect(allowed.content).toBe('ran');

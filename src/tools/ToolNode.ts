@@ -3607,6 +3607,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               referenceView == null
                 ? undefined
                 : snapshotResolvedArgs(editedArgs);
+            const beforeRecheck = serializeForComparison(editedArgs);
             const recheck = await this.recheckEditedInput({
               call,
               args: editedArgs,
@@ -3633,13 +3634,18 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 editedArgs
               );
             }
-            if (recheck.updatedInput != null) {
-              templateArgs = recheck.updatedInput;
-              effectiveCall = {
-                ...call,
-                args: resolveDirectArgs(recheck.updatedInput, editedBaseline),
-              };
+            /** As in the first pass, a hook may also edit the input in place. */
+            const recheckedArgs = recheck.updatedInput ?? editedArgs;
+            if (
+              recheck.updatedInput != null ||
+              serializeForComparison(editedArgs) !== beforeRecheck
+            ) {
+              templateArgs = recheckedArgs;
             }
+            effectiveCall = {
+              ...call,
+              args: resolveDirectArgs(recheckedArgs, editedBaseline),
+            };
             // fall through to executing the edited call
           }
           if (declaredType !== 'approve' && declaredType !== 'edit') {
@@ -5164,8 +5170,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               blockEntry(entry, recheck.reason ?? 'Blocked by hook');
               continue;
             }
-            if (recheck.updatedInput != null) {
-              applyInputOverride(entry, recheck.updatedInput);
+            if (recheck.updatedInput != null || referenceView != null) {
+              applyInputOverride(entry, recheck.updatedInput ?? entry.args);
               if (rejectReferences(entry)) continue;
             }
             approvedEntries.push(entry);
