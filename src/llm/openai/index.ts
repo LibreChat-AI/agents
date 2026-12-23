@@ -3960,6 +3960,21 @@ export class ChatXAI extends OriginalChatXAI {
     return 'LibreChatXAI';
   }
 
+  /**
+   * The stream ends with a chunk that holds the last reported usage. LangChain
+   * also puts it on the chunk with the finish reason, which counts it twice.
+   */
+  protected override _convertCompletionsDeltaToBaseMessageChunk(
+    ...args: Parameters<
+      OriginalChatXAI['_convertCompletionsDeltaToBaseMessageChunk']
+    >
+  ): ReturnType<OriginalChatXAI['_convertCompletionsDeltaToBaseMessageChunk']> {
+    const chunk = super._convertCompletionsDeltaToBaseMessageChunk(...args);
+    delete chunk.response_metadata.usage;
+    delete chunk.usage_metadata;
+    return chunk;
+  }
+
   public get exposedClient(): CustomOpenAIClient {
     return this.client;
   }
