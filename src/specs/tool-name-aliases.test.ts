@@ -365,8 +365,17 @@ describe('toolNameAliases', () => {
       names: [NAME],
     },
     {
-      title: 'reads a short name repeated on every chunk once',
+      title: 'reads a short name repeated with its arguments once',
       deltas: [part(0, 'call_1', ALIAS, ''), part(0, 'call_1', ALIAS, '{}')],
+      names: [NAME],
+    },
+    {
+      title: 'reads a short name repeated on every later chunk once',
+      deltas: [
+        part(0, 'call_1', ALIAS, ''),
+        part(0, 'call_1', ALIAS, '{'),
+        part(0, 'call_1', ALIAS, '}'),
+      ],
       names: [NAME],
     },
     {
@@ -399,13 +408,11 @@ describe('toolNameAliases', () => {
       ]),
     });
 
-    const seen: string[] = [];
+    let message = new AIMessageChunk('');
     for await (const chunk of await model.stream('hi')) {
-      for (const { name } of (chunk as AIMessageChunk).tool_call_chunks ?? []) {
-        if (name != null && name !== '') seen.push(name);
-      }
+      message = message.concat(chunk as AIMessageChunk);
     }
 
-    expect(seen).toEqual(names);
+    expect(message.tool_calls?.map(({ name }) => name)).toEqual(names);
   });
 });
