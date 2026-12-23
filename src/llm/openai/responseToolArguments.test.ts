@@ -94,7 +94,7 @@ function argumentEvents(
         output_index: index + 1,
         name: call.name,
         arguments: call.arguments,
-      });
+      } as ResponseEvent);
     }
     events.push({
       type: 'response.output_item.done',
@@ -220,6 +220,7 @@ describe('Responses terminal argument safety', () => {
       sequence_number: events.length,
       response: {
         id: 'resp_parallel',
+        access_programs: null,
         created_at: 0,
         output_text: '',
         error: null,
