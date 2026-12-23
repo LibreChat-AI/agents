@@ -53,7 +53,10 @@ import type {
 import type { SubagentResolutionFailureHandler } from '@/tools/subagent/diagnostics';
 import type { SubagentTaskConfig } from '@/types/subagentTasks';
 import type { StandardGraph, MultiAgentGraph } from '@/graphs';
-import type { ProviderClientOptionsConfig } from '@/types/llm';
+import type {
+  ChatModelInstance,
+  ProviderClientOptionsConfig,
+} from '@/types/llm';
 import type { Callback, GraphNodeKeys } from '@/common';
 
 /** Interface for bound model with stream and invoke methods */
@@ -1104,8 +1107,8 @@ interface AgentInputFields {
    * Supplies this agent's model, in place of the one the graph would build
    * from `provider` and `clientOptions`. Called once per graph that runs the
    * agent, before its first model call. A subagent gets its own child graph
-   * here, so its model can dispatch run steps on it. The model is used as it
-   * is: the graph binds no tools to it.
+   * here, so its model can dispatch run steps on it. The model gets the agent's
+   * instructions like any other, but the graph binds no tools to it.
    *
    * - `Graph.overrideModel` and `setSubagentModelOverride` win: with one set
    *   for the graph, this is never called.
@@ -1114,7 +1117,7 @@ interface AgentInputFields {
    *   `clientOptions.fallbacks` unset where no other model may answer.
    * - Summaries of this agent's history do not use it.
    */
-  createModel?: (graph: StandardGraph) => ChatModel;
+  createModel?: (graph: StandardGraph) => ChatModelInstance;
   /** Logical endpoint selected by the host before provider resolution. */
   endpoint?: string;
   /**

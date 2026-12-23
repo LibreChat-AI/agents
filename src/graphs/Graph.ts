@@ -1433,7 +1433,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   overrideModel?: t.ChatModel;
   private subagentModelOverride?: t.ChatModel;
   /** Models that agents supplied themselves, one per agent of this graph. */
-  private suppliedModels = new WeakMap<AgentContext, t.ChatModel>();
+  private suppliedModels = new WeakMap<AgentContext, t.ChatModelInstance>();
   private readonly graphFactory: GraphFactory;
   private readonly supportsMultiAgentChildren: boolean;
   /** Optional compile options passed into workflow.compile() */
@@ -3485,7 +3485,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
   }
 
-  /** The model to use as it is, instead of building one for the agent. */
+  /** The model to use for the agent, instead of building one. */
   private getSuppliedModel(agentContext: AgentContext): t.ChatModel | undefined {
     if (this.overrideModel != null || agentContext.createModel == null) {
       return this.overrideModel;
@@ -3900,7 +3900,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             messages: providerMessages,
             provider: agentContext.provider,
             clientOptions: agentContext.clientOptions,
-            override: this.getSuppliedModel(agentContext),
+            getOverride: () => this.getSuppliedModel(agentContext),
             getTools: () => this.getPreparedToolsForBinding(agentContext),
             config,
           }),
@@ -4094,9 +4094,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
        */
       const toolsForBinding = this.getPreparedToolsForBinding(agentContext);
 
-      const suppliedModel = this.getSuppliedModel(agentContext);
       let model =
-        suppliedModel ??
+        this.getSuppliedModel(agentContext) ??
         initializeModel({
           tools: toolsForBinding,
           provider: agentContext.provider,
@@ -4257,7 +4256,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         const callConfig = serving == null ? config : serving.config;
         const history = serving?.history ?? toolHistory;
         const servingModel =
-          serving?.model ?? ((suppliedModel ?? model) as t.ChatModel);
+          serving?.model ?? ((this.overrideModel ?? model) as t.ChatModel);
         let transformed = trackProviderMessageOrigins(
           candidate,
           projectToolFiles(
@@ -4686,7 +4685,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
 
       const beforeFinalProviderProjection = finalMessages;
       const preparedRequest = prepareProviderRequest({
-        model: (suppliedModel ?? model) as t.ChatModel,
+        model: (this.overrideModel ?? model) as t.ChatModel,
         messages: beforeFinalProviderProjection,
         provider: agentContext.provider,
         context: this,

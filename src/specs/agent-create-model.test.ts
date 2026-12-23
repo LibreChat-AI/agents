@@ -3,7 +3,7 @@ import { tool } from '@langchain/core/tools';
 import { MemorySaver } from '@langchain/langgraph';
 import { ChatGenerationChunk } from '@langchain/core/outputs';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
-import { AIMessageChunk, HumanMessage } from '@langchain/core/messages';
+import { AIMessage, AIMessageChunk, HumanMessage } from '@langchain/core/messages';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { RuntimeProviderName } from '@/types';
@@ -231,6 +231,79 @@ describe('an agent that supplies its own model', () => {
         phase === 'run_step' && JSON.stringify(data).includes('remote_step')
     );
     expect(step).toMatchObject({ subagentAgentId: 'supplied' });
+  });
+
+  it('gives it the instructions of the agent', async () => {
+    const seen: BaseMessage[][] = [];
+    const run = await Run.create<t.IState>({
+      runId: 'create-model-instructions',
+      returnContent: true,
+      graphConfig: {
+        type: 'standard',
+        agents: [
+          {
+            ...parent((messages) => {
+              seen.push(messages);
+              return 'done';
+            }, []),
+            instructions: 'Answer in French.',
+          },
+        ],
+      },
+    });
+    await run.processStream(
+      { messages: [new HumanMessage('Hi')] },
+      config('instructions')
+    );
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].map((message) => message._getType())).toEqual([
+      'system',
+      'human',
+    ]);
+    expect(seen[0][0].text).toContain('Answer in French.');
+  });
+
+  it('is not asked for it by a run that only summarizes', async () => {
+    const createModel = jest.fn(() => new ScriptedModel(() => 'supplied'));
+    const summaries: t.SummarizeCompleteEvent[] = [];
+    const run = await Run.create<t.IState>({
+      runId: 'create-model-summary',
+      tokenCounter: () => 10,
+      customHandlers: {
+        [GraphEvents.ON_SUMMARIZE_COMPLETE]: {
+          handle: (_event, data): void => {
+            summaries.push(data as t.SummarizeCompleteEvent);
+          },
+        },
+      },
+      graphConfig: {
+        type: 'standard',
+        agents: [
+          {
+            agentId: 'agent',
+            provider: PROVIDER,
+            clientOptions: { answer: 'the summary' } as t.ClientOptions,
+            createModel,
+            maxContextTokens: 100_000,
+            summarizationEnabled: true,
+            summarizeOnly: true,
+          },
+        ],
+      },
+    });
+    await run.processStream(
+      {
+        messages: Array.from({ length: 6 }, (_, turn) => [
+          new HumanMessage(`question ${turn}`),
+          new AIMessage(`answer ${turn}`),
+        ]).flat(),
+      },
+      config('summary')
+    );
+
+    expect(JSON.stringify(summaries)).toContain('the summary');
+    expect(createModel).not.toHaveBeenCalled();
   });
 
   it('leaves the choice to an override of the graph', async () => {
