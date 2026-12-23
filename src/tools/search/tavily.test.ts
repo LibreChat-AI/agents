@@ -1,6 +1,7 @@
 import axios from 'axios';
 import type * as t from './types';
 import { TavilyScraper, createTavilyScraper } from './tavily-scraper';
+import { DATE_RANGE } from './schema';
 import { createSearchAPI } from './search';
 import { createSearchTool } from './tool';
 
@@ -41,6 +42,43 @@ describe('Tavily search API', () => {
       error: 'Query cannot be empty',
     });
     expect(mockedAxios.post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'after:2026-12-06 news',
+    'news before:2026-12-10',
+    'news after:2026-12-06 before:2026-12-10',
+  ])(
+    'keeps explicit query dates without a relative range: %s',
+    async (query) => {
+      mockedAxios.post.mockResolvedValueOnce({ data: { results: [] } });
+      const api = createSearchAPI({
+        searchProvider: 'tavily',
+        tavilyApiKey: 'test-key',
+      });
+      await api.getSources({ query, date: DATE_RANGE.PAST_WEEK, news: true });
+      const [, payload] = mockedAxios.post.mock.calls[0];
+      expect(payload).toMatchObject({ query, topic: 'news' });
+      expect(payload).not.toHaveProperty('time_range');
+    }
+  );
+
+  it.each<[string, string | undefined]>([
+    ['news before:2026-12-10', undefined],
+    ['news before:today', 'day'],
+    ['published_after:2026-12-10', 'day'],
+  ])('handles a configured range for %s', async (query, expected) => {
+    mockedAxios.post.mockResolvedValueOnce({ data: { results: [] } });
+    const api = createSearchAPI({
+      searchProvider: 'tavily',
+      tavilyApiKey: 'test-key',
+      tavilySearchOptions: { timeRange: 'd' },
+    });
+    await api.getSources({ query });
+    expect(mockedAxios.post.mock.calls[0][1]).toMatchObject({ query });
+    expect(
+      (mockedAxios.post.mock.calls[0][1] as t.TavilySearchPayload).time_range
+    ).toBe(expected);
   });
 
   it('returns an error when the Tavily search request fails', async () => {
