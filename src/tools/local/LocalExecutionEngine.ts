@@ -8,6 +8,10 @@ import type { ChildProcess } from 'child_process';
 import type { WorkspaceFS } from './workspaceFS';
 import type * as t from '@/types';
 import { nodeWorkspaceFS, realpathOfPathOrAncestor } from './workspaceFS';
+import {
+  runWithReferenceFiles,
+  stripReferenceFiles,
+} from '@/tools/shellReferences';
 import { runBashAstChecks, bashAstFindingsToErrors } from './bashAst';
 
 const DEFAULT_TIMEOUT_MS = 60000;
@@ -1025,12 +1029,39 @@ export async function executeLocalBash(
   command: string,
   config: t.LocalExecutionConfig = {}
 ): Promise<SpawnResult> {
-  const validation = await validateBashCommand(command, config);
+  const validation = await validateBashCommand(
+    stripReferenceFiles(command),
+    config
+  );
   if (!validation.valid) {
     throw new Error(validation.errors.join('\n'));
   }
   const shell = config.shell ?? DEFAULT_SHELL;
-  return spawnLocalProcess(shell, ['-lc', command], config);
+  return runWithReferenceFiles(
+    { script: command },
+    (script) => spawnLocalProcess(shell, ['-lc', script], config),
+    getReferenceCleanUp(config)
+  );
+}
+
+/**
+ * How to remove reference files where Node cannot reach the shell's `/tmp`: on
+ * Windows, or with a configured launcher (SSH, a container). Undefined when
+ * Node can write and remove the files itself.
+ */
+function getReferenceCleanUp(
+  config: t.LocalExecutionConfig
+): ((command: string) => Promise<unknown>) | undefined {
+  const isHostShell =
+    shouldUseLocalSandbox(config) ||
+    getSpawn(config) === nodeExecutionWorld.spawn;
+  if (process.platform !== 'win32' && isHostShell) {
+    return undefined;
+  }
+  return (command) =>
+    spawnLocalProcess(config.shell ?? DEFAULT_SHELL, ['-lc', command], config, {
+      internal: true,
+    });
 }
 
 /**
@@ -1071,7 +1102,8 @@ export async function executeLocalBashWithArgs(
   args: readonly string[],
   config: t.LocalExecutionConfig = {}
 ): Promise<SpawnResult> {
-  const validation = await validateBashCommand(command, config);
+  const userScript = stripReferenceFiles(command);
+  const validation = await validateBashCommand(userScript, config);
   if (!validation.valid) {
     throw new Error(validation.errors.join('\n'));
   }
@@ -1085,7 +1117,7 @@ export async function executeLocalBashWithArgs(
   if (
     args.length > 0 &&
     config.allowDangerousCommands !== true &&
-    DESTRUCTIVE_OP_IN_COMMAND_RE.test(command)
+    DESTRUCTIVE_OP_IN_COMMAND_RE.test(userScript)
   ) {
     const offending = args.find((a) => PROTECTED_TARGET_ARG_RE.test(a));
     if (offending !== undefined) {
@@ -1095,7 +1127,12 @@ export async function executeLocalBashWithArgs(
     }
   }
   const shell = config.shell ?? DEFAULT_SHELL;
-  return spawnLocalProcess(shell, ['-lc', command, '--', ...args], config);
+  return runWithReferenceFiles(
+    { script: command, args },
+    (script, scriptArgs) =>
+      spawnLocalProcess(shell, ['-lc', script, '--', ...scriptArgs], config),
+    getReferenceCleanUp(config)
+  );
 }
 
 export async function executeLocalCode(

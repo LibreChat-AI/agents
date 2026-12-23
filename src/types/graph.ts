@@ -869,6 +869,12 @@ export interface SubagentUpdateEvent {
   timestamp: string;
 }
 
+/** The raw usage part of a model message's `response_metadata`. */
+export interface SubagentUsageResponseMetadata {
+  usage?: Record<string, unknown>;
+  metadata?: { usage: Record<string, unknown> };
+}
+
 /**
  * Token usage for a single model call made inside a subagent child run.
  * Emitted through {@link SubagentUsageSink} as each call completes, so
@@ -879,6 +885,14 @@ export interface SubagentUpdateEvent {
 export interface SubagentUsageEvent {
   /** Usage metadata reported by the child's model call. */
   usage: UsageMetadata;
+  /**
+   * The provider's own usage numbers, in the places the model message has
+   * them (`response_metadata.usage`, or `response_metadata.metadata.usage` for
+   * streamed Bedrock calls). They can hold details `usage` leaves out, such as
+   * cache writes by lifetime. Holds nothing else from the message; absent when
+   * the provider reported no such numbers.
+   */
+  responseMetadata?: SubagentUsageResponseMetadata;
   /**
    * Model that produced this usage. Per-call `ls_model_name` from the
    * model's callback metadata when available (covers child-side

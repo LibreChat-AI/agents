@@ -160,8 +160,12 @@ describe('Direct tool schema error across interrupt/resume', () => {
       );
 
       /** Pass 2: reconstruct the runtime and restore the checkpointed error
-       * rather than executing the already-settled lifecycle again. */
+       * rather than executing the already-settled lifecycle again. The model
+       * answers from the restored results. */
       const run2 = await buildRun(saver, 'run-pass-2');
+      run2.Graph!.overrideModel = new FakeChatModel({
+        responses: ['done after resume'],
+      });
       await run2.processStream(
         new Command({ resume: { answer: 'blue' } }) as unknown as t.IState,
         threadConfig

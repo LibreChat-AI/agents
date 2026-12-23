@@ -1,5 +1,4 @@
 import { tool } from '@langchain/core/tools';
-import { PromptTemplate } from '@langchain/core/prompts';
 import {
   AIMessage,
   ToolMessage,
@@ -108,6 +107,13 @@ function isTransferToolName(name: unknown): boolean {
     typeof name === 'string' &&
     (name.startsWith(Constants.LC_TRANSFER_TO_) ||
       name === 'conditional_transfer')
+  );
+}
+
+/** Whether a tool-batch hook added the message (injected or context). */
+function isHookMessage({ additional_kwargs }: BaseMessage): boolean {
+  return (
+    additional_kwargs.injected === true || additional_kwargs.source === 'hook'
   );
 }
 
@@ -353,6 +359,114 @@ function withActiveAgentMetadata(
       ...(agentName == null ? {} : { activeAgentName: agentName }),
     },
   };
+}
+
+/**
+ * A recipient works on a copy of the sender's message without its transfer call
+ * and returns that copy under the same id. The transfer result stays in the
+ * shared history, so keep the original message, and with it the call.
+ */
+function keepAnsweredTransferCalls(
+  previous: BaseMessage[],
+  merged: BaseMessage[]
+): BaseMessage[] {
+  const answeredIds = new Set<string>();
+  for (const message of merged) {
+    if (message.getType() === 'tool') {
+      answeredIds.add((message as ToolMessage).tool_call_id);
+    }
+  }
+  const originals = new Map<string, AIMessage>();
+  for (const message of previous) {
+    if (message.id == null || message.getType() !== 'ai') {
+      continue;
+    }
+    const aiMessage = message as AIMessage;
+    const isAnsweredTransfer = aiMessage.tool_calls?.some(
+      (call) =>
+        call.id != null &&
+        answeredIds.has(call.id) &&
+        isTransferToolName(resolveDispatchedCallName(call))
+    );
+    if (isAnsweredTransfer === true) {
+      originals.set(message.id, aiMessage);
+    }
+  }
+  if (originals.size === 0) {
+    return merged;
+  }
+  return merged.map((message) => {
+    const original = message.id != null ? originals.get(message.id) : undefined;
+    if (original == null || message.getType() !== 'ai') {
+      return message;
+    }
+    const callIds = new Set(
+      (message as AIMessage).tool_calls?.map(({ id }) => id)
+    );
+    return original.tool_calls?.every(({ id }) => callIds.has(id)) === true
+      ? message
+      : original;
+  });
+}
+
+/**
+ * Reasoning that providers expect back next to a message's tool calls. Other
+ * metadata describes the original set of calls and would bring removed ones
+ * back.
+ */
+function getReplayedReasoning({
+  additional_kwargs,
+}: AIMessage | AIMessageChunk): AIMessage['additional_kwargs'] {
+  const { reasoning_content, reasoning_details } = additional_kwargs;
+  return {
+    ...(reasoning_content != null && { reasoning_content }),
+    ...(reasoning_details != null && { reasoning_details }),
+  };
+}
+
+/**
+ * History handed to a transfer's recipient. Parallel transfers each hand over
+ * their own copy, so other transfer calls, which have no result there, are left
+ * out. Calls to other tools stay: ToolNode adds their results to the update.
+ */
+function buildHandoffMessages(
+  messages: BaseMessage[],
+  toolMessage: ToolMessage
+): BaseMessage[] {
+  const toolCallId = toolMessage.tool_call_id;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].getType() !== 'ai') {
+      continue;
+    }
+    const aiMessage = messages[i] as AIMessage;
+    const toolCalls = aiMessage.tool_calls ?? [];
+    if (!toolCalls.some((call) => call.id === toolCallId)) {
+      continue;
+    }
+    const keptCalls = toolCalls.filter(
+      (call) =>
+        call.id === toolCallId ||
+        !isTransferToolName(resolveDispatchedCallName(call))
+    );
+    if (keptCalls.length === toolCalls.length) {
+      break;
+    }
+    return [
+      ...messages.slice(0, i),
+      copyFilteredAIMessageProvenance(
+        aiMessage,
+        new AIMessage({
+          content: aiMessage.content,
+          tool_calls: keptCalls,
+          id: aiMessage.id,
+          additional_kwargs: getReplayedReasoning(aiMessage),
+        })
+      ),
+      ...messages.slice(i + 1),
+      toolMessage,
+    ];
+  }
+  return messages.concat(toolMessage);
 }
 
 /**
@@ -943,7 +1057,7 @@ export class MultiAgentGraph extends StandardGraph {
             return new Command({
               goto: destination,
               update: {
-                messages: state.messages.concat(toolMessage),
+                messages: buildHandoffMessages(state.messages, toolMessage),
                 handoffRequest: {
                   sourceAgentId,
                   targetAgentId: destination,
@@ -1017,78 +1131,10 @@ export class MultiAgentGraph extends StandardGraph {
               });
 
               const state = runtime.state as t.BaseGraphState;
-
-              /**
-               * For parallel handoff support:
-               * Build messages that include ONLY this tool call's context.
-               * This prevents errors when LLM calls multiple transfers simultaneously -
-               * each destination gets a valid AIMessage with matching tool_call and tool_result.
-               *
-               * Strategy:
-               * 1. Find the AIMessage containing this tool call
-               * 2. Create a filtered AIMessage with ONLY this tool_call
-               * 3. Include all messages before the AIMessage plus the filtered pair
-               */
-              const messages = state.messages;
-              let filteredMessages: BaseMessage[];
-              let aiMessageIndex = -1;
-
-              /** Find the AIMessage containing this tool call */
-              for (let i = messages.length - 1; i >= 0; i--) {
-                const msg = messages[i];
-                if (msg.getType() === 'ai') {
-                  const aiMsg = msg as AIMessage;
-                  const hasThisCall = aiMsg.tool_calls?.some(
-                    (tc) => tc.id === toolCallId
-                  );
-                  if (hasThisCall === true) {
-                    aiMessageIndex = i;
-                    break;
-                  }
-                }
-              }
-
-              if (aiMessageIndex >= 0) {
-                const originalAiMsg = messages[aiMessageIndex] as AIMessage;
-                const thisToolCall = originalAiMsg.tool_calls?.find(
-                  (tc) => tc.id === toolCallId
-                );
-
-                if (
-                  thisToolCall != null &&
-                  (originalAiMsg.tool_calls?.length ?? 0) > 1
-                ) {
-                  /**
-                   * Multiple tool calls - create filtered AIMessage with ONLY this call.
-                   * This ensures valid message structure for parallel handoffs.
-                   */
-                  const filteredAiMsg = copyFilteredAIMessageProvenance(
-                    originalAiMsg,
-                    new AIMessage({
-                      content: originalAiMsg.content,
-                      tool_calls: [thisToolCall],
-                      id: originalAiMsg.id,
-                    })
-                  );
-
-                  filteredMessages = [
-                    ...messages.slice(0, aiMessageIndex),
-                    filteredAiMsg,
-                    toolMessage,
-                  ];
-                } else {
-                  /** Single tool call - use messages as-is */
-                  filteredMessages = messages.concat(toolMessage);
-                }
-              } else {
-                /** Fallback - append tool message */
-                filteredMessages = messages.concat(toolMessage);
-              }
-
               return new Command({
                 goto: destination,
                 update: {
-                  messages: filteredMessages,
+                  messages: buildHandoffMessages(state.messages, toolMessage),
                   handoffRequest: {
                     sourceAgentId,
                     targetAgentId: destination,
@@ -1200,6 +1246,10 @@ export class MultiAgentGraph extends StandardGraph {
         if (isDispatchedToolMessage(tm)) {
           roundHasDispatchedToolMessage = true;
         }
+        continue;
+      }
+      /** Hook messages of the round follow its tool results */
+      if (msgType === 'human' && isHookMessage(msg)) {
         continue;
       }
 
@@ -1428,6 +1478,9 @@ export class MultiAgentGraph extends StandardGraph {
                   content: filteredContent.content,
                   tool_calls: remainingToolCalls,
                   id: aiMsg.id,
+                  ...(remainingToolCalls.length > 0 && {
+                    additional_kwargs: getReplayedReasoning(aiMsg),
+                  }),
                 }),
                 filteredContent.retainedContentPartIndices
               );
@@ -1463,7 +1516,10 @@ export class MultiAgentGraph extends StandardGraph {
           if (!this.messages.length) {
             this.startIndex = a.length + b.length;
           }
-          const result = messagesStateReducer(a, b);
+          const result = keepAnsweredTransferCalls(
+            a,
+            messagesStateReducer(a, b)
+          );
           this.messages = result;
           return result;
         },
@@ -1887,12 +1943,8 @@ export class MultiAgentGraph extends StandardGraph {
                 getBufferString(resultsMessages),
                 maxRoutingPromptChars
               );
-              const promptTemplate = PromptTemplate.fromTemplate(prompt);
-              const result = await promptTemplate.invoke({
-                results: resultsString,
-              });
               promptText = serializeToolContentBounded(
-                result.value,
+                prompt.replace(/\{results\}/g, () => resultsString),
                 maxRoutingPromptChars
               );
               effectiveExcludeResults =

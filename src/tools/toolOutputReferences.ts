@@ -8,7 +8,8 @@
  * (incremented once per ToolNode invocation).
  *
  * Subsequent tool calls can pipe a previous output into their args by
- * embedding `{{tool<idx>turn<turn>}}` inside any string argument;
+ * embedding `{{tool<idx>turn<turn>}}` inside any string argument (shell
+ * tools receive it as a file, see `createShellReferences`);
  * {@link ToolOutputReferenceRegistry.resolve} walks the args and
  * substitutes the placeholders immediately before invocation. Backslashes
  * directly before a placeholder follow the usual escape rule: each pair
@@ -35,6 +36,11 @@ import {
   HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
 } from '@/utils/truncation';
 import { isComputerCallOutputMessage } from '@/utils/toolContent';
+import {
+  createShellReferences,
+  getShellScriptKey,
+  replaceOutsideReferenceFiles,
+} from '@/tools/shellReferences';
 import { INTENT_ARG } from '@/tools/intentArg';
 import type { ToolMessageRefMetadata } from '@/types/messages';
 
@@ -184,6 +190,9 @@ export type ResolveOptions = {
   substituteIntentKey?: boolean;
   /** Detached pre-editor input; unchanged string leaves stay literal. */
   previouslyResolved?: Record<string, unknown> | string;
+  /** The call the arguments belong to. If it runs a shell script, references
+   *  become files the script can read. */
+  call?: { name: string; id: string; defaultLang?: string };
 };
 
 /**
@@ -551,52 +560,80 @@ export class ToolOutputReferenceRegistry {
     }
     const exemptIntentKey = options?.substituteIntentKey !== true;
     const unresolved = new Set<string>();
+    const call = options?.call;
+    const scriptKey =
+      call != null
+        ? getShellScriptKey(
+          call.name,
+          typeof args === 'string' ? parseStringifiedArgsObject(args) : args,
+          call.defaultLang
+        )
+        : undefined;
+    const files =
+      call != null && scriptKey != null
+        ? createShellReferences(entries, call.id)
+        : undefined;
+    const lookup =
+      files?.lookup ?? ((key: string): string | undefined => entries.get(key));
+    const replaceReferences = (text: string): string =>
+      this.replaceInString(lookup, text, unresolved);
+    const replace =
+      files != null
+        ? (text: string): string =>
+          replaceOutsideReferenceFiles(text, replaceReferences)
+        : replaceReferences;
+    const addFiles = (value: unknown): unknown => {
+      const header = files?.header() ?? '';
+      if (header === '' || scriptKey == null) {
+        return value;
+      }
+      const input = value as Record<string, unknown>;
+      return typeof input[scriptKey] === 'string'
+        ? { ...input, [scriptKey]: header + input[scriptKey] }
+        : value;
+    };
     /** Parse object-shaped provider args before substitution so keys, intent
      * labels and JSON escaping obey the same contract as object inputs. */
     if (typeof args === 'string') {
       const parsedRoot = parseStringifiedArgsObject(args);
       if (parsedRoot != null) {
         const resolved = JSON.stringify(
-          this.transform(
-            entries,
+          addFiles(this.transform(
+            replace,
             parsedRoot,
-            unresolved,
             exemptIntentKey,
             typeof options?.previouslyResolved === 'string'
               ? parseStringifiedArgsObject(options.previouslyResolved)
               : options?.previouslyResolved
-          )
+          ))
         ) as T;
         return { resolved, unresolved: Array.from(unresolved) };
       }
     }
-    const resolved = this.transform(
-      entries,
+    const resolved = addFiles(this.transform(
+      replace,
       args,
-      unresolved,
       exemptIntentKey,
       options?.previouslyResolved
-    ) as T;
+    )) as T;
     return { resolved, unresolved: Array.from(unresolved) };
   }
 
   private transform(
-    entries: ReadonlyMap<string, string>,
+    replace: (text: string) => string,
     value: unknown,
-    unresolved: Set<string>,
     exemptRootIntent = false,
     previouslyResolved?: unknown
   ): unknown {
     if (typeof value === 'string') {
       if (value === previouslyResolved) return value;
-      return this.replaceInString(entries, value, unresolved);
+      return replace(value);
     }
     if (Array.isArray(value)) {
       return value.map((item, index) =>
         this.transform(
-          entries,
+          replace,
           item,
-          unresolved,
           false,
           Array.isArray(previouslyResolved)
             ? previouslyResolved[index]
@@ -618,9 +655,8 @@ export class ToolOutputReferenceRegistry {
           exemptRootIntent && key === INTENT_ARG
             ? item
             : this.transform(
-              entries,
+              replace,
               item,
-              unresolved,
               false,
               previouslyResolved != null &&
                   typeof previouslyResolved === 'object'
@@ -634,7 +670,7 @@ export class ToolOutputReferenceRegistry {
   }
 
   private replaceInString(
-    entries: ReadonlyMap<string, string>,
+    lookup: (key: string) => string | undefined,
     input: string,
     unresolved: Set<string>
   ): string {
@@ -653,7 +689,7 @@ export class ToolOutputReferenceRegistry {
       }
       const backslashes = match.index - start;
       const replacement =
-        backslashes % 2 === 1 ? placeholder : entries.get(key);
+        backslashes % 2 === 1 ? placeholder : lookup(key);
       if (replacement == null) {
         /** Left verbatim: the caller rejects the call on any unresolved key. */
         unresolved.add(key);

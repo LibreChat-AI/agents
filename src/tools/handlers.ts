@@ -170,7 +170,7 @@ export const handleToolCalls = async (
   for (const tool_call of toolCalls) {
     const toolCallId = tool_call.id ?? `toolu_${nanoid()}`;
     tool_call.id = toolCallId;
-    if (!toolCallId || graph.toolCallStepIds.has(toolCallId)) {
+    if (!toolCallId || graph.hasToolCallStep(toolCallId, metadata)) {
       continue;
     }
 

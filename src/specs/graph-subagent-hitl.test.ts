@@ -20,7 +20,7 @@ import { attachRunStepResumeState, getRunStepResumeState, stripRunStepResumeStat
 import { getPublicToolInterruptPayload } from '@/tools/toolBatchReplay';
 import { Constants, GraphEvents, Providers } from '@/common';
 import { isToolApprovalInterrupt } from '@/types/hitl';
-import { createFakeStreamingLLM } from '@/llm/fake';
+import { FakeChatModel } from '@/llm/fake';
 import { askUserQuestion } from '@/hitl';
 import { HookRegistry } from '@/hooks';
 import { Graph } from '@/graphs/Graph';
@@ -116,6 +116,20 @@ class ApprovalModel extends FakeListChatModel {
       return;
     }
     const text = `${owner} completed`;
+    yield new ChatGenerationChunk({ text, message: new AIMessageChunk(text) });
+  }
+}
+
+/** Answers from history, so a rebuilt run does not repeat a finished call. */
+class ParentModel extends FakeChatModel {
+  override async *_streamResponseChunks(
+    ...args: Parameters<FakeChatModel['_streamResponseChunks']>
+  ): ReturnType<FakeChatModel['_streamResponseChunks']> {
+    if (args[0].at(-1)?.getType() !== 'tool') {
+      yield* super._streamResponseChunks(...args);
+      return;
+    }
+    const text = 'parent completed';
     yield new ChatGenerationChunk({ text, message: new AIMessageChunk(text) });
   }
 }
@@ -325,7 +339,7 @@ function harness(
     run.Graph?.setSubagentModelOverride(
       new ApprovalModel(calls, programmatic, sessionTools, completedEffects)
     );
-    run.Graph!.overrideModel = createFakeStreamingLLM({
+    run.Graph!.overrideModel = new ParentModel({
       responses: ['', 'parent completed'],
       toolCalls: [
         {

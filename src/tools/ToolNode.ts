@@ -1,3 +1,4 @@
+import { v4 } from 'uuid';
 import { nanoid } from 'nanoid';
 import { createHash } from 'crypto';
 import { ToolCall } from '@langchain/core/messages/tool';
@@ -33,6 +34,7 @@ import type { BaseMessage, BaseMessageLike } from '@langchain/core/messages';
 import type { LangGraphRunnableConfig } from '@langchain/langgraph';
 import type {
   ToolOutputResolveView,
+  ResolveOptions,
   ToolOutputReferenceState,
   PreResolvedArgsMap,
   ResolvedArgsByCallId,
@@ -554,6 +556,7 @@ function describeOfferedShape(value: unknown): string {
 
 type AssistantBatch = {
   message: AIMessage;
+  index: number;
 };
 
 function findAssistantBatch(
@@ -562,7 +565,7 @@ function findAssistantBatch(
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (isAIMessage(message)) {
-      return { message };
+      return { message, index: i };
     }
   }
   return undefined;
@@ -2447,9 +2450,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       args: T
     ) => ResolveResult<T>;
     let resolveFn: ResolveFn | undefined;
-    const resolveOptions = {
-      substituteIntentKey: this.toolDeclaresBusinessIntent(call.name),
-    };
+    const resolveOptions = this.getReferenceOptions(call);
     if (preBatchSnapshot != null) {
       resolveFn = <T>(_runId: string | undefined, args: T): ResolveResult<T> =>
         preBatchSnapshot.resolve(args, resolveOptions);
@@ -3169,9 +3170,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     // value the PreToolUse hook observes matches the value the
     // (later-awaited) `runTool` will actually run with — both are
     // anchored to the pre-batch registry state.
-    const hookResolveOptions = {
-      substituteIntentKey: this.toolDeclaresBusinessIntent(call.name),
-    };
+    const hookResolveOptions = this.getReferenceOptions(call);
     const referenceView =
       batchContext.preBatchSnapshot ??
       this.toolOutputRegistry?.snapshot(registryRunId);
@@ -3596,6 +3595,57 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 approvalBaseline
               ),
             };
+            const editedReferenceError = this.unresolvedReferenceMessage(
+              call,
+              inputResolution,
+              referenceView
+            );
+            if (editedReferenceError != null)
+              return persistOutput(editedReferenceError);
+            const editedArgs = effectiveCall.args as Record<string, unknown>;
+            const editedBaseline =
+              referenceView == null
+                ? undefined
+                : snapshotResolvedArgs(editedArgs);
+            const beforeRecheck = serializeForComparison(editedArgs);
+            const recheck = await this.recheckEditedInput({
+              call,
+              args: editedArgs,
+              stepId,
+              turn,
+              runId,
+              threadId,
+            });
+            const newContexts = recheck.additionalContexts.filter(
+              (context) => !preResult.additionalContexts.includes(context)
+            );
+            replayAdditionalContexts.push(...newContexts);
+            batchContext.additionalContextsSink?.push(...newContexts);
+            if (recheck.decision === 'deny') {
+              return persistOutput(
+                this.blockDirectCall({
+                  call,
+                  resolvedArgs: editedArgs,
+                  reason: recheck.reason ?? 'Blocked by hook',
+                  hookRegistry,
+                  runId,
+                  threadId,
+                }),
+                editedArgs
+              );
+            }
+            /** As in the first pass, a hook may also edit the input in place. */
+            const recheckedArgs = recheck.updatedInput ?? editedArgs;
+            if (
+              recheck.updatedInput != null ||
+              serializeForComparison(editedArgs) !== beforeRecheck
+            ) {
+              templateArgs = recheckedArgs;
+            }
+            effectiveCall = {
+              ...call,
+              args: resolveDirectArgs(recheckedArgs, editedBaseline),
+            };
             // fall through to executing the edited call
           }
           if (declaredType !== 'approve' && declaredType !== 'edit') {
@@ -3827,6 +3877,50 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       decision: 'ask',
       reason: 'Approval policy could not be evaluated',
     };
+  }
+
+  /**
+   * Runs the `PreToolUse` hooks on arguments an approver edited, which the hooks
+   * have not seen. A deny and an `updatedInput` rewrite apply as usual; an ask
+   * needs no second prompt, since the approver has just answered it. One-shot
+   * hooks already ran for this call and are not run again. The edit may contain
+   * a hook's earlier rewrite, so rewrites should give the same result twice.
+   */
+  private async recheckEditedInput(args: {
+    call: ToolCall;
+    args: Record<string, unknown>;
+    stepId: string;
+    turn: number;
+    runId: string;
+    threadId: string | undefined;
+  }): Promise<AggregatedHookResult> {
+    const { call, stepId, turn, runId, threadId } = args;
+    const unchanged: AggregatedHookResult = {
+      additionalContexts: [],
+      injectedMessages: [],
+      errors: [],
+    };
+    if (this.hookRegistry?.hasHookFor('PreToolUse', runId) !== true) {
+      return unchanged;
+    }
+    return executeHooks({
+      registry: this.hookRegistry,
+      input: {
+        hook_event_name: 'PreToolUse',
+        runId,
+        threadId,
+        agentId: this.agentId,
+        executionContext: this.executionContext,
+        executingAgentId: this.executingAgentId,
+        toolName: call.name,
+        toolInput: args.args,
+        toolUseId: call.id ?? '',
+        stepId,
+        turn,
+      },
+      sessionId: runId,
+      matchQuery: call.name,
+    }).catch(() => unchanged);
   }
 
   private blockDirectCall(args: {
@@ -4335,9 +4429,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           unresolvedByCallId.set(call.id, pre.unresolved);
         }
       } else if (registry != null) {
-        const options = {
-          substituteIntentKey: this.toolDeclaresBusinessIntent(call.name),
-        };
+        const options = this.getReferenceOptions(call);
         const { resolved, unresolved } = referenceView!.resolve(
           originalArgs,
           options
@@ -4671,9 +4763,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             (before != null && serializeForComparison(nextArgs) !== before);
           const { resolved, unresolved } = referenceView!.resolve(nextArgs, {
             previouslyResolved: referenceBaselines?.get(entry),
-            substituteIntentKey: this.toolDeclaresBusinessIntent(
-              entry.call.name
-            ),
+            ...this.getReferenceOptions(entry.call),
           });
           entry.args = this.coerceEventToolArgs(
             entry.call.name,
@@ -5062,6 +5152,28 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             }
             applyInputOverride(entry, updatedInput as Record<string, unknown>);
             if (rejectReferences(entry)) continue;
+            referenceBaselines?.set(entry, snapshotResolvedArgs(entry.args));
+            const recheck = await this.recheckEditedInput({
+              call: entry.call,
+              args: entry.args,
+              stepId: entry.stepId,
+              turn: this.toolUsageCount.get(entry.call.name) ?? 0,
+              runId,
+              threadId,
+            });
+            for (const context of recheck.additionalContexts) {
+              if (!batchAdditionalContexts.includes(context)) {
+                batchAdditionalContexts.push(context);
+              }
+            }
+            if (recheck.decision === 'deny') {
+              blockEntry(entry, recheck.reason ?? 'Blocked by hook');
+              continue;
+            }
+            if (recheck.updatedInput != null || referenceView != null) {
+              applyInputOverride(entry, recheck.updatedInput ?? entry.args);
+              if (rejectReferences(entry)) continue;
+            }
             approvedEntries.push(entry);
             continue;
           }
@@ -5949,6 +6061,22 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       : { args: serialized, resolved_args: resolved };
   }
 
+  /** How `{{tool<i>turn<n>}}` references in a call's arguments are resolved. */
+  private getReferenceOptions({ name, id }: ToolCall): ResolveOptions {
+    return {
+      substituteIntentKey: this.toolDeclaresBusinessIntent(name),
+      call: { name, id: id ?? '', defaultLang: this.getDefaultLang(name) },
+    };
+  }
+
+  /** The default a tool declares for its `lang` parameter, if it has one. */
+  private getDefaultLang(name: string): string | undefined {
+    const instance = this.toolMap.get(name) as
+      | { schema?: { properties?: { lang?: { default?: string } } } }
+      | undefined;
+    return instance?.schema?.properties?.lang?.default;
+  }
+
   /**
    * Whether `name`'s own schema declares a BUSINESS parameter called
    * `intent` (declared, and not the injected label contract — see
@@ -6739,17 +6867,20 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         );
       }
 
-      const toolMessageIds: Set<string> = new Set(
-        messages
-          .filter((msg) => msg._getType() === 'tool')
-          .map((msg) => (msg as ToolMessage).tool_call_id)
-      );
-
       const assistantBatch = findAssistantBatch(messages);
       if (assistantBatch == null) {
         throw new Error('ToolNode only accepts AIMessages as input.');
       }
       const aiMessage = assistantBatch.message;
+      /** Providers may repeat a call id in a later round, so only results that
+       *  follow this assistant message answer its calls. */
+      const toolMessageIds = new Set<string>();
+      for (let i = assistantBatch.index + 1; i < messages.length; i++) {
+        const message = messages[i];
+        if (message._getType() === 'tool') {
+          toolMessageIds.add((message as ToolMessage).tool_call_id);
+        }
+      }
       replayBatchKey =
         getToolBatchReplayScope(config) == null
           ? undefined
@@ -6990,11 +7121,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             if (entry.call.id != null) {
               const { resolved, unresolved } = preBatchSnapshot.resolve(
                 entry.call.args as Record<string, unknown>,
-                {
-                  substituteIntentKey: this.toolDeclaresBusinessIntent(
-                    entry.call.name
-                  ),
-                }
+                this.getReferenceOptions(entry.call)
               );
               preResolvedEventArgs.set(entry.call.id, {
                 resolved: resolved as Record<string, unknown>,
@@ -7200,6 +7327,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           config
         );
       }
+      /** The batch finished, so no resume can re-enter it: a later round that
+       *  repeats one of these ids takes a turn of its own. */
+      for (const call of filteredCalls) {
+        this.directPathTurns.delete(call.id ?? '');
+      }
     }
 
     outputs = this.toModelMessages(outputs, dispatcherCalls);
@@ -7233,6 +7365,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           : output
       );
     }
+
+    const batchMessages = outputs.flatMap((output) =>
+      isCommand(output) ? getCommandToolMessages(output) : [output]
+    );
+    outputs = outputs.map((output) =>
+      isCommand(output)
+        ? addBatchMessagesToHandoff(output, batchMessages)
+        : output
+    );
 
     const combinedOutputs: (
       | { messages: BaseMessage[] }
@@ -7729,6 +7870,67 @@ function patchCommandUpdateForPromotedInvalidCalls(
     goto: nextGoto,
     resume: command.resume,
     update: nextUpdate,
+  });
+}
+
+/** Tool results a command writes to the message history. */
+function getCommandToolMessages(command: Command): BaseMessage[] {
+  const update: unknown = command.update;
+  const entries: unknown[] = Array.isArray(update)
+    ? update.map((entry) =>
+      Array.isArray(entry) && entry[0] === 'messages' ? entry[1] : undefined
+    )
+    : [(update as { messages?: unknown } | null | undefined)?.messages];
+  return entries.flat().flatMap((entry) => {
+    const message = coerceCommandMessageEntry(entry);
+    return message?.getType() === 'tool' ? [message] : [];
+  });
+}
+
+/**
+ * A handoff command leaves the agent's subgraph, and the batch's other outputs
+ * do not follow it. Add them to the command's own history: the results of calls
+ * that history contains, then the messages hooks injected after the batch.
+ */
+function addBatchMessagesToHandoff(
+  command: Command,
+  batchMessages: BaseMessage[]
+): Command {
+  const update = command.update as { messages?: BaseMessage[] } | undefined;
+  if (command.graph !== Command.PARENT || !Array.isArray(update?.messages)) {
+    return command;
+  }
+  const batch = findAssistantBatch(update.messages);
+  if (batch == null) {
+    return command;
+  }
+  const openCallIds = new Set(batch.message.tool_calls?.map(({ id }) => id));
+  for (let i = batch.index + 1; i < update.messages.length; i++) {
+    const message = update.messages[i];
+    if (message.getType() === 'tool') {
+      openCallIds.delete((message as ToolMessage).tool_call_id);
+    }
+  }
+  const added = batchMessages.filter(
+    (message) =>
+      message.getType() === 'human' ||
+      (message.getType() === 'tool' &&
+        openCallIds.has((message as ToolMessage).tool_call_id))
+  );
+  if (added.length === 0) {
+    return command;
+  }
+  for (const message of added) {
+    /** Parallel recipients return these messages to one shared history, which
+     *  merges them by id. */
+    message.id ??= v4();
+    message.lc_kwargs.id = message.id;
+  }
+  return new Command({
+    graph: command.graph,
+    goto: command.goto,
+    resume: command.resume,
+    update: { ...update, messages: [...update.messages, ...added] },
   });
 }
 

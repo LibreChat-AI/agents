@@ -9,6 +9,14 @@ export type ProgrammaticInvocationParams = {
   language?: string;
 };
 
+/** The language a programmatic tool that accepts `lang` runs its code in. */
+export function resolveProgrammaticRuntime(
+  params: Pick<ProgrammaticInvocationParams, 'lang' | 'runtime' | 'language'>
+): 'python' | 'bash' {
+  const runtime = params.lang ?? params.runtime ?? params.language ?? 'bash';
+  return runtime === 'py' || runtime === 'python' ? 'python' : 'bash';
+}
+
 export function resolveProgrammaticToolDefinitions(
   context: Partial<t.ProgrammaticCache> & { tools?: t.LCTool[] }
 ): t.LCTool[] | undefined {
