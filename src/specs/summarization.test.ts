@@ -217,6 +217,11 @@ const openAISummaryParameters: t.SummarizationConfig['parameters'] = {
   reasoning: { effort: 'none' },
 };
 
+/** The same for Claude on Bedrock, where current models think by default. */
+const bedrockSummaryParameters: t.SummarizationConfig['parameters'] = {
+  additionalModelRequestFields: { thinking: { type: 'disabled' } },
+};
+
 async function createSummarizationRun(opts: {
   agentProvider: Providers;
   summarizationProvider: Providers;
@@ -1434,6 +1439,7 @@ const hasBedrock = hasEveryEnv(requiredBedrockEnv);
       return createSummarizationRun({
         agentProvider,
         summarizationProvider: Providers.BEDROCK,
+        summarizationParameters: bedrockSummaryParameters,
         maxContextTokens: maxTokens,
         instructions:
           'You are a precise math assistant. Use the calculator tool for every computation. Be brief.',

@@ -3,7 +3,10 @@ import { Command, MemorySaver, isCommand } from '@langchain/langgraph';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { Interrupt } from '@langchain/langgraph';
-import type { SubagentResumeManifest, SubagentToolNodeResumeState } from '@/tools/subagent/SubagentReplay';
+import type {
+  SubagentResumeManifest,
+  SubagentToolNodeResumeState,
+} from '@/tools/subagent/SubagentReplay';
 import type { ToolOutputReferenceState } from '@/tools/toolOutputReferences';
 import type { ToolApprovalReviewEvidence } from '@/hitl/approvalReview';
 import {
@@ -69,8 +72,12 @@ interface CheckpointPendingApproval extends ToolApprovalReviewEvidence {
   value: Interrupt['value'];
 }
 
-export function getCheckpointPendingApproval(config: RunnableConfig): CheckpointPendingApproval | undefined {
-  return config.configurable?.[TOOL_PENDING_APPROVAL_KEY] as CheckpointPendingApproval | undefined;
+export function getCheckpointPendingApproval(
+  config: RunnableConfig
+): CheckpointPendingApproval | undefined {
+  return config.configurable?.[TOOL_PENDING_APPROVAL_KEY] as
+    | CheckpointPendingApproval
+    | undefined;
 }
 
 type ToolReplayConfig = {
@@ -85,6 +92,11 @@ const serializer = new MemorySaver().serde;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** A command is saved as a plain object, which `isCommand` rejects since LangGraph 1.7. */
+function isSavedCommand(value: unknown): value is Command {
+  return isCommand(value) || (isRecord(value) && value.lg_name === 'Command');
 }
 
 function bindLegacyReplayOwner(
@@ -144,8 +156,10 @@ export function restoreToolReplayConfig(
     publicPayload,
     state?.approvalOwner
   );
-  if (isToolApprovalInterrupt(publicPayload) &&
-    (review == null || (state != null && state.approvalOwner == null))) {
+  if (
+    isToolApprovalInterrupt(publicPayload) &&
+    (review == null || (state != null && state.approvalOwner == null))
+  ) {
     throw new Error('Invalid tool approval checkpoint');
   }
   if (state != null) {
@@ -153,7 +167,10 @@ export function restoreToolReplayConfig(
   }
   if (review != null) {
     configurable[TOOL_APPROVAL_REVIEW_CONFIG_KEY] = review;
-    configurable[TOOL_PENDING_APPROVAL_KEY] = { ...review, value: payload } satisfies CheckpointPendingApproval;
+    configurable[TOOL_PENDING_APPROVAL_KEY] = {
+      ...review,
+      value: payload,
+    } satisfies CheckpointPendingApproval;
   }
 }
 
@@ -165,26 +182,46 @@ function mergeParentReplayConfig(
   const leftState = left[TOOL_BATCH_REPLAY_KEY];
   const rightState = right[TOOL_BATCH_REPLAY_KEY];
   const records = new Map<string, ToolBatchReplayRecord>();
-  for (const record of [...(leftState?.records ?? []), ...(rightState?.records ?? [])]) {
+  for (const record of [
+    ...(leftState?.records ?? []),
+    ...(rightState?.records ?? []),
+  ]) {
     const key = JSON.stringify([record.owner, record.batch]);
     const previous = records.get(key);
-    if (previous != null && stableStringify(previous) !== stableStringify(record)) {
+    if (
+      previous != null &&
+      stableStringify(previous) !== stableStringify(record)
+    ) {
       throw new Error('Conflicting parent tool replay checkpoint records');
     }
     records.set(key, record);
   }
   const manifest = left[SUBAGENT_RESUME_MANIFEST_CONFIG_KEY];
   const other = right[SUBAGENT_RESUME_MANIFEST_CONFIG_KEY];
-  const executions = new Map<string, SubagentResumeManifest['executions'][number]>();
-  for (const execution of [...(manifest?.executions ?? []), ...(other?.executions ?? [])]) {
-    const key = JSON.stringify([execution.parentToolCallId, execution.childRunId]);
+  const executions = new Map<
+    string,
+    SubagentResumeManifest['executions'][number]
+  >();
+  for (const execution of [
+    ...(manifest?.executions ?? []),
+    ...(other?.executions ?? []),
+  ]) {
+    const key = JSON.stringify([
+      execution.parentToolCallId,
+      execution.childRunId,
+    ]);
     const previous = executions.get(key);
-    if (previous != null && stableStringify(previous) !== stableStringify(execution)) {
+    if (
+      previous != null &&
+      stableStringify(previous) !== stableStringify(execution)
+    ) {
       throw new Error('Conflicting parent subagent checkpoint manifests');
     }
     executions.set(key, execution);
   }
-  const review = left[TOOL_APPROVAL_REVIEW_CONFIG_KEY] ?? right[TOOL_APPROVAL_REVIEW_CONFIG_KEY];
+  const review =
+    left[TOOL_APPROVAL_REVIEW_CONFIG_KEY] ??
+    right[TOOL_APPROVAL_REVIEW_CONFIG_KEY];
   return {
     [TOOL_APPROVAL_REVIEW_CONFIG_KEY]: review,
     [TOOL_BATCH_REPLAY_KEY]: {
@@ -192,10 +229,15 @@ function mergeParentReplayConfig(
       version: 1,
       records: [...records.values()],
       approvalOwner: review?.owner,
-      interruptId: review?.interruptId ?? leftState?.interruptId ?? rightState?.interruptId,
+      interruptId:
+        review?.interruptId ??
+        leftState?.interruptId ??
+        rightState?.interruptId,
     },
-    [SUBAGENT_RESUME_MANIFEST_CONFIG_KEY]: executions.size === 0
-      ? undefined : { version: 1, executions: [...executions.values()] },
+    [SUBAGENT_RESUME_MANIFEST_CONFIG_KEY]:
+      executions.size === 0
+        ? undefined
+        : { version: 1, executions: [...executions.values()] },
   };
 }
 
@@ -234,11 +276,14 @@ export function restoreToolReplayConfigs(
       requireValidSubagentResumeManifest(payload) ??
       requireValidSubagentResumeManifest(stripToolBatchReplayState(payload));
     const evidence: ToolReplayConfig = {
-      [TOOL_PENDING_APPROVAL_KEY]: getCheckpointPendingApproval({ configurable: restored }),
+      [TOOL_PENDING_APPROVAL_KEY]: getCheckpointPendingApproval({
+        configurable: restored,
+      }),
       [SUBAGENT_RESUME_MANIFEST_CONFIG_KEY]: manifest,
-      [TOOL_BATCH_REPLAY_KEY]: resumed || replay == null
-        ? replay
-        : { ...replay, approvalOwner: undefined },
+      [TOOL_BATCH_REPLAY_KEY]:
+        resumed || replay == null
+          ? replay
+          : { ...replay, approvalOwner: undefined },
       [TOOL_APPROVAL_REVIEW_CONFIG_KEY]: resumed ? review : undefined,
     };
     if (resumed) first ??= evidence;
@@ -250,22 +295,25 @@ export function restoreToolReplayConfigs(
         childScopes.add(execution.approvalExecutionScope);
       } else executions.push(...execution.descendant.executions);
     }
-    const memberRecords = manifest == null
-      ? replay?.records ?? []
-      : (replay?.records ?? []).filter((record) => {
-        const identity: unknown = JSON.parse(record.owner);
-        return Array.isArray(identity) && childScopes.has(identity[0]);
-      });
+    const memberRecords =
+      manifest == null
+        ? (replay?.records ?? [])
+        : (replay?.records ?? []).filter((record) => {
+          const identity: unknown = JSON.parse(record.owner);
+          return Array.isArray(identity) && childScopes.has(identity[0]);
+        });
     const owner = review?.owner ?? replay?.approvalOwner;
-    if (owner == null && memberRecords.length === 0) configs.set('', {
-      [TOOL_PENDING_APPROVAL_KEY]: undefined,
-      [SUBAGENT_RESUME_MANIFEST_CONFIG_KEY]: undefined,
-      [TOOL_BATCH_REPLAY_KEY]: undefined,
-      [TOOL_APPROVAL_REVIEW_CONFIG_KEY]: undefined,
-    });
-    const owners = owner == null
-      ? new Set(memberRecords.map(record => record.owner))
-      : new Set([owner]);
+    if (owner == null && memberRecords.length === 0)
+      configs.set('', {
+        [TOOL_PENDING_APPROVAL_KEY]: undefined,
+        [SUBAGENT_RESUME_MANIFEST_CONFIG_KEY]: undefined,
+        [TOOL_BATCH_REPLAY_KEY]: undefined,
+        [TOOL_APPROVAL_REVIEW_CONFIG_KEY]: undefined,
+      });
+    const owners =
+      owner == null
+        ? new Set(memberRecords.map((record) => record.owner))
+        : new Set([owner]);
     for (const owner of owners) {
       if (configs.has(owner)) {
         throw new Error('Ambiguous tool replay checkpoint owner');
@@ -278,7 +326,9 @@ export function restoreToolReplayConfigs(
         const previous = parents.get(record.owner);
         parents.set(
           record.owner,
-          previous == null ? evidence : mergeParentReplayConfig(previous, evidence)
+          previous == null
+            ? evidence
+            : mergeParentReplayConfig(previous, evidence)
         );
       }
     }
@@ -289,13 +339,20 @@ export function restoreToolReplayConfigs(
   delete configurable[TOOL_BATCH_REPLAY_KEY];
   delete configurable[TOOL_APPROVAL_REVIEW_CONFIG_KEY];
   Object.assign(configurable, first);
-  if (first != null && first[SUBAGENT_RESUME_MANIFEST_CONFIG_KEY] === undefined) {
+  if (
+    first != null &&
+    first[SUBAGENT_RESUME_MANIFEST_CONFIG_KEY] === undefined
+  ) {
     delete configurable[SUBAGENT_RESUME_MANIFEST_CONFIG_KEY];
   }
   if (configs.size > 1) configurable[TOOL_REPLAY_CONFIGS_KEY] = configs;
 }
 
-export function matchesToolReplayBatch(saved: string, current: string | undefined, messageId?: string): boolean {
+export function matchesToolReplayBatch(
+  saved: string,
+  current: string | undefined,
+  messageId?: string
+): boolean {
   if (saved === current) return true;
   if (messageId == null || messageId === '') return false;
   const identity: unknown = JSON.parse(saved);
@@ -316,31 +373,55 @@ export function getToolReplayConfig(
   if (evidence == null && configs.has('')) {
     const identity: unknown = JSON.parse(owner);
     if (Array.isArray(identity)) {
-      const execution = JSON.stringify(identity.map((part, index) => index === 2 ? '' : part));
+      const execution = JSON.stringify(
+        identity.map((part, index) => (index === 2 ? '' : part))
+      );
       for (const key of configs.keys()) {
         if (key === '') continue;
         const sibling: unknown = JSON.parse(key);
-        if (Array.isArray(sibling) && execution === JSON.stringify(sibling.map((part, index) => index === 2 ? '' : part))) {
+        if (
+          Array.isArray(sibling) &&
+          execution ===
+            JSON.stringify(
+              sibling.map((part, index) => (index === 2 ? '' : part))
+            )
+        ) {
           evidence = configs.get('');
           break;
         }
       }
     }
-    if (evidence == null) throw new Error('Tool replay execution identity changed before resume');
+    if (evidence == null)
+      throw new Error('Tool replay execution identity changed before resume');
   }
   if (evidence == null) {
     let hasApproval = false;
     let hasCheckpointBatch = false;
     for (const pending of configs.values()) {
       const replay = pending[TOOL_BATCH_REPLAY_KEY];
-      hasApproval ||= pending[TOOL_PENDING_APPROVAL_KEY] != null || pending[TOOL_APPROVAL_REVIEW_CONFIG_KEY] != null || replay?.approvalOwner != null;
-      hasCheckpointBatch ||= batch != null && replay?.records.some((record) => matchesToolReplayBatch(record.batch, batch, messageId)) === true;
+      hasApproval ||=
+        pending[TOOL_PENDING_APPROVAL_KEY] != null ||
+        pending[TOOL_APPROVAL_REVIEW_CONFIG_KEY] != null ||
+        replay?.approvalOwner != null;
+      hasCheckpointBatch ||=
+        batch != null &&
+        replay?.records.some((record) =>
+          matchesToolReplayBatch(record.batch, batch, messageId)
+        ) === true;
     }
-    if (hasApproval && (hasCheckpointBatch || getToolReplayResumeStatus(config, undefined, false) !== 'stale')) {
-      throw new Error('Tool approval execution owner changed before resume — failing closed');
+    if (
+      hasApproval &&
+      (hasCheckpointBatch ||
+        getToolReplayResumeStatus(config, undefined, false) !== 'stale')
+    ) {
+      throw new Error(
+        'Tool approval execution owner changed before resume — failing closed'
+      );
     }
   }
-  const configurable: NonNullable<RunnableConfig['configurable']> = { ...config.configurable };
+  const configurable: NonNullable<RunnableConfig['configurable']> = {
+    ...config.configurable,
+  };
   delete configurable[TOOL_REPLAY_CONFIGS_KEY];
   delete configurable[TOOL_PENDING_APPROVAL_KEY];
   delete configurable[TOOL_BATCH_REPLAY_KEY];
@@ -424,11 +505,12 @@ export function clearStaleToolApprovalConfig(
   delete configurable[TOOL_PENDING_APPROVAL_KEY];
   delete configurable[TOOL_REPLAY_CONFIGS_KEY];
   const state = getToolBatchReplayState(configurable);
-  const records = batch == null
-    ? []
-    : (state?.records.filter(
-      (record) => record.owner === owner && record.batch === batch
-    ) ?? []);
+  const records =
+    batch == null
+      ? []
+      : (state?.records.filter(
+        (record) => record.owner === owner && record.batch === batch
+      ) ?? []);
   if (state == null || records.length === 0) {
     delete configurable[TOOL_BATCH_REPLAY_KEY];
     return;
@@ -458,10 +540,15 @@ export function isChildToolReplayOwner(
   const manifest = requireValidSubagentResumeManifest(config.configurable);
   if (manifest == null || trustedParentCallIds.size === 0) return false;
   const identity: unknown = JSON.parse(owner);
-  if (!Array.isArray(identity) ||
+  if (
+    !Array.isArray(identity) ||
     (identity.length !== 3 && identity.length !== 5) ||
-    identity[1] !== '') return false;
-  const pending = manifest.executions.filter((execution) => trustedParentCallIds.has(execution.parentToolCallId));
+    identity[1] !== ''
+  )
+    return false;
+  const pending = manifest.executions.filter((execution) =>
+    trustedParentCallIds.has(execution.parentToolCallId)
+  );
   while (pending.length > 0) {
     const execution = pending.pop()!;
     if (execution.approvalExecutionScope === identity[0]) return true;
@@ -499,8 +586,14 @@ export function rebindToolBatchReplayScope(
   const pending = getCheckpointPendingApproval(config);
   if (pending?.owner != null) {
     configurable[TOOL_PENDING_APPROVAL_KEY] = {
-      ...pending, owner: rebind(pending.owner),
-      value: rebindToolBatchReplayPayload(pending.value, sourceScope, destinationScope, destinationThreadId),
+      ...pending,
+      owner: rebind(pending.owner),
+      value: rebindToolBatchReplayPayload(
+        pending.value,
+        sourceScope,
+        destinationScope,
+        destinationThreadId
+      ),
     };
   }
   const state = getToolBatchReplayState(configurable);
@@ -646,7 +739,8 @@ export async function attachToolBatchReplayState(
   if (records.length === 0 && approvalOwner == null) {
     return payload;
   }
-  const inline = isRecord(publicPayload) &&
+  const inline =
+    isRecord(publicPayload) &&
     Object.getPrototypeOf(publicPayload) === Object.prototype;
   const result = {
     ...(inline
@@ -716,7 +810,8 @@ export async function restoreToolBatchReplayState(
               : [];
             if (
               result == null ||
-              (!isBaseMessage(result.output) && !isCommand(result.output)) ||
+              (!isBaseMessage(result.output) &&
+                !isSavedCommand(result.output)) ||
               !Array.isArray(result.additionalContexts) ||
               result.additionalContexts.some(
                 (context) => typeof context !== 'string'
@@ -748,7 +843,7 @@ export async function restoreToolBatchReplayState(
               throw new Error('Invalid settled tool batch results');
             }
             seen.add(entry[0]);
-            const output = isCommand(result.output)
+            const output = isSavedCommand(result.output)
               ? new Command({
                 update: result.output.update,
                 goto: result.output.goto,
