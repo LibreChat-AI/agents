@@ -1100,6 +1100,21 @@ export interface LangfuseConfig {
 
 interface AgentInputFields {
   agentId: string;
+  /**
+   * Supplies this agent's model, in place of the one the graph would build
+   * from `provider` and `clientOptions`. Called once per graph that runs the
+   * agent, before its first model call. A subagent gets its own child graph
+   * here, so its model can dispatch run steps on it. The model is used as it
+   * is: the graph binds no tools to it.
+   *
+   * - `Graph.overrideModel` and `setSubagentModelOverride` win: with one set
+   *   for the graph, this is never called.
+   * - Fallback models still run when this model fails, if the agent has any.
+   *   They are built from their own options, never from this function. Leave
+   *   `clientOptions.fallbacks` unset where no other model may answer.
+   * - Summaries of this agent's history do not use it.
+   */
+  createModel?: (graph: StandardGraph) => ChatModel;
   /** Logical endpoint selected by the host before provider resolution. */
   endpoint?: string;
   /**

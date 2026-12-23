@@ -204,6 +204,8 @@ export interface AskUserQuestionInterruptPayload {
    * mislabels cards when a model emits several ask calls in one turn.
    */
   tool_call_id?: string;
+  /** Present when the question was bridged from a child graph. */
+  subagent?: SubagentInterruptScope;
 }
 
 /** Batch-specialized ask payload for hosts that render several questions. */

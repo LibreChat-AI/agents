@@ -427,6 +427,7 @@ export class AgentContext {
           ...agentConfig,
           compactionSemanticIndex: agentContext.compactionSemanticIndex,
         };
+    agentContext.createModel = agentConfig.createModel;
     agentContext.subagentConfigs = subagentConfigs;
     agentContext.maxSubagentDepth = maxSubagentDepth;
     agentContext.toolDispatch = resolveToolDispatch(toolDispatch);
@@ -528,6 +529,8 @@ export class AgentContext {
   provider: t.ProviderName;
   /** Client options for this agent */
   clientOptions?: t.ClientOptions;
+  /** Supplies this agent's model (see `AgentInputs.createModel`). */
+  createModel?: t.AgentInputs['createModel'];
   /** Per-agent Langfuse tracing configuration. */
   langfuse?: t.LangfuseConfig;
   /** Token count map indexed by message position */
