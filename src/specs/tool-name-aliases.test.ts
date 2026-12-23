@@ -370,6 +370,11 @@ describe('toolNameAliases', () => {
       names: [NAME],
     },
     {
+      title: 'joins a short name split into two equal parts',
+      deltas: [part(0, 'call_1', 'go', ''), part(0, undefined, 'go', '{}')],
+      names: [NAME],
+    },
+    {
       title: 'keeps calls apart that share an index',
       deltas: [part(0, 'call_1', ALIAS, ''), part(0, 'call_2', SEARCH, '{}')],
       names: [NAME, SEARCH],
@@ -387,7 +392,10 @@ describe('toolNameAliases', () => {
         type: 'function',
         function: { name, parameters: { type: 'object', properties: {} } },
       })),
-      toolNameAliases: new Map([[ALIAS, NAME]]),
+      toolNameAliases: new Map([
+        [ALIAS, NAME],
+        ['gogo', NAME],
+      ]),
     });
 
     const seen: string[] = [];

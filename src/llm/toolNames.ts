@@ -246,6 +246,13 @@ class ToolNames {
     return this.aliases.get(name) ?? name;
   };
 
+  /** Whether `text` is a whole name that a response may hold. */
+  isKnown(text: string): boolean {
+    return (
+      this.full.has(text) || this.bound.has(text) || this.aliases.has(text)
+    );
+  }
+
   /**
    * Whether `text` could still grow into a name that `restore` reads. An alias
    * usually starts the name of its own tool, so with aliases every name counts.
@@ -398,10 +405,13 @@ class StreamNames {
     const before = getCallBody(earlier);
     const body = getCallBody(call);
     /** Some providers repeat the whole name on every chunk instead. */
-    const name =
-      body.name === before.name
-        ? before.name
-        : `${before.name ?? ''}${body.name ?? ''}`;
+    const isRepeated =
+      typeof body.name === 'string' &&
+      body.name === before.name &&
+      this.names.isKnown(body.name);
+    const name = isRepeated
+      ? body.name
+      : `${before.name ?? ''}${body.name ?? ''}`;
     const whole = mergeCall(earlier, call);
     if (!isRecord(whole.function)) return { ...whole, name };
     return { ...whole, function: { ...mergeCall(before, body), name } };
