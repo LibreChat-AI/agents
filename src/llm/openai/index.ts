@@ -64,6 +64,11 @@ import {
   OPENAI_RESPONSES_ORIGIN_KEY,
 } from '@/messages/responsesToolRounds';
 import {
+  splitTypedDeltaContent,
+  acceptTypedJsonContent,
+  flattenTypedMessageContent,
+} from './typedContent';
+import {
   hasReasoningKwargs,
   hasToolCallChunks,
   getReasoningKwargsText,
@@ -72,10 +77,6 @@ import {
   projectStableInstructions,
   supportsStableBreakpoint,
 } from '@/messages/stableInstructions';
-import {
-  splitTypedDeltaContent,
-  flattenTypedMessageContent,
-} from './typedContent';
 import { registerProviderTextChunkConstructor } from '@/llm/providerTextChunk';
 import { createResponsesToolArgumentConverter } from './responseToolArguments';
 import { isReasoningModel, _convertMessagesToOpenAIParams } from './utils';
@@ -1548,7 +1549,7 @@ async function completionWithFilteredOpenAIStream(
   if (request.stream !== true) {
     return flattenTypedMessageContent(
       (await completionWithRetry(
-        request,
+        acceptTypedJsonContent(request),
         requestOptions
       )) as OpenAIChatCompletion
     );
