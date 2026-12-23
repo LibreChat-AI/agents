@@ -949,11 +949,63 @@ async function executeSummarizationWithFallback(
   }
 }
 
+// Bound the original window first on overflow. Keep a contiguous suffix of
+// pruned turns so tool results are never separated from their calls.
+function boundCompactionHistory({
+  prunedCount,
+  log,
+  ...input
+}: Parameters<typeof boundSummarizationInput>[0] & {
+  requiredHeadLength: number;
+  prunedCount: number;
+  log?: LogFn;
+}): BaseMessage[] {
+  try {
+    return boundSummarizationInput(input);
+  } catch (error) {
+    if (
+      !(error instanceof SummarizationInputTooLargeError) ||
+      prunedCount === 0
+    ) {
+      throw error;
+    }
+    const { messages, tokenCounter, budget, requiredHeadLength } = input;
+    const windowHeadLength = requiredHeadLength - prunedCount;
+    const window = boundSummarizationInput({
+      ...input,
+      messages: messages.slice(prunedCount),
+      requiredHeadLength: windowHeadLength,
+    });
+    let remaining = budget;
+    for (const message of window) remaining -= tokenCounter(message);
+    let start = prunedCount;
+    for (let i = prunedCount - 1; i >= 0; i--) {
+      remaining -= tokenCounter(messages[i]);
+      if (remaining < 0) break;
+      if (messages[i] instanceof HumanMessage) start = i;
+    }
+    log?.(
+      'warn',
+      'Summarization omitted older pruned messages to fit context',
+      {
+        omittedCount: start,
+        prunedCount,
+      }
+    );
+    if (start === prunedCount) {
+      if (windowHeadLength === 0) throw error;
+      return window;
+    }
+    return [...messages.slice(start, prunedCount), ...window];
+  }
+}
+
 async function runSummarizationAttempts(
   params: {
     agentContext: AgentContext;
     messages: BaseMessage[];
     requiredHeadLength: number;
+    prunedCount: number;
     clientConfig: SummarizationClientConfig;
     summarizeConfig?: RunnableConfig;
     stepId: string;
@@ -984,6 +1036,7 @@ async function runSummarizationAttempts(
     agentContext,
     messages,
     requiredHeadLength,
+    prunedCount,
     clientConfig,
     summarizeConfig,
     stepId,
@@ -1054,6 +1107,7 @@ async function runSummarizationAttempts(
           tools: summarizationTools,
           messages,
           requiredHeadLength,
+          prunedCount,
           promptText: clientConfig.promptText,
           updatePromptText: clientConfig.updatePromptText,
           priorSummaryText,
@@ -1219,9 +1273,11 @@ async function runSummarizationAttempts(
               tools: fallbackTools,
               config,
             });
-            const bounded = boundSummarizationInput({
+            const bounded = boundCompactionHistory({
+              log,
               messages,
               requiredHeadLength,
+              prunedCount,
               tokenCounter: count,
               budget,
               provider,
@@ -1990,6 +2046,7 @@ export function createSummarizeNode({
       agentContext,
       messages: summaryInputMessages,
       requiredHeadLength: messagesToRefine.length,
+      prunedCount: prunedMessages.length,
       onUsage: (attempt) => {
         attemptUsage.push(attempt);
         runStep.usage = buildSummarizationStepUsage(attemptUsage);
@@ -2497,6 +2554,7 @@ async function summarizeWithCacheHit({
   tools,
   messages,
   requiredHeadLength,
+  prunedCount,
   promptText,
   updatePromptText,
   priorSummaryText,
@@ -2520,6 +2578,7 @@ async function summarizeWithCacheHit({
   tools?: t.GraphTools;
   messages: BaseMessage[];
   requiredHeadLength: number;
+  prunedCount: number;
   promptText: string;
   updatePromptText?: string;
   priorSummaryText: string;
@@ -2570,9 +2629,11 @@ async function summarizeWithCacheHit({
       graph
     );
     signalConfig?.signal?.throwIfAborted();
-    const boundedHistory = boundSummarizationInput({
+    const boundedHistory = boundCompactionHistory({
+      log,
       messages,
       requiredHeadLength,
+      prunedCount,
       tokenCounter: count,
       budget: Math.floor(
         Math.min(
