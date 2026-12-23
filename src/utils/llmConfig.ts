@@ -189,7 +189,7 @@ export const llmConfigs: Record<string, t.BuiltInLLMConfig | undefined> = {
     // model: 'us.anthropic.claude-3-5-sonnet-20241022-v2:0',
     // model: 'us.amazon.nova-pro-v1:0',
     // model: 'us.anthropic.claude-sonnet-4-20250514-v1:0',
-    model: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+    model: 'us.anthropic.claude-haiku-5-5',
     // additionalModelRequestFields: { thinking: { type: 'enabled', budget_tokens: 2000 } },
     region: process.env.BEDROCK_AWS_REGION,
     credentials: {
