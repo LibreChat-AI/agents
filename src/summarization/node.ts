@@ -75,6 +75,7 @@ import {
 import { renderCompactionSemanticIndex } from '@/summarization/semanticIndex';
 import { readSummarizationUsage, buildSummarizationStepUsage } from './usage';
 import { ProviderTextProtectionError } from '@/protection/providerText';
+import { claudeThinksByDefault } from '@/llm/anthropic/utils/versions';
 import { safeDispatchCustomEvent, emitAgentLog } from '@/utils/events';
 import { settleLazyToolCalls } from '@/graphs/acceptedModelResponse';
 import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
@@ -306,10 +307,26 @@ function clearSummaryOutputLimits(
   options[key] = normalized;
 }
 
+/** Room for the thinking of a model that thinks without being asked to. */
+const DEFAULT_THINKING_TOKENS = 8_192;
+/** These reason only when asked to; the other GPT-5 and GPT-6 models default to `medium`. */
+const GPT_WITHOUT_DEFAULT_REASONING_PATTERN = /\bgpt-5\.[1-4](?!\d)/i;
+const GEMINI_THINKING_PATTERN = /\bgemini-(?:2\.5|[3-9])(?!\d)/i;
+
+function thinksByDefault(model?: string): boolean {
+  return (
+    claudeThinksByDefault(model) ||
+    (isReasoningModel(model) &&
+      !GPT_WITHOUT_DEFAULT_REASONING_PATTERN.test(model ?? '')) ||
+    GEMINI_THINKING_PATTERN.test(model ?? '')
+  );
+}
+
+/** `unset` means that no option turns reasoning on or off, so the model decides. */
 function resolveSummaryReasoning(
   provider: t.ProviderName,
   clientOptions: Record<string, unknown>
-): { enabled: boolean; fixedBudget: number } {
+): { enabled: boolean; fixedBudget: number; unset?: boolean } {
   type ReasoningOptions = {
     reasoningEffort?: string;
     reasoning_effort?: string;
@@ -339,6 +356,7 @@ function resolveSummaryReasoning(
       budget != null && Number.isFinite(budget) && budget > 0 ? budget : 0;
     return {
       enabled: hasLevel || (budget != null && (budget > 0 || budget === -1)),
+      unset: !hasLevel && budget == null,
       fixedBudget:
         provider === Providers.VERTEXAI && hasLevel ? 0 : fixedBudget,
     };
@@ -390,6 +408,10 @@ function resolveSummaryReasoning(
           options.reasoning == null &&
           options.modelKwargs?.reasoning == null &&
           options.include_reasoning === true)),
+    unset:
+      (effort == null || effort === '') &&
+      reasoning.enabled == null &&
+      reasoning.max_tokens == null,
     fixedBudget: 0,
   };
 }
@@ -411,11 +433,20 @@ function resolveSummaryOutputTokens(
     (inheritedOutputTokens == null || inheritedOutputTokens === -1)
   )
     return undefined;
+  const contextTokens = maxContextTokens ?? 40_960;
+  /** Unused room costs nothing; without it, thinking can leave no summary. */
+  const defaultThinkingTokens =
+    !reasoning.enabled &&
+    reasoning.unset === true &&
+    thinksByDefault(resolveClientOptionsModel(clientOptions))
+      ? Math.min(DEFAULT_THINKING_TOKENS, Math.floor(contextTokens * 0.25))
+      : 0;
   const defaultOutputTokens =
     reasoning.fixedBudget +
+    defaultThinkingTokens +
     Math.min(
       DEFAULT_SUMMARY_OUTPUT_TOKENS,
-      Math.max(1, Math.floor((maxContextTokens ?? 40_960) * 0.1))
+      Math.max(1, Math.floor(contextTokens * 0.1))
     );
   const inherited =
     reasoning.enabled &&

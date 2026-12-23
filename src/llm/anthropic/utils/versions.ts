@@ -57,3 +57,10 @@ export function bindsThinkingByDefault(model?: string): boolean {
     family === 'fable' || family === 'mythos' ? 1 : 5
   );
 }
+
+/** Models that think when `thinking` is omitted: Haiku from 5.5, every other family from 5. */
+export function claudeThinksByDefault(model?: string): boolean {
+  return isClaudeVersionAtLeast(model, 5, (family) =>
+    family === 'haiku' ? 5 : 0
+  );
+}
