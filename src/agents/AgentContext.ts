@@ -385,6 +385,7 @@ export class AgentContext {
       maxSubagentDepth,
       graphTools,
       toolDispatch,
+      toolNameAliases,
     } = agentConfig;
 
     const agentContext = new AgentContext({
@@ -430,6 +431,7 @@ export class AgentContext {
     agentContext.subagentConfigs = subagentConfigs;
     agentContext.maxSubagentDepth = maxSubagentDepth;
     agentContext.toolDispatch = resolveToolDispatch(toolDispatch);
+    agentContext.toolNameAliases = toolNameAliases;
     /**
      * Host-supplied direct tools (see `AgentInputs.graphTools`). Copied — never
      * aliased — because the SDK later pushes graph-managed tools (handoff /
@@ -647,6 +649,8 @@ export class AgentContext {
   toolDefinitions?: t.LCTool[];
   /** Binds the `call_tool` dispatcher (`AgentInputs.toolDispatch`). */
   toolDispatch: false | t.ToolDispatchOptions = false;
+  /** As the host passed them; `getToolNameAliases` keeps the safe ones. */
+  private toolNameAliases?: readonly t.ToolNameAlias[];
   /** Set of tool names discovered via tool search (to be loaded) */
   discoveredToolNames: Set<string> = new Set();
   /** Definitions added by tool results during this run, in the order they arrived. */
@@ -3211,6 +3215,33 @@ export class AgentContext {
       names.add(TOOL_DISPATCHER_NAME);
     }
     return names;
+  }
+
+  /**
+   * The aliases that name exactly one tool of this agent. Read before each model
+   * call, since a tool added during the run can take a name or be a target.
+   */
+  getToolNameAliases(): ReadonlyMap<string, string> | undefined {
+    if (this.toolNameAliases == null || this.toolNameAliases.length === 0) {
+      return undefined;
+    }
+    const aliases = new Map<string, string>();
+    const ambiguous = new Set<string>();
+    for (const { alias, name } of this.toolNameAliases) {
+      if ((aliases.get(alias) ?? name) !== name) ambiguous.add(alias);
+      aliases.set(alias, name);
+    }
+    const names = this.getUsedToolNames(this.toolDefinitions ?? []);
+    for (const [alias, name] of aliases) {
+      const isSafe =
+        alias !== '' &&
+        names.has(name) &&
+        !names.has(alias) &&
+        !ambiguous.has(alias) &&
+        this.toolRegistry?.has(alias) !== true;
+      if (!isSafe) aliases.delete(alias);
+    }
+    return aliases;
   }
 
   /**

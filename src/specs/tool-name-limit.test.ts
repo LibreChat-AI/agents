@@ -1,27 +1,28 @@
 import { createServer } from 'node:http';
+import { ChatGenerationChunk } from '@langchain/core/outputs';
+import { FakeListChatModel } from '@langchain/core/utils/testing';
 import {
   AIMessage,
   AIMessageChunk,
   HumanMessage,
   ToolMessage,
 } from '@langchain/core/messages';
-import { ChatGenerationChunk } from '@langchain/core/outputs';
-import { FakeListChatModel } from '@langchain/core/utils/testing';
 import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager';
 import type { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime';
-import type { IncomingMessage, Server } from 'node:http';
 import type { BaseMessage } from '@langchain/core/messages';
+import type { IncomingMessage, Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type * as t from '@/types';
 import { GraphEvents, Providers } from '@/common';
+import { mapToolNames } from '@/llm/toolNames';
 import { initializeModel } from '@/llm/init';
-import { limitToolNames } from '@/llm/toolNames';
 import { Run } from '@/run';
 
 const LONG =
   'find_addresses_and_places_near_location_mcp_arcgis-location-services-production';
 const SIBLING = `${LONG}-eu`;
 const SHORT = 'search_mcp_docs';
+const ALIAS = 'find_addresses';
 const LIMIT = 64;
 const ACCEPTED = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -162,7 +163,10 @@ const wires: Record<string, Wire> = {
         {
           type: 'response.output_item.added',
           output_index: 0,
-          item: 'text' in reply ? { ...item, content: [] } : { ...item, arguments: '' },
+          item:
+            'text' in reply
+              ? { ...item, content: [] }
+              : { ...item, arguments: '' },
         },
         ...deltas,
         { type: 'response.output_item.done', output_index: 0, item },
@@ -279,18 +283,23 @@ const wires: Record<string, Wire> = {
           },
         ]),
       { contentBlockStop: { contentBlockIndex: 0 } },
-      { messageStop: { stopReason: 'text' in reply ? 'end_turn' : 'tool_use' } },
+      {
+        messageStop: { stopReason: 'text' in reply ? 'end_turn' : 'tool_use' },
+      },
     ],
   },
 };
 
-/** Calls its first long-named tool by the name it was given, then answers. */
+/** Calls its first tool by `alias` or else by the name it was given, then answers. */
 class Endpoint {
   readonly bodies: string[] = [];
   private server?: Server;
   baseURL = '';
 
-  constructor(private readonly wire: Wire) {}
+  constructor(
+    private readonly wire: Wire,
+    private readonly alias?: string
+  ) {}
 
   async start(): Promise<void> {
     this.server = createServer(async (request, response) => {
@@ -338,7 +347,7 @@ class Endpoint {
   private reply(body: string): Frame[] {
     this.bodies.push(body);
     if (this.bodies.length > 1) return this.wire.frames({ text: 'Done.' });
-    return this.wire.frames({ call: this.wire.names(body)[0] });
+    return this.wire.frames({ call: this.alias ?? this.wire.names(body)[0] });
   }
 }
 
@@ -365,7 +374,12 @@ const history: BaseMessage[] = [
   new AIMessage({
     content: '',
     tool_calls: [
-      { id: 'call_old', name: SIBLING, args: { query: 'old' }, type: 'tool_call' },
+      {
+        id: 'call_old',
+        name: SIBLING,
+        args: { query: 'old' },
+        type: 'tool_call',
+      },
     ],
   }),
   new ToolMessage({ content: 'old', tool_call_id: 'call_old', name: SIBLING }),
@@ -392,9 +406,16 @@ class ChunkModel extends FakeListChatModel {
       }),
     });
     yield chunk;
-    await runManager?.handleLLMNewToken('', undefined, undefined, undefined, undefined, {
-      chunk,
-    });
+    await runManager?.handleLLMNewToken(
+      '',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        chunk,
+      }
+    );
   }
 }
 
@@ -408,8 +429,13 @@ function toolStepNames(steps: t.RunStep[]): string[] {
   );
 }
 
-describe.each(Object.entries(wires))('tool name limit on %s', (_, wire) => {
-  const endpoint = new Endpoint(wire);
+const cases = Object.entries(wires).flatMap(([provider, wire]) => [
+  { title: provider, wire },
+  { title: `${provider} for a tool called by an alias`, wire, alias: ALIAS },
+]);
+
+describe.each(cases)('tool name limit on $title', ({ wire, alias }) => {
+  const endpoint = new Endpoint(wire, alias);
 
   beforeAll(() => endpoint.start());
   afterAll(() => endpoint.stop());
@@ -430,6 +456,8 @@ describe.each(Object.entries(wires))('tool name limit on %s', (_, wire) => {
               toolNameMaxLength: LIMIT,
             } as t.ClientOptions,
             toolDefinitions: [LONG, SIBLING, SHORT].map(defineTool),
+            toolNameAliases:
+              alias == null ? undefined : [{ alias, name: LONG }],
           },
         ],
       },
@@ -468,6 +496,7 @@ describe.each(Object.entries(wires))('tool name limit on %s', (_, wire) => {
       expect(names).toContain(SHORT);
       for (const name of names) expect(name).toMatch(ACCEPTED);
       expect(body).not.toContain(LONG);
+      expect(body).not.toContain(`"${ALIAS}"`);
       /** The replayed call uses the name its definition has in this request. */
       expect(body.split(names[1]).length).toBeGreaterThan(2);
     }
@@ -475,6 +504,7 @@ describe.each(Object.entries(wires))('tool name limit on %s', (_, wire) => {
     expect(toolStepNames(steps)).toEqual([LONG]);
     const messages = run.getRunMessages() ?? [];
     expect(JSON.stringify(messages)).toContain(LONG);
+    expect(JSON.stringify(messages)).not.toContain(`"${ALIAS}"`);
     expect(JSON.stringify(messages)).not.toContain(
       wire.names(endpoint.bodies[0])[0]
     );
@@ -650,7 +680,9 @@ describe('initializeModel with toolNameMaxLength', () => {
           {
             id: 'chatcmpl_1',
             object: 'chat.completion.chunk',
-            choices: [{ index: 0, delta: { content: 'x' }, finish_reason: null }],
+            choices: [
+              { index: 0, delta: { content: 'x' }, finish_reason: null },
+            ],
           },
           delta({ function: { name: name.slice(20), arguments: '' } }),
         ],
@@ -690,7 +722,9 @@ describe('initializeModel with toolNameMaxLength', () => {
   });
 
   it('restores names in callbacks and events of a chunk-only model', async () => {
-    const model = limitToolNames(new ChunkModel({ responses: [] }), LIMIT);
+    const model = mapToolNames(new ChunkModel({ responses: [] }), {
+      limit: LIMIT,
+    });
     const reported: unknown[] = [];
     const runManager = {
       handleLLMNewToken: async (...args: unknown[]): Promise<void> => {
@@ -729,7 +763,9 @@ describe('initializeModel with toolNameMaxLength', () => {
                   new Response('{}', { status: 400 }),
               },
               toolNameMaxLength: LIMIT,
-              fallbacks: [{ provider: Providers.OPENAI, clientOptions: options }],
+              fallbacks: [
+                { provider: Providers.OPENAI, clientOptions: options },
+              ],
             } as t.ClientOptions,
             toolDefinitions: [defineTool(LONG)],
           },
