@@ -4,17 +4,26 @@ import { ChatGenerationChunk } from '@langchain/core/outputs';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager';
 import type { ChatModelStreamEvent } from '@langchain/core/language_models/event';
-import type { ChatResult } from '@langchain/core/outputs';
 import type { ToolCallChunk } from '@langchain/core/messages/tool';
 import type { BaseMessage } from '@langchain/core/messages';
+import type { ChatResult } from '@langchain/core/outputs';
 import { GEMINI_PARTS } from '@/llm/google/utils/signatures';
 
 type Rename = (name: string) => string;
 type Fields = Record<string, unknown>;
+type Aliases = ReadonlyMap<string, string>;
+type ToolNameMapping = {
+  /** Longest name the provider accepts. Unset sends every name unchanged. */
+  limit?: number;
+  /** Other names the model may call a tool by, each with the tool's own name. */
+  aliases?: Aliases;
+};
 
 const MIN_TOOL_NAME_MAX_LENGTH = 16;
 
 const DIGEST_LENGTH = 12;
+
+const NO_ALIASES: Aliases = new Map();
 
 /** Keys that lead to another tool name in a definition, choice, or call. */
 const NESTED_KEYS = [
@@ -36,7 +45,11 @@ const CALL_BLOCK_TYPES: ReadonlySet<unknown> = new Set([
   'custom_tool_call',
 ]);
 
-const CALL_BLOCK_KEYS = ['functionCall', 'functionResponse', 'toolUse'] as const;
+const CALL_BLOCK_KEYS = [
+  'functionCall',
+  'functionResponse',
+  'toolUse',
+] as const;
 
 const CALL_LIST_KEYS = [
   'tool_calls',
@@ -165,15 +178,18 @@ function getRenamedFields(message: BaseMessage, rename: Rename): Fields {
  * Maps tool names to what one provider accepts and back. A name within the
  * limit is sent as is. A longer one keeps its readable start and ends in a
  * digest of the full name, so the same tool gets the same short name on every
- * turn and names sharing a long prefix stay apart.
+ * turn and names sharing a long prefix stay apart. An alias is only ever read
+ * from a response, and never in place of a tool that really has that name.
  */
 class ToolNames {
   private readonly short = new Map<string, string>();
   private readonly full = new Map<string, string>();
   private readonly taken = new Set<string>();
+  private readonly bound = new Set<string>();
 
   constructor(
     readonly limit: number,
+    readonly aliases: Aliases,
     tools?: unknown
   ) {
     if (tools != null) this.reserve(tools);
@@ -183,6 +199,7 @@ class ToolNames {
   private reserve(tools: unknown): void {
     const long: string[] = [];
     renameTool(tools, (name) => {
+      this.bound.add(name);
       if (name.length > this.limit) long.push(name);
       else this.taken.add(name);
       return name;
@@ -222,15 +239,39 @@ class ToolNames {
     }
   };
 
-  readonly restore: Rename = (name) => this.full.get(name) ?? name;
+  readonly restore: Rename = (name) => {
+    const full = this.full.get(name);
+    if (full != null) return full;
+    if (this.bound.has(name)) return name;
+    return this.aliases.get(name) ?? name;
+  };
 
-  /** Whether `text` could still grow into a short name. */
+  /** Whether `text` is a whole name that a response may hold. */
+  isKnown(text: string): boolean {
+    return (
+      this.full.has(text) || this.bound.has(text) || this.aliases.has(text)
+    );
+  }
+
+  /**
+   * Whether `text` could still grow into a name that `restore` reads. An alias
+   * usually starts the name of its own tool, so with aliases every name counts.
+   */
   isPartial(text: string): boolean {
     if (this.full.has(text)) return false;
-    for (const name of this.full.keys()) {
-      if (name.startsWith(text)) return true;
-    }
-    return false;
+    const grows = (names: Iterable<string>): boolean => {
+      for (const name of names) {
+        if (name.length > text.length && name.startsWith(text)) return true;
+      }
+      return false;
+    };
+    if (grows(this.full.keys())) return true;
+    if (this.aliases.size === 0) return false;
+    return (
+      grows(this.aliases.keys()) ||
+      grows(this.aliases.values()) ||
+      grows(this.bound)
+    );
   }
 }
 
@@ -331,8 +372,13 @@ class StreamNames {
         continue;
       }
       const key = call.index ?? call.id;
-      const earlier = held.get(key);
+      let earlier = held.get(key);
       held.delete(key);
+      /** Some providers give every call of a response the same index. */
+      if (earlier?.id != null && call.id != null && earlier.id !== call.id) {
+        joined.push(earlier);
+        earlier = undefined;
+      }
       const whole = this.joinCall(earlier, call);
       const { name, args, arguments: input } = getCallBody(whole);
       /** Arguments follow the whole name, so it cannot grow past them. */
@@ -358,7 +404,13 @@ class StreamNames {
     if (earlier == null) return call;
     const before = getCallBody(earlier);
     const body = getCallBody(call);
-    const name = `${before.name ?? ''}${body.name ?? ''}`;
+    const joined = `${before.name ?? ''}${body.name ?? ''}`;
+    /** Some providers repeat the whole name on every chunk instead. */
+    const isRepeated =
+      body.name === before.name &&
+      !this.names.isKnown(joined) &&
+      !this.names.isPartial(joined);
+    const name = isRepeated ? before.name : joined;
     const whole = mergeCall(earlier, call);
     if (!isRecord(whole.function)) return { ...whole, name };
     return { ...whole, function: { ...mergeCall(before, body), name } };
@@ -420,6 +472,22 @@ function withRestoredTokens(
   });
 }
 
+/** Calls held until the end still have to reach the callbacks. */
+async function reportHeld(
+  manager: CallbackManagerForLLMRun | undefined,
+  chunk: ChatGenerationChunk | undefined
+): Promise<void> {
+  if (chunk == null) return;
+  await manager?.handleLLMNewToken(
+    '',
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { chunk }
+  );
+}
+
 function wrapModel<T extends object>(model: T, names: ToolNames): T {
   const { bound } = model as { bound?: unknown };
   if (isRecord(bound)) {
@@ -436,11 +504,13 @@ function wrapModel<T extends object>(model: T, names: ToolNames): T {
     /** Both can return a new instance built without these overrides. */
     withConfig: (config) => wrapModel(source.withConfig(config), names),
     _generate: async (messages, options, runManager): Promise<ChatResult> => {
+      const stream = new StreamNames(names);
       const result = await source._generate(
         shortenAll(messages),
         names.shortenOptions(options),
-        withRestoredTokens(runManager, new StreamNames(names))
+        withRestoredTokens(runManager, stream)
       );
+      await reportHeld(runManager, stream.flush());
       for (const { message } of result.generations) {
         restoreMessage(message, names);
       }
@@ -457,13 +527,15 @@ function wrapModel<T extends object>(model: T, names: ToolNames): T {
       options,
       runManager
     ): AsyncGenerator<ChatModelStreamEvent> {
+      const stream = new StreamNames(names);
       for await (const event of source._streamChatModelEvents(
         shortenAll(messages),
         names.shortenOptions(options),
-        withRestoredTokens(runManager, new StreamNames(names))
+        withRestoredTokens(runManager, stream)
       )) {
         yield restoreEvent(event, names);
       }
+      await reportHeld(runManager, stream.flush());
     };
   }
   if (source.bindTools != null) {
@@ -471,7 +543,7 @@ function wrapModel<T extends object>(model: T, names: ToolNames): T {
       tools,
       kwargs
     ): ReturnType<NonNullable<BaseChatModel['bindTools']>> => {
-      const bindNames = new ToolNames(names.limit, tools);
+      const bindNames = new ToolNames(names.limit, names.aliases, tools);
       const bound = source.bindTools!(
         renameTool(tools, bindNames.shorten) as typeof tools,
         kwargs && bindNames.shortenOptions(kwargs)
@@ -499,14 +571,7 @@ function wrapModel<T extends object>(model: T, names: ToolNames): T {
       const last = stream.flush();
       if (last == null) return;
       yield last;
-      await runManager?.handleLLMNewToken(
-        '',
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        { chunk: last }
-      );
+      await reportHeld(runManager, last);
     };
   }
   return withFields(model, overrides as Fields);
@@ -514,15 +579,23 @@ function wrapModel<T extends object>(model: T, names: ToolNames): T {
 
 /**
  * Returns a model that keeps every tool name it sends within `limit`
- * characters and reports the full names back. The mapping sits below LangChain
- * callbacks, so handlers, traces of the conversation, graph state, and tool
- * execution only ever see the full names.
+ * characters and reports the full names back, also for a tool called by one of
+ * its `aliases`. The mapping sits below LangChain callbacks, so handlers,
+ * traces of the conversation, graph state, and tool execution only ever see
+ * the full names.
  */
-export function limitToolNames<T extends object>(model: T, limit: number): T {
+export function mapToolNames<T extends object>(
+  model: T,
+  { limit, aliases = NO_ALIASES }: ToolNameMapping
+): T {
+  if (limit == null) {
+    if (aliases.size === 0) return model;
+    return wrapModel(model, new ToolNames(Infinity, aliases));
+  }
   if (!Number.isInteger(limit) || limit < MIN_TOOL_NAME_MAX_LENGTH) {
     throw new RangeError(
       `toolNameMaxLength must be an integer of at least ${MIN_TOOL_NAME_MAX_LENGTH}`
     );
   }
-  return wrapModel(model, new ToolNames(limit));
+  return wrapModel(model, new ToolNames(limit, aliases));
 }

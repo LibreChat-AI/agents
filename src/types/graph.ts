@@ -1098,6 +1098,13 @@ export interface LangfuseConfig {
   skillsAvailable?: { name: string; version?: number }[];
 }
 
+export type ToolNameAlias = {
+  /** Name the model may call the tool by. */
+  alias: string;
+  /** The tool's own name. */
+  name: string;
+};
+
 interface AgentInputFields {
   agentId: string;
   /** Logical endpoint selected by the host before provider resolution. */
@@ -1178,6 +1185,17 @@ interface AgentInputFields {
    * provider's `tools` parameter (and its prompt cache).
    */
   toolDispatch?: boolean | ToolDispatchOptions;
+  /**
+   * Shorter names the model may call this agent's tools by, such as `search`
+   * for `search_mcp_docs`. The name is translated as the response arrives, so
+   * hooks, approval, events, history, and execution only see the tool's own
+   * name. Pass only unambiguous aliases: leave out one that fits two of the
+   * agent's tools. As a safeguard, an alias is ignored when it is listed for
+   * two tools, fits the MCP tools of two servers, equals the name of a tool the
+   * agent has, or stands for a tool the agent does not have.
+   * Unset leaves every name as the model wrote it.
+   */
+  toolNameAliases?: readonly ToolNameAlias[];
   /**
    * Tool names discovered from previous conversation history.
    * These tools will be pre-marked as discovered so they're included

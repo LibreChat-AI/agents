@@ -8,12 +8,14 @@ import {
 } from '@/utils';
 import { getProviderFamily } from '@/llm/providerRegistry';
 import { getChatModelClass } from '@/llm/providers';
-import { limitToolNames } from '@/llm/toolNames';
+import { mapToolNames } from '@/llm/toolNames';
 import { Providers } from '@/common';
 
 type InitializeModelParams<P extends t.ProviderName> = {
   provider: P;
   tools?: t.GraphTools;
+  /** Other names the model may call a tool by, each with the tool's own name. */
+  toolNameAliases?: ReadonlyMap<string, string>;
   disableToolCalling?: boolean;
 } & (
   | {
@@ -57,6 +59,7 @@ export function initializeModel<P extends t.ProviderName>({
   provider,
   clientOptions,
   tools,
+  toolNameAliases,
   disableToolCalling,
   override,
 }: InitializeModelParams<P>): Runnable {
@@ -92,10 +95,10 @@ export function initializeModel<P extends t.ProviderName>({
     }
   }
 
-  const served =
-    toolNameMaxLength == null
-      ? model
-      : limitToolNames(model, toolNameMaxLength);
+  const served = mapToolNames(model, {
+    limit: toolNameMaxLength,
+    aliases: toolNameAliases,
+  });
 
   if (!tools || tools.length === 0) {
     return served;

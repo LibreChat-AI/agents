@@ -4078,11 +4078,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
        * it never invokes.
        */
       const toolsForBinding = this.getPreparedToolsForBinding(agentContext);
+      const toolNameAliases = agentContext.getToolNameAliases();
 
       let model =
         this.overrideModel ??
         initializeModel({
           tools: toolsForBinding,
+          toolNameAliases,
           provider: agentContext.provider,
           clientOptions: agentContext.clientOptions,
         });
@@ -5151,6 +5153,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                 toolNameMaxLength: (
                   agentContext.clientOptions as t.ToolNameOptions | undefined
                 )?.toolNameMaxLength,
+                toolNameAliases,
                 getTools: (fallback) =>
                   this.getPreparedToolsForBinding(
                     agentContext,
