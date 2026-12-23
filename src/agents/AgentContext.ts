@@ -42,9 +42,11 @@ import {
   isProgrammaticControlTool,
   mergeCallerCapabilityDefinitions,
   resolveCallerCapabilityProjection,
+  resolveEffectiveToolDefinition,
 } from '@/tools/CallerCapabilities';
 import {
   bindableToolNames,
+  filterBindableTools,
   isProgrammaticRunnerAutoBound,
   isProgrammaticRunnerResolvedDirectly,
   filterToolsByLocalAllowlist,
@@ -69,6 +71,11 @@ import {
   Providers,
 } from '@/common';
 import {
+  TOOL_DISPATCHER_NAME,
+  createToolDispatcherDefinition,
+  resolveToolDispatch,
+} from '@/tools/toolDispatch';
+import {
   hasComputerCallOutputMarker,
   cloneToolMessageWithContent,
 } from '@/utils/toolContent';
@@ -79,6 +86,7 @@ import { flattenLegacyContent, isLegacyConvertible } from '@/messages/content';
 import { normalizeToPythonIdentifier } from '@/tools/ProgrammaticToolCalling';
 import { createExactTokenCountCache } from '@/llm/contextPressureMeter';
 import { omitImageBlocks, omitArtifactImages } from '@/messages/vision';
+import { markStableInstructions } from '@/messages/stableInstructions';
 import { markProviderTextInput } from '@/protection/providerTextInput';
 import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { buildSummaryCarrierText } from '@/summarization/shared';
@@ -86,6 +94,43 @@ import { createSchemaOnlyTools } from '@/tools/schema';
 import { apportionTokenCounts } from '@/utils/tokens';
 import { isThinkingEnabled } from '@/llm/request';
 import { toJsonSchema } from '@/utils/schema';
+
+const PROVIDER_EXECUTED_TOOL_TYPES = new Set([
+  'web_search',
+  'web_search_preview',
+  'web_fetch',
+  'file_search',
+  'code_interpreter',
+  'code_execution',
+  'image_generation',
+  'mcp',
+  'mcp_toolset',
+]);
+
+const PROVIDER_EXECUTED_TOOL_PREFIXES = [
+  'web_search_',
+  'web_fetch_',
+  'code_execution_',
+  'tool_search_tool_',
+];
+
+const GOOGLE_NATIVE_TOOL_KEYS = [
+  'googleSearch',
+  'googleSearchRetrieval',
+  'codeExecution',
+  'urlContext',
+  'googleMaps',
+] as const;
+
+function isProviderExecutedToolType(type: unknown): type is string {
+  if (typeof type !== 'string' || type === '') {
+    return false;
+  }
+  return (
+    PROVIDER_EXECUTED_TOOL_TYPES.has(type) ||
+    PROVIDER_EXECUTED_TOOL_PREFIXES.some((prefix) => type.startsWith(prefix))
+  );
+}
 
 type AgentSystemTextBlock = {
   type: 'text';
@@ -96,6 +141,15 @@ type AgentSystemTextBlock = {
 type AgentSystemContentBlock =
   | AgentSystemTextBlock
   | { cachePoint: { type: 'default'; ttl?: '1h' } };
+
+export type InlineTextState = {
+  /** Model attempt this state belongs to */
+  attempt?: number;
+  /** Whether the attempt has streamed any text yet */
+  started: boolean;
+  /** Opening text withheld because a `<think>` tag may still follow */
+  held: string;
+};
 
 type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;
 
@@ -330,6 +384,8 @@ export class AgentContext {
       subagentConfigs,
       maxSubagentDepth,
       graphTools,
+      toolDispatch,
+      toolNameAliases,
     } = agentConfig;
 
     const agentContext = new AgentContext({
@@ -372,8 +428,11 @@ export class AgentContext {
           ...agentConfig,
           compactionSemanticIndex: agentContext.compactionSemanticIndex,
         };
+    agentContext.createModel = agentConfig.createModel;
     agentContext.subagentConfigs = subagentConfigs;
     agentContext.maxSubagentDepth = maxSubagentDepth;
+    agentContext.toolDispatch = resolveToolDispatch(toolDispatch);
+    agentContext.toolNameAliases = toolNameAliases;
     /**
      * Host-supplied direct tools (see `AgentInputs.graphTools`). Copied — never
      * aliased — because the SDK later pushes graph-managed tools (handoff /
@@ -386,6 +445,7 @@ export class AgentContext {
           | undefined) ?? []),
       ] as t.GraphTools;
     }
+    agentContext.assertNoDispatcherNameCollision();
     if (providerReasoningReplay === true) {
       agentContext.providerReasoningReplay = true;
       if (provider === Providers.ANTHROPIC) {
@@ -471,6 +531,8 @@ export class AgentContext {
   provider: t.ProviderName;
   /** Client options for this agent */
   clientOptions?: t.ClientOptions;
+  /** Supplies this agent's model (see `AgentInputs.createModel`). */
+  createModel?: t.AgentInputs['createModel'];
   /** Per-agent Langfuse tracing configuration. */
   langfuse?: t.LangfuseConfig;
   /** Token count map indexed by message position */
@@ -588,6 +650,10 @@ export class AgentContext {
    * When provided, ToolNode operates in event-driven mode.
    */
   toolDefinitions?: t.LCTool[];
+  /** Binds the `call_tool` dispatcher (`AgentInputs.toolDispatch`). */
+  toolDispatch: false | t.ToolDispatchOptions = false;
+  /** As the host passed them; `getToolNameAliases` keeps the safe ones. */
+  private toolNameAliases?: readonly t.ToolNameAlias[];
   /** Set of tool names discovered via tool search (to be loaded) */
   discoveredToolNames: Set<string> = new Set();
   /** Definitions added by tool results during this run, in the order they arrived. */
@@ -611,8 +677,10 @@ export class AgentContext {
   conversationInstructions?: string;
   /** Reasoning key for this agent */
   reasoningKey: 'reasoning_content' | 'reasoning' = 'reasoning_content';
-  /** Last token for reasoning detection */
+  /** End of the inline `<think>` reasoning streamed so far, for finding its closing tag */
   lastToken?: string;
+  /** Inline `<think>` detection for the current model attempt */
+  inlineText?: InlineTextState;
   /** Token type switch state */
   tokenTypeSwitch?: 'reasoning' | 'content';
   /** Tracks how many reasoning→text transitions have occurred (ensures unique post-reasoning step keys) */
@@ -620,8 +688,7 @@ export class AgentContext {
   /** Streamed reasoning carries signed provider blocks (`provider_replay`). */
   providerReasoningReplay = false;
   /** Current token type being processed */
-  currentTokenType: ContentTypes.TEXT | ContentTypes.THINK | 'think_and_text' =
-    ContentTypes.TEXT;
+  currentTokenType: ContentTypes.TEXT | ContentTypes.THINK = ContentTypes.TEXT;
   /** Whether tools should end the workflow */
   toolEnd: boolean = false;
   /** Cached system runnable (created lazily) */
@@ -1119,7 +1186,10 @@ export class AgentContext {
     }
     const activeCapabilities = this.getCallerCapabilityProjection();
     const executableCapabilities = resolveCallerCapabilityProjection(
-      this.toolRegistry?.values() ?? [],
+      mergeCallerCapabilityDefinitions(
+        this.toolDefinitions,
+        this.toolRegistry?.values()
+      ),
       (toolDef) =>
         implementationNames.has(toolDef.name) &&
         isToolDefinitionActive(toolDef, this.discoveredToolNames)
@@ -1825,11 +1895,20 @@ export class AgentContext {
       return new SystemMessage({ content } as BaseMessageFields);
     }
 
-    return new SystemMessage(
+    const message = new SystemMessage(
       [stableInstructions, conversationInstructions, dynamicInstructions]
         .filter((part) => part !== '')
         .join('\n\n')
     );
+    if (
+      stableInstructions &&
+      this.clientOptions &&
+      'promptCacheBreakpoint' in this.clientOptions &&
+      this.clientOptions.promptCacheBreakpoint
+    ) {
+      markStableInstructions(message, stableInstructions);
+    }
+    return message;
   }
 
   /**
@@ -1845,6 +1924,7 @@ export class AgentContext {
     this.cachedSystemRunnable = undefined;
     this.systemRunnableStale = true;
     this.lastToken = undefined;
+    this.inlineText = undefined;
     this.indexTokenCountMap = { ...this.baseIndexTokenCountMap };
     this.currentUsage = undefined;
     this.pruneMessages = undefined;
@@ -1932,8 +2012,18 @@ export class AgentContext {
      */
     return resolveCallerCapabilityProjection(
       effectiveToolDefinitions,
-      (toolDef) => isToolDefinitionActive(toolDef, this.discoveredToolNames)
+      (toolDef) => this.isToolDefinitionBound(toolDef)
     ).directTools;
+  }
+
+  /**
+   * With a dispatcher, deferred tools are reached through it and never bound,
+   * even once discovered: binding them would change `tools` mid-conversation.
+   */
+  private isToolDefinitionBound(toolDef: t.LCTool): boolean {
+    return this.toolDispatch !== false
+      ? toolDef.defer_loading !== true
+      : isToolDefinitionActive(toolDef, this.discoveredToolNames);
   }
 
   /**
@@ -1950,15 +2040,123 @@ export class AgentContext {
    * accounting/binding paths from drifting apart, which was the root
    * cause of the original miscount.
    */
+  private getEffectiveToolDefinitionByName(name: string): t.LCTool | undefined {
+    const schemaDef = this.toolDefinitions?.find((def) => def.name === name);
+    const registryDef = this.toolRegistry?.get(name);
+    return resolveEffectiveToolDefinition(schemaDef, registryDef);
+  }
+
+  private getProviderOwnedToolDefs(tool: unknown): t.LCTool[] {
+    if (tool == null || typeof tool !== 'object') {
+      return [];
+    }
+    const candidate = tool as Record<string, unknown>;
+    if (typeof candidate.invoke === 'function') {
+      return [];
+    }
+    if (isProviderExecutedToolType(candidate.type)) {
+      const aliases: string[] = [];
+      if (typeof candidate.name === 'string' && candidate.name !== '') {
+        aliases.push(candidate.name);
+      }
+      aliases.push(candidate.type);
+      let schemaDef: t.LCTool | undefined;
+      let registryDef: t.LCTool | undefined;
+      for (const alias of aliases) {
+        schemaDef ??= this.toolDefinitions?.find((def) => def.name === alias);
+        registryDef ??= this.toolRegistry?.get(alias);
+      }
+      const resolved = resolveEffectiveToolDefinition(schemaDef, registryDef);
+      return resolved != null ? [resolved] : [];
+    }
+    const resolvedDefs: t.LCTool[] = [];
+    for (const key of GOOGLE_NATIVE_TOOL_KEYS) {
+      if (key in candidate && candidate[key] != null) {
+        const resolved = this.getEffectiveToolDefinitionByName(key);
+        if (resolved != null) {
+          resolvedDefs.push(resolved);
+        }
+      }
+    }
+    return resolvedDefs;
+  }
+
+  private isDisabledProviderOwnedTool(tool: unknown): boolean {
+    return this.getProviderOwnedToolDefs(tool).some(
+      (def) => def.disabled != null
+    );
+  }
+
+  private stripDisabledProviderOwnedTools(tools: t.GraphTools): t.GraphTools {
+    let changed = false;
+    const result: unknown[] = [];
+    for (const tool of tools as unknown[]) {
+      if (tool == null || typeof tool !== 'object') {
+        result.push(tool);
+        continue;
+      }
+      const candidate = tool as Record<string, unknown>;
+      if (typeof candidate.invoke === 'function') {
+        result.push(tool);
+        continue;
+      }
+      if (isProviderExecutedToolType(candidate.type)) {
+        if (this.isDisabledProviderOwnedTool(tool)) {
+          changed = true;
+          continue;
+        }
+        result.push(tool);
+        continue;
+      }
+      const disabledKeys = GOOGLE_NATIVE_TOOL_KEYS.filter(
+        (key) =>
+          key in candidate &&
+          candidate[key] != null &&
+          this.getEffectiveToolDefinitionByName(key)?.disabled != null
+      );
+      if (disabledKeys.length === 0) {
+        result.push(tool);
+        continue;
+      }
+      changed = true;
+      const remaining: Record<string, unknown> = { ...candidate };
+      for (const key of disabledKeys) {
+        delete remaining[key];
+      }
+      if (Object.keys(remaining).length > 0) {
+        result.push(remaining);
+      }
+    }
+    return changed ? (result as t.GraphTools) : tools;
+  }
+
   private getEffectiveInstanceTools(): t.GraphTools | undefined {
     if (!this.tools) {
       return undefined;
     }
     const isEventDriven = (this.toolDefinitions?.length ?? 0) > 0;
-    if (isEventDriven || !this.toolRegistry) {
-      return this.tools;
+    const hasFilterSource =
+      this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
+    if ((isEventDriven && this.toolDispatch === false) || !hasFilterSource) {
+      return hasFilterSource
+        ? this.stripDisabledProviderOwnedTools(this.tools)
+        : this.tools;
     }
     return this.filterToolsForBinding(this.tools);
+  }
+
+  private getEffectiveGraphTools(): t.GraphTools {
+    if (!this.graphTools || this.graphTools.length === 0) {
+      return [];
+    }
+    const hasFilterSource =
+      this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
+    if (this.toolDispatch === false || !hasFilterSource) {
+      return hasFilterSource
+        ? this.stripDisabledProviderOwnedTools(this.graphTools)
+        : this.graphTools;
+    }
+    return this.filterToolsForBinding(this.graphTools);
   }
 
   /**
@@ -1992,7 +2190,7 @@ export class AgentContext {
     const instanceTools: t.GraphTools = [
       ...((this.getEffectiveInstanceTools() as t.GenericTool[] | undefined) ??
         []),
-      ...((this.graphTools as t.GenericTool[] | undefined) ?? []),
+      ...(this.getEffectiveGraphTools() as t.GenericTool[]),
     ];
 
     if (instanceTools.length > 0) {
@@ -2021,7 +2219,9 @@ export class AgentContext {
       }
     }
 
-    for (const def of this.getActiveToolDefinitions()) {
+    const dispatcher =
+      this.toolDispatch === false ? [] : [createToolDispatcherDefinition()];
+    for (const def of [...this.getActiveToolDefinitions(), ...dispatcher]) {
       if (countedToolNames.has(def.name)) {
         continue;
       }
@@ -2069,7 +2269,7 @@ export class AgentContext {
     for (const name of Object.keys(rawToolTokenCounts)) {
       if (
         deferredCountedNames.has(name) ||
-        this.toolRegistry?.get(name)?.defer_loading === true
+        this.getEffectiveToolDefinitionByName(name)?.defer_loading === true
       ) {
         deferredToolNames.push(name);
       }
@@ -3014,7 +3214,46 @@ export class AgentContext {
     )) {
       names.add(name);
     }
+    if (this.toolDispatch !== false) {
+      names.add(TOOL_DISPATCHER_NAME);
+    }
     return names;
+  }
+
+  /**
+   * The aliases that name exactly one tool of this agent. Read before each model
+   * call, since a tool added during the run can take a name or be a target.
+   */
+  getToolNameAliases(): ReadonlyMap<string, string> | undefined {
+    if (this.toolNameAliases == null || this.toolNameAliases.length === 0) {
+      return undefined;
+    }
+    const aliases = new Map<string, string>();
+    const ambiguous = new Set<string>();
+    for (const { alias, name } of this.toolNameAliases) {
+      if ((aliases.get(alias) ?? name) !== name) ambiguous.add(alias);
+      aliases.set(alias, name);
+    }
+    const names = this.getUsedToolNames(this.toolDefinitions ?? []);
+    /** The host may list one tool of two servers, or a run may add the second. */
+    for (const name of names) {
+      let end = name.indexOf(Constants.MCP_DELIMITER);
+      while (end !== -1) {
+        const alias = name.slice(0, end);
+        if ((aliases.get(alias) ?? name) !== name) ambiguous.add(alias);
+        end = name.indexOf(Constants.MCP_DELIMITER, end + 1);
+      }
+    }
+    for (const [alias, name] of aliases) {
+      const isSafe =
+        alias !== '' &&
+        names.has(name) &&
+        !names.has(alias) &&
+        !ambiguous.has(alias) &&
+        this.toolRegistry?.has(alias) !== true;
+      if (!isSafe) aliases.delete(alias);
+    }
+    return aliases;
   }
 
   /**
@@ -3046,15 +3285,56 @@ export class AgentContext {
    * 2. Discovered tools (from tool search)
    * @returns Array of tools to bind to model
    */
+  private assertNoDispatcherNameCollision(): void {
+    if (this.toolDispatch === false) {
+      return;
+    }
+    const collides =
+      (this.toolDefinitions?.some((def) => def.name === TOOL_DISPATCHER_NAME) ??
+        false) ||
+      [...(this.tools ?? []), ...(this.graphTools ?? [])].some((tool) =>
+        bindableToolNames(tool).includes(TOOL_DISPATCHER_NAME)
+      );
+    if (collides) {
+      throw new Error(
+        `Tool "${TOOL_DISPATCHER_NAME}" is reserved when toolDispatch is enabled.`
+      );
+    }
+    for (const tool of [...(this.tools ?? []), ...(this.graphTools ?? [])]) {
+      for (const toolDef of this.getProviderOwnedToolDefs(tool)) {
+        if (toolDef.disabled == null && toolDef.defer_loading === true) {
+          throw new Error(
+            `Provider-owned tool "${toolDef.name}" cannot use defer_loading when toolDispatch is enabled.`
+          );
+        }
+      }
+    }
+  }
+
   getToolsForBinding(): t.GraphTools | undefined {
+    this.assertNoDispatcherNameCollision();
+    const tools = this.getToolsWithoutDispatcher();
+    if (this.toolDispatch === false) {
+      return tools;
+    }
+    return [
+      ...(tools ?? []),
+      ...(createSchemaOnlyTools([
+        createToolDispatcherDefinition(),
+      ]) as t.GraphTools),
+    ];
+  }
+
+  private getToolsWithoutDispatcher(): t.GraphTools | undefined {
     if (this.toolDefinitions && this.toolDefinitions.length > 0) {
       return this.getEventDrivenToolsForBinding();
     }
 
     const filtered = this.getEffectiveInstanceTools();
+    const graphTools = this.getEffectiveGraphTools();
 
-    if (this.graphTools && this.graphTools.length > 0) {
-      return [...(filtered ?? []), ...this.graphTools];
+    if (graphTools.length > 0) {
+      return [...(filtered ?? []), ...graphTools];
     }
 
     return filtered;
@@ -3062,8 +3342,9 @@ export class AgentContext {
 
   /** Creates schema-only tools from toolDefinitions for event-driven mode, merged with native tools */
   private getEventDrivenToolsForBinding(): t.GraphTools {
+    const graphTools = this.getEffectiveGraphTools();
     if (!this.toolDefinitions) {
-      return this.graphTools ?? [];
+      return graphTools;
     }
 
     const schemaTools = createSchemaOnlyTools(
@@ -3072,8 +3353,8 @@ export class AgentContext {
 
     const allTools = [...schemaTools];
 
-    if (this.graphTools && this.graphTools.length > 0) {
-      allTools.push(...this.graphTools);
+    if (graphTools.length > 0) {
+      allTools.push(...graphTools);
     }
 
     const instanceTools = this.getEffectiveInstanceTools();
@@ -3084,21 +3365,22 @@ export class AgentContext {
     return allTools;
   }
 
-  /** Filters tool instances for binding based on registry config */
+  /** Filters tool instances and provider-native tool shapes for binding based on registry config */
   private filterToolsForBinding(tools: t.GraphTools): t.GraphTools {
-    return tools.filter((tool) => {
-      if (!('name' in tool)) {
+    const activeTools = this.stripDisabledProviderOwnedTools(tools);
+    return filterBindableTools(activeTools, (name) => {
+      if (name == null) {
         return true;
       }
 
-      const toolDef = this.toolRegistry?.get(tool.name);
+      const toolDef = this.getEffectiveToolDefinitionByName(name);
       if (!toolDef) {
         return true;
       }
 
       return (
         allowsToolCaller(toolDef, 'direct') &&
-        isToolDefinitionActive(toolDef, this.discoveredToolNames)
+        this.isToolDefinitionBound(toolDef)
       );
     });
   }

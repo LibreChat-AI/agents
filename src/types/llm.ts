@@ -48,7 +48,7 @@ export type AzureClientOptions = Partial<OpenAIChatInput> &
   } & BaseChatModelParams & {
     configuration?: OAIClientOptions;
   } & ManagedRequestOptions &
-  StreamSmoothingOptions;
+  SharedClientOptions;
 /**
  * Controls whether Claude's reasoning content is returned in adaptive
  * thinking responses. Added for Claude Opus 4.7, which omits thinking by
@@ -85,6 +85,12 @@ export type GoogleThinkingConfig = {
  *  Azure wrappers that both read them. */
 export type ManagedRequestOptions = {
   promptCacheExplicit?: boolean;
+  /**
+   * Preserve implicit caching and mark the generated stable instructions on
+   * first-party Responses requests. For Azure, the host must verify both
+   * GPT-5.6 and Standard PAYG because the wire model can be a deployment alias.
+   */
+  promptCacheBreakpoint?: 'openai' | 'azure-standard';
   safety_identifier?: string;
   /**
    * Declares that this client talks to the first-party OpenAI or Azure surface.
@@ -122,11 +128,23 @@ export type StreamSmoothingOptions = {
   _lc_stream_delay?: number;
 };
 
+export type ToolNameOptions = {
+  /**
+   * Longest tool name the endpoint accepts, at least 16. Longer names are
+   * shortened in the request and restored in the response, so tools, events,
+   * and messages keep their full names. Unset sends every name unchanged.
+   */
+  toolNameMaxLength?: number;
+};
+
+/** Options this package reads itself, for every provider. */
+export type SharedClientOptions = StreamSmoothingOptions & ToolNameOptions;
+
 export type OpenAIClientOptions = ChatOpenAIFields &
   ManagedRequestOptions &
-  StreamSmoothingOptions;
+  SharedClientOptions;
 export type AnthropicClientOptions = Omit<AnthropicInput, 'thinking'> &
-  StreamSmoothingOptions & {
+  SharedClientOptions & {
     thinking?: ThinkingConfig;
     promptCache?: boolean;
     /**
@@ -137,20 +155,21 @@ export type AnthropicClientOptions = Omit<AnthropicInput, 'thinking'> &
     promptCacheTtl?: PromptCacheTtl;
     /**
      * Ask the API to drop replayed thinking blocks that no longer match the
-     * conversation prefix instead of rejecting the request. Set by the SDK
+     * conversation prefix instead of rejecting the request. On by default for
+     * models that check this, unless `createClient` is set; also set by the SDK
      * when `AgentInputs.providerReasoningReplay` is enabled.
      */
     dropMismatchedThinkingBlocks?: boolean;
   };
 export type MistralAIClientOptions = ChatMistralAIInput &
-  StreamSmoothingOptions;
+  SharedClientOptions;
 export type VertexAIClientOptions = ChatVertexAIInput &
-  StreamSmoothingOptions & {
+  SharedClientOptions & {
     includeThoughts?: boolean;
     thinkingConfig?: GoogleThinkingConfig;
   };
 export type BedrockAnthropicInput = ChatBedrockConverseInput &
-  StreamSmoothingOptions & {
+  SharedClientOptions & {
     additionalModelRequestFields?: ChatBedrockConverseInput['additionalModelRequestFields'] &
       AnthropicReasoning;
     promptCache?: boolean;
@@ -163,8 +182,8 @@ export type BedrockAnthropicInput = ChatBedrockConverseInput &
     promptCacheTtl?: PromptCacheTtl;
     /**
      * Retry a request once without signed reasoning when Bedrock rejects the
-     * replayed blocks. Set by the SDK when `AgentInputs.providerReasoningReplay`
-     * is enabled.
+     * replayed blocks. On by default for Claude models that check them; also
+     * set by the SDK when `AgentInputs.providerReasoningReplay` is enabled.
      */
     retryWithoutReasoningOnRejection?: boolean;
   };
@@ -174,14 +193,14 @@ export type GoogleClientOptions = Omit<
   GoogleGenerativeAIChatInput,
   'thinkingConfig'
 > &
-  StreamSmoothingOptions & {
+  SharedClientOptions & {
     customHeaders?: RequestOptions['customHeaders'];
     thinkingConfig?: GoogleThinkingConfig;
     includeServerSideToolInvocations?: boolean;
   };
 export type DeepSeekClientOptions = Partial<ChatDeepSeekInput> &
-  StreamSmoothingOptions;
-export type XAIClientOptions = ChatXAIInput & StreamSmoothingOptions;
+  SharedClientOptions;
+export type XAIClientOptions = ChatXAIInput & SharedClientOptions;
 
 export type BuiltInClientOptions =
   | OpenAIClientOptions
@@ -287,7 +306,7 @@ export type ProviderOptionsMap = {
   [Providers.ANTHROPIC]: AnthropicClientOptions;
   [Providers.MISTRALAI]: MistralAIClientOptions;
   [Providers.MISTRAL]: MistralAIClientOptions;
-  [Providers.OPENROUTER]: ChatOpenRouterCallOptions & StreamSmoothingOptions;
+  [Providers.OPENROUTER]: ChatOpenRouterCallOptions & SharedClientOptions;
   [Providers.BEDROCK]: BedrockAnthropicClientOptions;
   [Providers.XAI]: XAIClientOptions;
   [Providers.MOONSHOT]: OpenAIClientOptions;

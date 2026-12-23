@@ -40,6 +40,7 @@ import type {
   ToolEndEvent,
   GenericTool,
   LCTool,
+  ToolDispatchOptions,
   ToolExecutionConfig,
   ToolExecuteBatchRequest,
 } from '@/types/tools';
@@ -52,7 +53,10 @@ import type {
 import type { SubagentResolutionFailureHandler } from '@/tools/subagent/diagnostics';
 import type { SubagentTaskConfig } from '@/types/subagentTasks';
 import type { StandardGraph, MultiAgentGraph } from '@/graphs';
-import type { ProviderClientOptionsConfig } from '@/types/llm';
+import type {
+  ChatModelInstance,
+  ProviderClientOptionsConfig,
+} from '@/types/llm';
 import type { Callback, GraphNodeKeys } from '@/common';
 
 /** Interface for bound model with stream and invoke methods */
@@ -868,6 +872,12 @@ export interface SubagentUpdateEvent {
   timestamp: string;
 }
 
+/** The raw usage part of a model message's `response_metadata`. */
+export interface SubagentUsageResponseMetadata {
+  usage?: Record<string, unknown>;
+  metadata?: { usage: Record<string, unknown> };
+}
+
 /**
  * Token usage for a single model call made inside a subagent child run.
  * Emitted through {@link SubagentUsageSink} as each call completes, so
@@ -878,6 +888,14 @@ export interface SubagentUpdateEvent {
 export interface SubagentUsageEvent {
   /** Usage metadata reported by the child's model call. */
   usage: UsageMetadata;
+  /**
+   * The provider's own usage numbers, in the places the model message has
+   * them (`response_metadata.usage`, or `response_metadata.metadata.usage` for
+   * streamed Bedrock calls). They can hold details `usage` leaves out, such as
+   * cache writes by lifetime. Holds nothing else from the message; absent when
+   * the provider reported no such numbers.
+   */
+  responseMetadata?: SubagentUsageResponseMetadata;
   /**
    * Model that produced this usage. Per-call `ls_model_name` from the
    * model's callback metadata when available (covers child-side
@@ -1083,8 +1101,30 @@ export interface LangfuseConfig {
   skillsAvailable?: { name: string; version?: number }[];
 }
 
+export type ToolNameAlias = {
+  /** Name the model may call the tool by. */
+  alias: string;
+  /** The tool's own name. */
+  name: string;
+};
+
 interface AgentInputFields {
   agentId: string;
+  /**
+   * Supplies this agent's model, in place of the one the graph would build
+   * from `provider` and `clientOptions`. Called once per graph that runs the
+   * agent, before its first model call. A subagent gets its own child graph
+   * here, so its model can dispatch run steps on it. The model gets the agent's
+   * instructions like any other, but the graph binds no tools to it.
+   *
+   * - `Graph.overrideModel` and `setSubagentModelOverride` win: with one set
+   *   for the graph, this is never called.
+   * - Fallback models still run when this model fails, if the agent has any.
+   *   They are built from their own options, never from this function. Leave
+   *   `clientOptions.fallbacks` unset where no other model may answer.
+   * - Summaries of this agent's history do not use it.
+   */
+  createModel?: (graph: StandardGraph) => ChatModelInstance;
   /** Logical endpoint selected by the host before provider resolution. */
   endpoint?: string;
   /**
@@ -1155,6 +1195,25 @@ interface AgentInputFields {
    * ON_TOOL_EXECUTE events instead of invoking tools directly.
    */
   toolDefinitions?: LCTool[];
+  /**
+   * Binds a fixed `call_tool` dispatcher from the first turn. Deferred tools
+   * (`defer_loading: true`) are called through it with `{ name, arguments }`
+   * and the SDK unwraps the call before hooks, approval, and execution, so a
+   * host can make a tool available mid-conversation without changing the
+   * provider's `tools` parameter (and its prompt cache).
+   */
+  toolDispatch?: boolean | ToolDispatchOptions;
+  /**
+   * Shorter names the model may call this agent's tools by, such as `search`
+   * for `search_mcp_docs`. The name is translated as the response arrives, so
+   * hooks, approval, events, history, and execution only see the tool's own
+   * name. Pass only unambiguous aliases: leave out one that fits two of the
+   * agent's tools. As a safeguard, an alias is ignored when it is listed for
+   * two tools, fits the MCP tools of two servers, equals the name of a tool the
+   * agent has, or stands for a tool the agent does not have.
+   * Unset leaves every name as the model wrote it.
+   */
+  toolNameAliases?: readonly ToolNameAlias[];
   /**
    * Tool names discovered from previous conversation history.
    * These tools will be pre-marked as discovered so they're included

@@ -57,6 +57,8 @@ function createGraph(overrides: Partial<StandardGraph> = {}): StandardGraph {
     toolOutputReferences: undefined,
     sessions: new Map(),
     toolCallStepIds: new Map(),
+    hasToolCallStep: (toolCallId: string): boolean =>
+      graph.toolCallStepIds.has(toolCallId),
     stepKeyIds: new Map(),
     messageIdsByStepKey: new Map(),
     messageStepHasToolCalls: new Map(),
@@ -5724,6 +5726,121 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
     expect(graph.eagerEventToolExecutions.has('call_cf2')).toBe(false);
   });
 
+  it('does not prestart dispatcher calls', async () => {
+    const graph = createGraph({
+      eagerEventToolExecution: { enabled: true },
+      getAgentContext: jest.fn(() => ({
+        provider: Providers.ANTHROPIC,
+        reasoningKey: 'reasoning',
+        toolDefinitions: [{ name: 'call_tool' }],
+        toolDispatch: true,
+        agentId: 'agent_1',
+      })) as unknown as StandardGraph['getAgentContext'],
+    });
+    const toolExecute = jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockResolvedValue(undefined);
+
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: {
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_dispatch',
+              name: 'call_tool',
+              args: { name: 'late_tool', arguments: '{"query":"x"}' },
+            },
+          ],
+          response_metadata: finalToolCallResponseMetadata,
+        } as unknown as t.StreamChunk,
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+
+    expect(
+      toolExecute.mock.calls.some(
+        ([event]) => event === GraphEvents.ON_TOOL_EXECUTE
+      )
+    ).toBe(false);
+    expect(graph.eagerEventToolExecutions.size).toBe(0);
+  });
+
+  it('reads a tool from the run definitions before the registry, as ToolNode does', async () => {
+    const graph = createGraph({
+      eagerEventToolExecution: { enabled: true },
+      getAgentContext: jest.fn(() => ({
+        provider: Providers.ANTHROPIC,
+        reasoningKey: 'reasoning',
+        toolDefinitions: [{ name: 'off_tool', disabled: { reason: 'off' } }],
+        toolRegistry: new Map([['off_tool', { name: 'off_tool' }]]),
+        agentId: 'agent_1',
+      })) as unknown as StandardGraph['getAgentContext'],
+    });
+    const toolExecute = jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockResolvedValue(undefined);
+
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: {
+          content: '',
+          tool_calls: [{ id: 'call_off', name: 'off_tool', args: {} }],
+          response_metadata: finalToolCallResponseMetadata,
+        } as unknown as t.StreamChunk,
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+
+    expect(
+      toolExecute.mock.calls.some(
+        ([event]) => event === GraphEvents.ON_TOOL_EXECUTE
+      )
+    ).toBe(false);
+    expect(graph.eagerEventToolExecutions.size).toBe(0);
+  });
+
+  it('looks the definitions up by name once per batch, not per prestarted call', async () => {
+    const toolDefinitions = ['a_tool', 'b_tool', 'c_tool'].map((name) => ({
+      name,
+    }));
+    const find = jest.spyOn(toolDefinitions, 'find');
+    const graph = createGraph({
+      eagerEventToolExecution: { enabled: true },
+      getAgentContext: jest.fn(() => ({
+        provider: Providers.ANTHROPIC,
+        reasoningKey: 'reasoning',
+        toolDefinitions,
+        agentId: 'agent_1',
+      })) as unknown as StandardGraph['getAgentContext'],
+    });
+    jest.spyOn(events, 'safeDispatchCustomEvent').mockResolvedValue(undefined);
+
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: {
+          content: '',
+          tool_calls: toolDefinitions.map(({ name }) => ({
+            id: `call_${name}`,
+            name,
+            args: {},
+          })),
+          response_metadata: finalToolCallResponseMetadata,
+        } as unknown as t.StreamChunk,
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+
+    expect(graph.eagerEventToolExecutions.size).toBe(3);
+    expect(find).not.toHaveBeenCalled();
+  });
+
   it('keeps the direct-tool batch guard when an excluded tool is also direct', async () => {
     // edit_file is both a direct graph tool AND excluded from eager. A mixed
     // batch with a direct tool must suppress eager for the whole batch, so the
@@ -5845,5 +5962,114 @@ describe('client delegation batch barrier', () => {
       graph
     );
     expect(requests).toHaveLength(0);
+  });
+});
+
+describe('effective disabled policy during stream prestart', () => {
+  it('honors own disabled overrides for eager execution and subagent prestart', async () => {
+    const prestartSubagent = jest.fn();
+    const toolRegistry: t.LCToolRegistry = new Map([
+      ['weather', { name: 'weather', disabled: undefined }],
+      [Constants.SUBAGENT, { name: Constants.SUBAGENT }],
+    ]);
+    const graph = createGraph({
+      canPrestartSubagents: jest.fn(() => true),
+      prestartSubagent,
+      preparedSubagents: {
+        isOpen: () => true,
+        getConfig: () => ({ configurable: { run_id: 'run_1' } }),
+      } as unknown as StandardGraph['preparedSubagents'],
+      getAgentContext: jest.fn(
+        (): Partial<AgentContext> => ({
+          provider: Providers.ANTHROPIC,
+          reasoningKey: 'reasoning',
+          toolDefinitions: [
+            { name: 'weather', disabled: {} },
+            { name: Constants.SUBAGENT, disabled: {} },
+          ],
+          toolRegistry,
+          graphTools: [],
+          agentId: 'agent_1',
+          getCallerCapabilityProjectionSnapshot: jest.fn(() => ({
+            version: 1 as const,
+            directToolNames: ['weather'],
+            codeExecutionToolNames: [],
+            directOnlyToolNames: ['weather'],
+            codeExecutionOnlyToolNames: [],
+          })),
+        })
+      ) as unknown as StandardGraph['getAgentContext'],
+    });
+    const requests: t.ToolExecuteBatchRequest[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event !== GraphEvents.ON_TOOL_EXECUTE) return;
+        const request = data as t.ToolExecuteBatchRequest;
+        requests.push(request);
+        request.resolve(
+          request.toolCalls.map((tc) => ({
+            toolCallId: tc.id,
+            status: 'success' as const,
+            content: 'ok',
+          }))
+        );
+      });
+
+    const sealedMetadata = {
+      ...finalToolCallResponseMetadata,
+      [STREAMED_TOOL_CALL_ADAPTER_METADATA_KEY]:
+        GOOGLE_STREAMED_TOOL_CALL_ADAPTER,
+      [STREAMED_TOOL_CALL_SEAL_METADATA_KEY]: { kind: 'all' },
+    };
+
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: new AIMessageChunk({
+          content: '',
+          tool_calls: [
+            { id: 'call_weather', name: 'weather', args: { city: 'NYC' } },
+            {
+              id: 'call_sub_disabled',
+              name: Constants.SUBAGENT,
+              args: { prompt: 'hello' },
+            },
+          ],
+          response_metadata: sealedMetadata,
+        }),
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+
+    expect(requests.flatMap((r) => r.toolCalls.map((c) => c.name))).toEqual([
+      'weather',
+    ]);
+    expect(prestartSubagent).not.toHaveBeenCalled();
+
+    toolRegistry.set(Constants.SUBAGENT, {
+      name: Constants.SUBAGENT,
+      disabled: undefined,
+    });
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: new AIMessageChunk({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_sub_cleared',
+              name: Constants.SUBAGENT,
+              args: { prompt: 'hello' },
+            },
+          ],
+          response_metadata: sealedMetadata,
+        }),
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+    expect(prestartSubagent).toHaveBeenCalledTimes(1);
   });
 });

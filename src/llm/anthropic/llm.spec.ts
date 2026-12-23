@@ -66,9 +66,9 @@ import type {
 } from '@/types';
 import {
   _convertMessagesToAnthropicPayload,
-  modelDisallowsAssistantPrefill,
   stripUnsupportedAssistantPrefill,
 } from './utils/message_inputs';
+import { modelDisallowsAssistantPrefill } from './utils/versions';
 import {
   _makeMessageChunkFromAnthropicEvent,
   getAnthropicUsageMetadata,
@@ -2340,9 +2340,9 @@ describe('Opus 4.7', () => {
     expect(params.max_tokens).toBe(16384);
   });
 
-  test('does not apply Opus 4.7 rules to longer prefix matches', () => {
+  test('does not apply Opus 4.7 rules to earlier releases', () => {
     const model = new ChatAnthropic({
-      model: 'claude-opus-4-70',
+      model: 'claude-opus-4-6',
       apiKey: 'testing',
       topK: 40,
     });

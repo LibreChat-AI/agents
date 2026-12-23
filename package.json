@@ -1,6 +1,6 @@
 {
   "name": "@librechat/agents",
-  "version": "4.2.31",
+  "version": "4.2.37",
   "reova": {
     "enabled": true,
     "endpoint": "https://telemetry.reo.dev/data"
@@ -381,7 +381,7 @@
     "node-fetch": "^2.7.0",
     "okapibm25": "^1.4.1",
     "openai": "^6.46.0",
-    "parse5": "^7.3.0",
+    "parse5": "^8.1.1",
     "reova": "^0.4.1",
     "socks-proxy-agent": "^8.0.5",
     "uuid": "^11.1.1",

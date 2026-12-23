@@ -157,16 +157,29 @@ function filterCloudflareCodingToolAllowlist(
     name == null ||
     !LOCAL_CODING_BUNDLE_NAMES.includes(name) ||
     selectedNames.has(name);
+  return filterBindableTools(existingTools as t.GraphTools, keeps);
+}
+
+/**
+ * Filters bindable tools of any provider shape (`{ name }`, OpenAI `{ function: { name } }`,
+ * Bedrock `{ toolSpec: { name } }`, and grouped Google `{ functionDeclarations }`),
+ * pruning disallowed entries inside grouped Google declarations.
+ */
+export function filterBindableTools(
+  tools: t.GraphTools,
+  keeps: (name: string | undefined, tool: unknown) => boolean
+): t.GraphTools {
   const filtered: unknown[] = [];
-  for (const existingTool of existingTools as unknown[]) {
+  for (const existingTool of tools as unknown[]) {
     const declarations = functionDeclarationsOf(existingTool);
     if (declarations == null) {
-      if (keeps(bindableToolName(existingTool))) filtered.push(existingTool);
+      if (keeps(bindableToolName(existingTool), existingTool)) {
+        filtered.push(existingTool);
+      }
       continue;
     }
-    // Google tool objects group several functions; keep the allowed ones.
     const kept = declarations.filter((declaration) =>
-      keeps(bindableToolName(declaration))
+      keeps(bindableToolName(declaration), declaration)
     );
     if (kept.length === declarations.length) {
       filtered.push(existingTool);

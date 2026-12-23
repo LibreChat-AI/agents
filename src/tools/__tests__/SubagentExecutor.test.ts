@@ -2513,6 +2513,57 @@ describe('SubagentExecutor', () => {
       expect(getInvokeOptions()?.callbacks).toEqual([]);
     });
 
+    it('passes on the provider usage of a call, but nothing else from the message', async () => {
+      const events: SubagentUsageEvent[] = [];
+      const usage_metadata = {
+        input_tokens: 1000,
+        output_tokens: 10,
+        total_tokens: 1010,
+      };
+      const raw = { cache_creation: { ephemeral_1h_input_tokens: 900 } };
+      const streamed = { cacheDetails: [{ ttl: '1h', inputTokens: 900 }] };
+      const { factory } = makeCapturingGraphFactory({
+        drive: async (handler) => {
+          for (const response_metadata of [
+            { usage: raw, output: ['answer'] },
+            { metadata: { usage: streamed, trace: 'answer' } },
+            { output: ['answer'] },
+          ]) {
+            const message = new AIMessage({
+              content: 'answer',
+              usage_metadata,
+              response_metadata,
+            });
+            await handler.handleLLMEnd?.(
+              { generations: [[{ text: 'answer', message }]] },
+              'call'
+            );
+          }
+        },
+      });
+      const executor = createExecutor({
+        usageSink: (event) => {
+          events.push(event);
+        },
+        createChildGraph: factory,
+      });
+
+      await executor.execute({
+        description: 'Research this topic',
+        subagentType: 'researcher',
+      });
+
+      expect(events.map((event) => event.responseMetadata)).toEqual([
+        { usage: raw },
+        { metadata: { usage: streamed } },
+        undefined,
+      ]);
+      expect(events.map((event) => event.usage)).toEqual(
+        Array(3).fill(usage_metadata)
+      );
+      expect(JSON.stringify(events)).not.toContain('answer');
+    });
+
     it('emits tagged usage events with per-call ls_model_name', async () => {
       const events: SubagentUsageEvent[] = [];
       const { factory } = makeCapturingGraphFactory({

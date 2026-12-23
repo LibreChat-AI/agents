@@ -39,10 +39,11 @@ import {
   TOOL_APPROVAL_REVIEW_CONFIG_KEY,
   createToolApprovalReviewEvidence,
 } from '@/hitl/approvalReview';
-import { TOOL_BATCH_REPLAY_KEY, getToolBatchReplayState } from '../toolBatchReplay';
 import {
-  SUBAGENT_REPLAY_CONTROLLER,
-} from '@/tools/subagent/SubagentReplay';
+  TOOL_BATCH_REPLAY_KEY,
+  getToolBatchReplayState,
+} from '../toolBatchReplay';
+import { SUBAGENT_REPLAY_CONTROLLER } from '@/tools/subagent/SubagentReplay';
 import { ToolOutputReferenceRegistry } from '@/tools/toolOutputReferences';
 import { Constants, Providers as providers, GraphEvents } from '@/common';
 import { getProviderMessageProvenance } from '@/messages/provenance';
@@ -158,7 +159,11 @@ type CompiledMessagesGraph = Runnable<unknown, { messages: BaseMessage[] }> & {
 /** Factory for a minimal `agent → tools → END` graph wrapping the ToolNode. */
 function buildHITLGraph(
   toolNode: ToolNode,
-  toolCalls: Array<{ id?: string; name: string; args: Record<string, unknown> }>,
+  toolCalls: Array<{
+    id?: string;
+    name: string;
+    args: Record<string, unknown>;
+  }>,
   checkpointer = new MemorySaver()
 ): CompiledMessagesGraph {
   const toolCallIds = new Set(toolCalls.map((call) => call.id));
@@ -252,18 +257,15 @@ async function resumeGraph<TResume>(
   } else {
     checkpointConfig = (await graph.getState?.(config))?.config ?? config;
   }
-  return graph.invoke(
-    resumeFromInterrupt(interrupted, resume),
-    {
-      ...checkpointConfig,
-      configurable: {
-        ...checkpointConfig.configurable,
-        [TOOL_BATCH_REPLAY_KEY]: isInterrupted<unknown>(interrupted)
-          ? getToolBatchReplayState(interrupted.__interrupt__[0]?.value)
-          : undefined,
-      },
-    }
-  );
+  return graph.invoke(resumeFromInterrupt(interrupted, resume), {
+    ...checkpointConfig,
+    configurable: {
+      ...checkpointConfig.configurable,
+      [TOOL_BATCH_REPLAY_KEY]: isInterrupted<unknown>(interrupted)
+        ? getToolBatchReplayState(interrupted.__interrupt__[0]?.value)
+        : undefined,
+    },
+  });
 }
 
 describe('ToolNode HITL — `ask` decision raises interrupt() when humanInTheLoop is enabled', () => {
@@ -552,6 +554,92 @@ describe('ToolNode HITL — `ask` decision raises interrupt() when humanInTheLoo
     expect(capturedRequests[0].args).toEqual({ command: 'patched' });
   });
 
+  it.each([
+    { path: 'event-driven', direct: false },
+    { path: 'direct', direct: true },
+  ])('applies the policy hooks to edited input ($path)', async ({ direct }) => {
+    const executed: unknown[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data) => {
+        if (event !== 'on_tool_execute') {
+          return;
+        }
+        const request = data as t.ToolExecuteBatchRequest;
+        request.resolve(
+          request.toolCalls.map(({ id, args }) => {
+            executed.push(args);
+            return { toolCallId: id, content: 'ran', status: 'success' };
+          })
+        );
+      });
+    const hookRegistry = new HookRegistry();
+    hookRegistry.register('PreToolUse', {
+      hooks: [
+        async ({ toolInput }): Promise<PreToolUseHookOutput> => {
+          const { command } = toolInput as { command: string };
+          if (command === 'in place') {
+            toolInput.command = '{{tool9turn9}}';
+            return {};
+          }
+          return command.startsWith('denied')
+            ? { decision: 'deny', reason: 'not permitted' }
+            : {
+              decision: 'ask',
+              updatedInput: {
+                command: command.trim().replace('unknown', '{{tool9turn9}}'),
+              },
+            };
+        },
+      ],
+    });
+    const resumeWithEdit = async (command: string): Promise<ToolMessage> => {
+      const node = new ToolNode({
+        tools: [
+          tool(
+            async (args) => {
+              executed.push(args);
+              return 'ran';
+            },
+            { name: 'echo', schema: z.object({ command: z.string() }) }
+          ),
+        ],
+        eventDrivenMode: true,
+        toolOutputReferences: { enabled: true },
+        ...(direct && { directToolNames: new Set(['echo']) }),
+        agentId: 'agent-x',
+        toolCallStepIds: new Map([['call_1', 'step_call_1']]),
+        hookRegistry,
+        humanInTheLoop: { enabled: true },
+      });
+      const graph = buildHITLGraph(node, [
+        { id: 'call_1', name: 'echo', args: { command: 'original' } },
+      ]);
+      const config = { configurable: { thread_id: `edited-${command}` } };
+      const interrupted = await graph.invoke({ messages: [] }, config);
+      const resumed = (await resumeGraph(
+        graph,
+        interrupted,
+        [{ type: 'edit', updatedInput: { command } }],
+        config
+      )) as { messages: BaseMessage[] };
+      return resumed.messages.at(-1) as ToolMessage;
+    };
+
+    const denied = await resumeWithEdit('denied command');
+    expect(denied.status).toBe('error');
+    expect(denied.content).toContain('not permitted');
+
+    for (const command of ['unknown', 'in place']) {
+      const unresolved = await resumeWithEdit(command);
+      expect(unresolved.content).toContain('Unknown tool output references');
+    }
+
+    const allowed = await resumeWithEdit(' patched ');
+    expect(allowed.content).toBe('ran');
+    expect(executed).toEqual([{ command: 'patched' }]);
+  });
+
   it('resume with respond emits the user-supplied text as a successful ToolMessage and skips host execution', async () => {
     const dispatchSpy = jest
       .spyOn(events, 'safeDispatchCustomEvent')
@@ -686,7 +774,11 @@ describe('ToolNode HITL — background deny policy', () => {
       agentId: 'agent-x',
       toolCallStepIds: new Map([['call_write', 'step_write']]),
       hookRegistry: makeHookRegistry('ask', 'write requires approval'),
-      humanInTheLoop: { enabled: false, backgroundPausePolicy: 'deny', backgroundDeny: true },
+      humanInTheLoop: {
+        enabled: false,
+        backgroundPausePolicy: 'deny',
+        backgroundDeny: true,
+      },
     });
     const graph = buildHITLGraph(node, [
       { id: 'call_write', name: 'write_file', args: { command: 'write' } },
@@ -724,7 +816,11 @@ describe('ToolNode HITL — background deny policy', () => {
       tools: [writeTool],
       toolMap: new Map([['write_file', writeTool]]),
       hookRegistry: makeHookRegistry('ask'),
-      humanInTheLoop: { enabled: false, backgroundPausePolicy: 'deny', backgroundDeny: true },
+      humanInTheLoop: {
+        enabled: false,
+        backgroundPausePolicy: 'deny',
+        backgroundDeny: true,
+      },
     });
     const graph = buildHITLGraph(node, [
       { id: 'call_write', name: 'write_file', args: { command: 'write' } },
@@ -755,7 +851,9 @@ describe('ToolNode HITL — background deny policy', () => {
     hooks.register('PreToolUse', {
       internal: true,
       hooks: [
-        async () => { throw new Error('approval service unavailable'); },
+        async () => {
+          throw new Error('approval service unavailable');
+        },
         async () => ({ decision: 'allow' }),
       ],
     });
@@ -764,22 +862,37 @@ describe('ToolNode HITL — background deny policy', () => {
       eventDrivenMode: true,
       agentId: 'background',
       hookRegistry: hooks,
-      humanInTheLoop: { enabled: false, backgroundPausePolicy: 'deny', backgroundDeny: true },
+      humanInTheLoop: {
+        enabled: false,
+        backgroundPausePolicy: 'deny',
+        backgroundDeny: true,
+      },
     });
     const graph = buildHITLGraph(node, [
-      { id: 'call_unavailable', name: 'write_file', args: { command: 'write' } },
+      {
+        id: 'call_unavailable',
+        name: 'write_file',
+        args: { command: 'write' },
+      },
     ]);
 
-    const result = (await graph.invoke({ messages: [] }, {
-      configurable: { thread_id: 'background-hook-failure-event' },
-    })) as { messages: BaseMessage[] };
+    const result = (await graph.invoke(
+      { messages: [] },
+      {
+        configurable: { thread_id: 'background-hook-failure-event' },
+      }
+    )) as { messages: BaseMessage[] };
     const toolMessages = result.messages.filter(
       (message): message is ToolMessage => message instanceof ToolMessage
     );
     expect(toolMessages).toHaveLength(1);
     expect(toolMessages[0].status).toBe('error');
-    expect(toolMessages[0].content).toContain('Approval policy could not be evaluated');
-    expect(dispatch.mock.calls.filter(([event]) => event === 'on_tool_execute')).toHaveLength(0);
+    expect(toolMessages[0].content).toContain(
+      'Approval policy could not be evaluated'
+    );
+    expect(
+      dispatch.mock.calls.filter(([event]) => event === 'on_tool_execute')
+    ).toHaveLength(0);
   });
 
   it('blocks direct tools if an approval hook fails', async () => {
@@ -793,7 +906,9 @@ describe('ToolNode HITL — background deny policy', () => {
     hooks.register('PreToolUse', {
       internal: true,
       hooks: [
-        async () => { throw new Error('approval service unavailable'); },
+        async () => {
+          throw new Error('approval service unavailable');
+        },
         async () => ({ decision: 'allow' }),
       ],
     });
@@ -801,21 +916,109 @@ describe('ToolNode HITL — background deny policy', () => {
       tools: [writeTool],
       toolMap: new Map([['write_file', writeTool]]),
       hookRegistry: hooks,
-      humanInTheLoop: { enabled: false, backgroundPausePolicy: 'deny', backgroundDeny: true },
+      humanInTheLoop: {
+        enabled: false,
+        backgroundPausePolicy: 'deny',
+        backgroundDeny: true,
+      },
     });
     const graph = buildHITLGraph(node, [
-      { id: 'call_unavailable', name: 'write_file', args: { command: 'write' } },
+      {
+        id: 'call_unavailable',
+        name: 'write_file',
+        args: { command: 'write' },
+      },
     ]);
 
-    const result = (await graph.invoke({ messages: [] }, {
-      configurable: { thread_id: 'background-hook-failure-direct' },
-    })) as { messages: BaseMessage[] };
+    const result = (await graph.invoke(
+      { messages: [] },
+      {
+        configurable: { thread_id: 'background-hook-failure-direct' },
+      }
+    )) as { messages: BaseMessage[] };
     const toolMessages = result.messages.filter(
       (message): message is ToolMessage => message instanceof ToolMessage
     );
     expect(toolMessages).toHaveLength(1);
     expect(toolMessages[0].status).toBe('error');
-    expect(toolMessages[0].content).toContain('Approval policy could not be evaluated');
+    expect(toolMessages[0].content).toContain(
+      'Approval policy could not be evaluated'
+    );
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe('ToolNode HITL — foreground hook failure fails closed', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const failingHooks = (): HookRegistry => {
+    const hooks = new HookRegistry();
+    hooks.register('PreToolUse', {
+      internal: true,
+      hooks: [
+        async () => {
+          throw new Error('classifier down');
+        },
+        async () => ({ decision: 'allow' }),
+      ],
+    });
+    return hooks;
+  };
+
+  it('asks for approval instead of dispatching an event tool', async () => {
+    mockEventDispatch([]);
+    const dispatch = jest.spyOn(events, 'safeDispatchCustomEvent');
+    const node = new ToolNode({
+      tools: [createSchemaStub('write_file')],
+      eventDrivenMode: true,
+      agentId: 'agent-x',
+      hookRegistry: failingHooks(),
+      humanInTheLoop: { enabled: true },
+    });
+    const graph = buildHITLGraph(node, [
+      { id: 'call_failed', name: 'write_file', args: { command: 'write' } },
+    ]);
+
+    const result = await graph.invoke(
+      { messages: [] },
+      {
+        configurable: { thread_id: 'foreground-hook-failure-event' },
+      }
+    );
+
+    expect(isInterrupted<t.HumanInterruptPayload>(result)).toBe(true);
+    expect(
+      dispatch.mock.calls.filter(([event]) => event === 'on_tool_execute')
+    ).toHaveLength(0);
+  });
+
+  it('asks for approval instead of running a direct tool', async () => {
+    const execute = jest.fn(async () => 'should not run');
+    const writeTool = tool(execute, {
+      name: 'write_file',
+      description: 'Writes files',
+      schema: z.object({ command: z.string() }),
+    });
+    const node = new ToolNode({
+      tools: [writeTool],
+      toolMap: new Map([['write_file', writeTool]]),
+      hookRegistry: failingHooks(),
+      humanInTheLoop: { enabled: true },
+    });
+    const graph = buildHITLGraph(node, [
+      { id: 'call_failed', name: 'write_file', args: { command: 'write' } },
+    ]);
+
+    const result = await graph.invoke(
+      { messages: [] },
+      {
+        configurable: { thread_id: 'foreground-hook-failure-direct' },
+      }
+    );
+
+    expect(isInterrupted<t.HumanInterruptPayload>(result)).toBe(true);
     expect(execute).not.toHaveBeenCalled();
   });
 });
@@ -1366,10 +1569,14 @@ describe('Run integration — HITL fallback checkpointer + resume', () => {
       Pick<ReturnType<StateGraph<t.IState>['compile']>, 'getState'>;
     jest.spyOn(workflow, 'getState').mockImplementation(getState);
     const boundary = new Error('Resume dispatch boundary reached');
-    const streamSpy = jest.spyOn(workflow, 'streamEvents').mockImplementation(() => {
-      expect(registry.getMatchers('PreToolUse', run.id)).toEqual([persistedMatcher]);
-      throw boundary;
-    });
+    const streamSpy = jest
+      .spyOn(workflow, 'streamEvents')
+      .mockImplementation(() => {
+        expect(registry.getMatchers('PreToolUse', run.id)).toEqual([
+          persistedMatcher,
+        ]);
+        throw boundary;
+      });
     const processStream = run.processStream.bind(run);
     jest.spyOn(run, 'processStream').mockImplementation((...args) => {
       expect(run.getInterrupt()).toMatchObject({
@@ -1392,7 +1599,8 @@ describe('Run integration — HITL fallback checkpointer + resume', () => {
 
     expect(getState).toHaveBeenCalledWith(callerConfig, { subgraphs: true });
     const command = streamSpy.mock.calls[0]?.[0];
-    if (!(command instanceof Command)) throw new Error('Missing resume Command');
+    if (!(command instanceof Command))
+      throw new Error('Missing resume Command');
     expect(command.resume).toEqual({ 'persisted-interrupt': decision });
     expect(streamSpy.mock.calls[0]?.[1].configurable).toMatchObject({
       thread_id: 'durable-thread',
@@ -3622,25 +3830,58 @@ describe('Codex review fixes', () => {
   });
 
   it('waits for a started sibling before checkpointing an approval pause', async () => {
-    let release: () => void = () => { throw new Error('not initialized'); };
-    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    let release: () => void = () => {
+      throw new Error('not initialized');
+    };
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     let executions = 0;
-    const slow = tool(async () => {
-      await barrier;
-      executions += 1;
-      return 'completed';
-    }, { name: 'slow', description: 'controlled side effect', schema: z.object({}) });
-    const ask = tool(async () => 'approved', { name: 'ask', description: 'approval', schema: z.object({}) });
+    const slow = tool(
+      async () => {
+        await barrier;
+        executions += 1;
+        return 'completed';
+      },
+      {
+        name: 'slow',
+        description: 'controlled side effect',
+        schema: z.object({}),
+      }
+    );
+    const ask = tool(async () => 'approved', {
+      name: 'ask',
+      description: 'approval',
+      schema: z.object({}),
+    });
     const registry = new HookRegistry();
-    registry.register('PreToolUse', { hooks: [async (input) => ({ decision: input.toolName === 'ask' ? 'ask' : 'allow' })] });
-    const node = new ToolNode({ tools: [ask, slow], directToolNames: new Set(['ask', 'slow']),
-      hookRegistry: registry, humanInTheLoop: { enabled: true } });
+    registry.register('PreToolUse', {
+      hooks: [
+        async (input) => ({
+          decision: input.toolName === 'ask' ? 'ask' : 'allow',
+        }),
+      ],
+    });
+    const node = new ToolNode({
+      tools: [ask, slow],
+      directToolNames: new Set(['ask', 'slow']),
+      hookRegistry: registry,
+      humanInTheLoop: { enabled: true },
+    });
     const graph = buildHITLGraph(node, [
-      { id: 'ask_call', name: 'ask', args: {} }, { id: 'slow_call', name: 'slow', args: {} },
+      { id: 'ask_call', name: 'ask', args: {} },
+      { id: 'slow_call', name: 'slow', args: {} },
     ]);
     let paused = false;
-    const pending = graph.invoke({ messages: [] }, { configurable: { thread_id: 'settle-before-pause' } })
-      .then((result) => { paused = true; return result; });
+    const pending = graph
+      .invoke(
+        { messages: [] },
+        { configurable: { thread_id: 'settle-before-pause' } }
+      )
+      .then((result) => {
+        paused = true;
+        return result;
+      });
     await flushAsyncWork();
     expect(paused).toBe(false);
     expect(executions).toBe(0);
@@ -3656,155 +3897,212 @@ describe('Codex review fixes', () => {
   });
 
   it.each([
-    { fresh: false, mutate: false, append: false }, { fresh: true, mutate: false, append: false }, { fresh: true, mutate: true, append: false },
+    { fresh: false, mutate: false, append: false },
+    { fresh: true, mutate: false, append: false },
+    { fresh: true, mutate: true, append: false },
     { fresh: true, mutate: false, append: true },
-  ])('reuses a settled direct sibling when a later event tool interrupts (fresh=$fresh, mutate=$mutate, append=$append)', async ({ fresh, mutate, append }) => {
-    let directExecutions = 0;
-    const completedCallIds: string[] = [];
-    const dispatchedEventNames: string[] = [];
-    const directTool = tool(
-      async (): Promise<string> => {
-        directExecutions += 1;
-        return 'direct-result';
-      },
-      {
-        name: 'local_direct',
-        description: 'local direct test tool',
-        schema: z.object({ command: z.string() }),
-      }
-    ) as unknown as StructuredToolInterface;
-    jest
-      .spyOn(events, 'safeDispatchCustomEvent')
-      .mockImplementation(async (event, data) => {
-        if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
-          const completed = data as {
-            result?: { tool_call?: { id?: string } };
-          };
-          const id = completed.result?.tool_call?.id;
-          if (id != null) {
-            completedCallIds.push(id);
-          }
-          return;
-        }
-        if (event !== 'on_tool_execute') {
-          return;
-        }
-        const request = data as {
-          toolCalls: t.ToolCallRequest[];
-          resolve: (results: t.ToolExecuteResult[]) => void;
-        };
-        dispatchedEventNames.push(
-          ...request.toolCalls.map((call) => call.name)
-        );
-        request.resolve(
-          request.toolCalls.map((call) => ({
-            toolCallId: call.id,
-            content: 'event-result',
-            status: 'success' as const,
-          }))
-        );
-      });
-    const registry = new HookRegistry();
-    registry.register('PreToolUse', {
-      hooks: [
-        async (input): Promise<PreToolUseHookOutput> =>
-          input.toolName === 'remote_event'
-            ? { decision: 'ask', reason: 'review event tool' }
-            : { decision: 'allow' },
-      ],
-    });
-    const createNode = () => new ToolNode({
-      tools: [directTool, createSchemaStub('remote_event')],
-      toolMap: new Map([
-        ['local_direct', directTool],
-        ['remote_event', createSchemaStub('remote_event')],
-      ]),
-      eventDrivenMode: true,
-      directToolNames: new Set(['local_direct']),
-      agentId: 'a',
-      toolCallStepIds: new Map([
-        ['call_direct', 'step_direct'],
-        ['call_event', 'step_event'],
-      ]),
-      hookRegistry: registry,
-      humanInTheLoop: { enabled: true },
-    });
-    const checkpointer = new MemorySaver();
-    const calls = [
-      {
-        id: 'call_direct',
-        name: 'local_direct',
-        args: { command: 'local' },
-      },
-      {
-        id: 'call_event',
-        name: 'remote_event',
-        args: { command: 'remote' },
-      },
-    ];
-    const graph = buildHITLGraph(createNode(), calls, checkpointer);
-    const config = { configurable: { thread_id: 'mixed-direct-event-replay' } };
-
-    const interrupted = await graph.invoke({ messages: [] }, config);
-    expect(directExecutions).toBe(1);
-    expect(completedCallIds.filter((id) => id === 'call_direct')).toHaveLength(
-      1
-    );
-
-    let resumed: { messages: BaseMessage[] };
-    if (fresh) {
-      const restoredGraph = buildHITLGraph(createNode(), calls, checkpointer);
-      const { Run } = await import('@/run');
-      const restoredRun = await Run.create<t.IState>({
-        runId: 'a-different-process-run-id',
-        graphConfig: {
-          type: 'standard',
-          agents: [{
-            agentId: 'a', provider: providers.OPENAI,
-            clientOptions: { modelName: 'gpt-4o-mini', apiKey: 'test-key' },
-            instructions: 'noop', maxContextTokens: 8000,
-          }],
-          compileOptions: { checkpointer },
+  ])(
+    'reuses a settled direct sibling when a later event tool interrupts (fresh=$fresh, mutate=$mutate, append=$append)',
+    async ({ fresh, mutate, append }) => {
+      let directExecutions = 0;
+      const completedCallIds: string[] = [];
+      const dispatchedEventNames: string[] = [];
+      const directTool = tool(
+        async (): Promise<string> => {
+          directExecutions += 1;
+          return 'direct-result';
         },
-        humanInTheLoop: { enabled: true },
+        {
+          name: 'local_direct',
+          description: 'local direct test tool',
+          schema: z.object({ command: z.string() }),
+        }
+      ) as unknown as StructuredToolInterface;
+      jest
+        .spyOn(events, 'safeDispatchCustomEvent')
+        .mockImplementation(async (event, data) => {
+          if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+            const completed = data as {
+              result?: { tool_call?: { id?: string } };
+            };
+            const id = completed.result?.tool_call?.id;
+            if (id != null) {
+              completedCallIds.push(id);
+            }
+            return;
+          }
+          if (event !== 'on_tool_execute') {
+            return;
+          }
+          const request = data as {
+            toolCalls: t.ToolCallRequest[];
+            resolve: (results: t.ToolExecuteResult[]) => void;
+          };
+          dispatchedEventNames.push(
+            ...request.toolCalls.map((call) => call.name)
+          );
+          request.resolve(
+            request.toolCalls.map((call) => ({
+              toolCallId: call.id,
+              content: 'event-result',
+              status: 'success' as const,
+            }))
+          );
+        });
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        hooks: [
+          async (input): Promise<PreToolUseHookOutput> =>
+            input.toolName === 'remote_event'
+              ? { decision: 'ask', reason: 'review event tool' }
+              : { decision: 'allow' },
+        ],
       });
-      restoredRun.graphRunnable = restoredGraph as unknown as t.CompiledStateWorkflow;
-      if (mutate) {
-        const checkpoint = await checkpointer.getTuple(config);
-        const messages = checkpoint?.checkpoint.channel_values.messages as BaseMessage[];
-        const original = messages.find((message) => message.getType() === 'ai');
-        await expect(restoredRun.resume([{ type: 'approve' }], { ...config, version: 'v2' }, undefined, {
-          update: { messages: [new AIMessage({
-            id: original?.id, content: '', tool_calls: calls.map((call) => call.id === 'call_direct' ?
-              { ...call, args: { command: 'different operation' } } : call),
-          })] },
-        })).rejects.toThrow('Tool batch proposal changed before approval replay');
-        expect(directExecutions).toBe(1);
-        expect(dispatchedEventNames).toEqual([]);
-        return;
-      }
-      await restoredRun.resume([{ type: 'approve' }], { ...config, version: 'v2' }, undefined,
-        append ? { update: { messages: [new HumanMessage('Additional instructions during approval')] } } : undefined);
-      await restoredRun.resume([{ type: 'approve' }], { ...config, version: 'v2' });
-      const state = await restoredGraph.getState?.(config);
-      resumed = (state as { values: { messages: BaseMessage[] } }).values;
-    } else {
-      resumed = await resumeGraph(graph, interrupted, [{ type: 'approve' }], config) as { messages: BaseMessage[] };
-    }
+      const createNode = () =>
+        new ToolNode({
+          tools: [directTool, createSchemaStub('remote_event')],
+          toolMap: new Map([
+            ['local_direct', directTool],
+            ['remote_event', createSchemaStub('remote_event')],
+          ]),
+          eventDrivenMode: true,
+          directToolNames: new Set(['local_direct']),
+          agentId: 'a',
+          toolCallStepIds: new Map([
+            ['call_direct', 'step_direct'],
+            ['call_event', 'step_event'],
+          ]),
+          hookRegistry: registry,
+          humanInTheLoop: { enabled: true },
+        });
+      const checkpointer = new MemorySaver();
+      const calls = [
+        {
+          id: 'call_direct',
+          name: 'local_direct',
+          args: { command: 'local' },
+        },
+        {
+          id: 'call_event',
+          name: 'remote_event',
+          args: { command: 'remote' },
+        },
+      ];
+      const graph = buildHITLGraph(createNode(), calls, checkpointer);
+      const config = {
+        configurable: { thread_id: 'mixed-direct-event-replay' },
+      };
 
-    expect(directExecutions).toBe(1);
-    expect(completedCallIds.filter((id) => id === 'call_direct')).toHaveLength(
-      1
-    );
-    expect(dispatchedEventNames).toEqual(['remote_event']);
-    const directResult = resumed.messages.find(
-      (message): message is ToolMessage =>
-        message._getType() === 'tool' &&
-        (message as ToolMessage).tool_call_id === 'call_direct'
-    );
-    expect(directResult?.status).not.toBe('error');
-    expect(directResult?.content).toBe('direct-result');
-  });
+      const interrupted = await graph.invoke({ messages: [] }, config);
+      expect(directExecutions).toBe(1);
+      expect(
+        completedCallIds.filter((id) => id === 'call_direct')
+      ).toHaveLength(1);
+
+      let resumed: { messages: BaseMessage[] };
+      if (fresh) {
+        const restoredGraph = buildHITLGraph(createNode(), calls, checkpointer);
+        const { Run } = await import('@/run');
+        const restoredRun = await Run.create<t.IState>({
+          runId: 'a-different-process-run-id',
+          graphConfig: {
+            type: 'standard',
+            agents: [
+              {
+                agentId: 'a',
+                provider: providers.OPENAI,
+                clientOptions: { modelName: 'gpt-4o-mini', apiKey: 'test-key' },
+                instructions: 'noop',
+                maxContextTokens: 8000,
+              },
+            ],
+            compileOptions: { checkpointer },
+          },
+          humanInTheLoop: { enabled: true },
+        });
+        restoredRun.graphRunnable =
+          restoredGraph as unknown as t.CompiledStateWorkflow;
+        if (mutate) {
+          const checkpoint = await checkpointer.getTuple(config);
+          const messages = checkpoint?.checkpoint.channel_values
+            .messages as BaseMessage[];
+          const original = messages.find(
+            (message) => message.getType() === 'ai'
+          );
+          await expect(
+            restoredRun.resume(
+              [{ type: 'approve' }],
+              { ...config, version: 'v2' },
+              undefined,
+              {
+                update: {
+                  messages: [
+                    new AIMessage({
+                      id: original?.id,
+                      content: '',
+                      tool_calls: calls.map((call) =>
+                        call.id === 'call_direct'
+                          ? {
+                            ...call,
+                            args: { command: 'different operation' },
+                          }
+                          : call
+                      ),
+                    }),
+                  ],
+                },
+              }
+            )
+          ).rejects.toThrow(
+            'Tool batch proposal changed before approval replay'
+          );
+          expect(directExecutions).toBe(1);
+          expect(dispatchedEventNames).toEqual([]);
+          return;
+        }
+        await restoredRun.resume(
+          [{ type: 'approve' }],
+          { ...config, version: 'v2' },
+          undefined,
+          append
+            ? {
+              update: {
+                messages: [
+                  new HumanMessage('Additional instructions during approval'),
+                ],
+              },
+            }
+            : undefined
+        );
+        await restoredRun.resume([{ type: 'approve' }], {
+          ...config,
+          version: 'v2',
+        });
+        const state = await restoredGraph.getState?.(config);
+        resumed = (state as { values: { messages: BaseMessage[] } }).values;
+      } else {
+        resumed = (await resumeGraph(
+          graph,
+          interrupted,
+          [{ type: 'approve' }],
+          config
+        )) as { messages: BaseMessage[] };
+      }
+
+      expect(directExecutions).toBe(1);
+      expect(
+        completedCallIds.filter((id) => id === 'call_direct')
+      ).toHaveLength(1);
+      expect(dispatchedEventNames).toEqual(['remote_event']);
+      const directResult = resumed.messages.find(
+        (message): message is ToolMessage =>
+          message._getType() === 'tool' &&
+          (message as ToolMessage).tool_call_id === 'call_direct'
+      );
+      expect(directResult?.status).not.toBe('error');
+      expect(directResult?.content).toBe('direct-result');
+    }
+  );
 
   it('executes the exact resolved direct arguments that were reviewed', async () => {
     const executedCommands: string[] = [];
@@ -4306,41 +4604,60 @@ describe('Codex review fixes', () => {
   );
 
   it.each([
-    { direct: true, changedOwner: false, replaceIds: false }, { direct: false, changedOwner: false, replaceIds: false },
-    { direct: true, changedOwner: true, replaceIds: false }, { direct: false, changedOwner: true, replaceIds: false },
-    { direct: true, changedOwner: true, replaceIds: true }, { direct: false, changedOwner: true, replaceIds: true },
+    { direct: true, changedOwner: false, replaceIds: false },
+    { direct: false, changedOwner: false, replaceIds: false },
+    { direct: true, changedOwner: true, replaceIds: false },
+    { direct: false, changedOwner: true, replaceIds: false },
+    { direct: true, changedOwner: true, replaceIds: true },
+    { direct: false, changedOwner: true, replaceIds: true },
   ])(
     'restores a rewritten approval with fresh instances (direct=$direct, changedOwner=$changedOwner, replaceIds=$replaceIds)',
     async ({ direct, changedOwner, replaceIds }) => {
       const checkpointer = new MemorySaver();
       const executed: string[] = [];
-      const echo = tool(async ({ command }) => {
-        executed.push(command);
-        return command;
-      }, {
-        name: 'echo',
-        description: 'echo a reviewed command',
-        schema: z.object({ command: z.string() }),
-      });
+      const echo = tool(
+        async ({ command }) => {
+          executed.push(command);
+          return command;
+        },
+        {
+          name: 'echo',
+          description: 'echo a reviewed command',
+          schema: z.object({ command: z.string() }),
+        }
+      );
       if (!direct) {
-        jest.spyOn(events, 'safeDispatchCustomEvent').mockImplementation(async (event, data) => {
-          if (event !== 'on_tool_execute') {
-            return;
-          }
-          const request = data as {
-            toolCalls: t.ToolCallRequest[];
-            resolve: (results: t.ToolExecuteResult[]) => void;
-          };
-          request.resolve(request.toolCalls.map((call) => {
-            const command = String(call.args.command);
-            executed.push(command);
-            return { toolCallId: call.id, content: command, status: 'success' };
-          }));
-        });
+        jest
+          .spyOn(events, 'safeDispatchCustomEvent')
+          .mockImplementation(async (event, data) => {
+            if (event !== 'on_tool_execute') {
+              return;
+            }
+            const request = data as {
+              toolCalls: t.ToolCallRequest[];
+              resolve: (results: t.ToolExecuteResult[]) => void;
+            };
+            request.resolve(
+              request.toolCalls.map((call) => {
+                const command = String(call.args.command);
+                executed.push(command);
+                return {
+                  toolCallId: call.id,
+                  content: command,
+                  status: 'success',
+                };
+              })
+            );
+          });
       }
       const registry = new HookRegistry();
       registry.register('PreToolUse', {
-        hooks: [async () => ({ decision: 'ask', updatedInput: { command: 'reviewed' } })],
+        hooks: [
+          async () => ({
+            decision: 'ask',
+            updatedInput: { command: 'reviewed' },
+          }),
+        ],
       });
       const { Run } = await import('@/run');
       const create = async (hooks?: HookRegistry, agentId = 'a') => {
@@ -4357,38 +4674,74 @@ describe('Codex review fixes', () => {
           runId: `fresh-approval-${direct}`,
           graphConfig: {
             type: 'standard',
-            agents: [{
-              agentId: 'a', provider: providers.OPENAI,
-              clientOptions: { modelName: 'gpt-4o-mini', apiKey: 'test-key' },
-              instructions: 'noop', maxContextTokens: 8000,
-            }],
+            agents: [
+              {
+                agentId: 'a',
+                provider: providers.OPENAI,
+                clientOptions: { modelName: 'gpt-4o-mini', apiKey: 'test-key' },
+                instructions: 'noop',
+                maxContextTokens: 8000,
+              },
+            ],
             compileOptions: { checkpointer },
           },
           hooks,
           humanInTheLoop: { enabled: true },
         });
-        run.graphRunnable = buildHITLGraph(node, [
-          { id: 'call_1', name: 'echo', args: { command: 'original' } },
-        ], checkpointer) as unknown as t.CompiledStateWorkflow;
+        run.graphRunnable = buildHITLGraph(
+          node,
+          [{ id: 'call_1', name: 'echo', args: { command: 'original' } }],
+          checkpointer
+        ) as unknown as t.CompiledStateWorkflow;
         return run;
       };
-      const config = { configurable: { thread_id: `fresh-approval-${direct}` }, version: 'v2' as const };
+      const config = {
+        configurable: { thread_id: `fresh-approval-${direct}` },
+        version: 'v2' as const,
+      };
       const original = await create(registry);
       await original.processStream({ messages: [] }, config);
       expect(original.getInterrupt()?.payload).toMatchObject({
         action_requests: [{ arguments: { command: 'reviewed' } }],
       });
       expect(executed).toEqual([]);
-      const restored = await create(undefined, changedOwner ? 'different-agent' : 'a');
+      const restored = await create(
+        undefined,
+        changedOwner ? 'different-agent' : 'a'
+      );
       if (changedOwner) {
         const tuple = await checkpointer.getTuple(config);
-        const messages = tuple?.checkpoint.channel_values.messages as BaseMessage[];
-        const assistant = messages.find((message) => message.getType() === 'ai');
-        await expect(restored.resume([{ type: 'reject' }], config, undefined, replaceIds ? {
-          update: { messages: [new AIMessage({ id: assistant?.id, content: '', tool_calls: [
-            { id: 'replacement', name: 'echo', args: { command: 'unreviewed' } },
-          ] })] },
-        } : undefined)).rejects.toThrow('Tool approval execution owner changed');
+        const messages = tuple?.checkpoint.channel_values
+          .messages as BaseMessage[];
+        const assistant = messages.find(
+          (message) => message.getType() === 'ai'
+        );
+        await expect(
+          restored.resume(
+            [{ type: 'reject' }],
+            config,
+            undefined,
+            replaceIds
+              ? {
+                update: {
+                  messages: [
+                    new AIMessage({
+                      id: assistant?.id,
+                      content: '',
+                      tool_calls: [
+                        {
+                          id: 'replacement',
+                          name: 'echo',
+                          args: { command: 'unreviewed' },
+                        },
+                      ],
+                    }),
+                  ],
+                },
+              }
+              : undefined
+          )
+        ).rejects.toThrow('Tool approval execution owner changed');
         expect(executed).toEqual([]);
         return;
       }
@@ -4397,47 +4750,93 @@ describe('Codex review fixes', () => {
     }
   );
 
-  it.each([false, true])('preserves ID-less successes beside a rejected approval (mixed=%s)', async (mixed) => {
-    let executions = 0;
-    const work = tool(async () => { executions += 1; return `completed-${executions}`; }, {
-      name: 'work', description: 'work', schema: z.object({}),
-    });
-    const ask = tool(async () => 'approved', { name: 'ask', description: 'ask', schema: z.object({}) });
-    const checkpointer = new MemorySaver();
-    const registry = new HookRegistry();
-    registry.register('PreToolUse', { hooks: [async (input) => ({ decision: input.toolName === 'ask' ? 'ask' : 'allow' })] });
-    const { Run } = await import('@/run');
-    const makeRun = async (hooks?: HookRegistry) => {
-      const run = await Run.create<t.IState>({
-        runId: `idless-${mixed}`,
-        graphConfig: { type: 'standard', agents: [{
-          agentId: 'a', provider: providers.OPENAI,
-          clientOptions: { modelName: 'gpt-4o-mini', apiKey: 'test-key' },
-          instructions: 'noop', maxContextTokens: 8000,
-        }], compileOptions: { checkpointer } },
-        humanInTheLoop: { enabled: true }, hooks,
+  it.each([false, true])(
+    'preserves ID-less successes beside a rejected approval (mixed=%s)',
+    async (mixed) => {
+      let executions = 0;
+      const work = tool(
+        async () => {
+          executions += 1;
+          return `completed-${executions}`;
+        },
+        {
+          name: 'work',
+          description: 'work',
+          schema: z.object({}),
+        }
+      );
+      const ask = tool(async () => 'approved', {
+        name: 'ask',
+        description: 'ask',
+        schema: z.object({}),
       });
-      const graph = buildHITLGraph(new ToolNode({
-        tools: [work, ask], agentId: 'a', eventDrivenMode: mixed,
-        directToolNames: new Set(['work']), hookRegistry: hooks,
-        toolCallStepIds: new Map([['ask', 'ask-step']]),
-        humanInTheLoop: { enabled: true },
-      }), [{ name: 'work', args: {} }, { name: 'work', args: {} }, { id: 'ask', name: 'ask', args: {} }], checkpointer);
-      run.graphRunnable = graph as unknown as t.CompiledStateWorkflow;
-      return { run, graph };
-    };
-    const config = { configurable: { thread_id: `idless-${mixed}` }, version: 'v2' as const };
-    const original = await makeRun(registry);
-    await original.run.processStream({ messages: [] }, config);
-    expect(original.run.getInterrupt()?.payload).toMatchObject({ type: 'tool_approval' });
-    expect(executions).toBe(2);
-    const fresh = await makeRun();
-    await fresh.run.resume([{ type: 'reject' }], config);
-    const result = await fresh.graph.getState?.(config);
-    expect(executions).toBe(2);
-    expect(JSON.stringify(result)).toContain('completed-1');
-    expect(JSON.stringify(result)).toContain('completed-2');
-  });
+      const checkpointer = new MemorySaver();
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        hooks: [
+          async (input) => ({
+            decision: input.toolName === 'ask' ? 'ask' : 'allow',
+          }),
+        ],
+      });
+      const { Run } = await import('@/run');
+      const makeRun = async (hooks?: HookRegistry) => {
+        const run = await Run.create<t.IState>({
+          runId: `idless-${mixed}`,
+          graphConfig: {
+            type: 'standard',
+            agents: [
+              {
+                agentId: 'a',
+                provider: providers.OPENAI,
+                clientOptions: { modelName: 'gpt-4o-mini', apiKey: 'test-key' },
+                instructions: 'noop',
+                maxContextTokens: 8000,
+              },
+            ],
+            compileOptions: { checkpointer },
+          },
+          humanInTheLoop: { enabled: true },
+          hooks,
+        });
+        const graph = buildHITLGraph(
+          new ToolNode({
+            tools: [work, ask],
+            agentId: 'a',
+            eventDrivenMode: mixed,
+            directToolNames: new Set(['work']),
+            hookRegistry: hooks,
+            toolCallStepIds: new Map([['ask', 'ask-step']]),
+            humanInTheLoop: { enabled: true },
+          }),
+          [
+            { name: 'work', args: {} },
+            { name: 'work', args: {} },
+            { id: 'ask', name: 'ask', args: {} },
+          ],
+          checkpointer
+        );
+        run.graphRunnable = graph as unknown as t.CompiledStateWorkflow;
+        return { run, graph };
+      };
+      const config = {
+        configurable: { thread_id: `idless-${mixed}` },
+        version: 'v2' as const,
+      };
+      const original = await makeRun(registry);
+      await original.run.processStream({ messages: [] }, config);
+      expect(original.run.getInterrupt()?.payload).toMatchObject({
+        type: 'tool_approval',
+      });
+      expect(executions).toBe(2);
+      const fresh = await makeRun();
+      await fresh.run.resume([{ type: 'reject' }], config);
+      const result = await fresh.graph.getState?.(config);
+      expect(executions).toBe(2);
+      expect(JSON.stringify(result)).toContain('completed-1');
+      expect(JSON.stringify(result)).toContain('completed-2');
+    }
+  );
 
   it('forwards child review evidence without blocking an unrelated parent sibling', async () => {
     const receivedConfigurables: Array<Record<string, unknown> | undefined> =
@@ -4461,10 +4860,17 @@ describe('Codex review fixes', () => {
       persistSettledOutput: async () => undefined,
     };
     let siblingExecutions = 0;
-    const sibling = tool(async () => {
-      siblingExecutions += 1;
-      return 'parent result';
-    }, { name: 'parent_sibling', description: 'parent sibling', schema: z.object({}) });
+    const sibling = tool(
+      async () => {
+        siblingExecutions += 1;
+        return 'parent result';
+      },
+      {
+        name: 'parent_sibling',
+        description: 'parent sibling',
+        schema: z.object({}),
+      }
+    );
     const node = new ToolNode({
       tools: [subagentTool, sibling],
       directToolNames: new Set([Constants.SUBAGENT, 'parent_sibling']),
@@ -4509,6 +4915,87 @@ describe('Codex review fixes', () => {
 
     expect(receivedConfigurables).toHaveLength(1);
     expect(siblingExecutions).toBe(1);
+    expect(receivedConfigurables[0]?.[TOOL_APPROVAL_REVIEW_CONFIG_KEY]).toBe(
+      reviewEvidence
+    );
+  });
+
+  it('allows child approval replay when a deferred subagent is invoked through call_tool', async () => {
+    const receivedConfigurables: Array<Record<string, unknown> | undefined> =
+      [];
+    const subagentTool = tool(
+      async (_input, config): Promise<string> => {
+        receivedConfigurables.push(config.configurable);
+        return 'dispatched child result';
+      },
+      {
+        name: Constants.SUBAGENT,
+        description: 'execute a child agent',
+        schema: z.object({
+          description: z.string(),
+          subagent_type: z.string(),
+        }),
+      }
+    ) as unknown as StructuredToolInterface & ReplayableSubagentTool;
+    subagentTool[SUBAGENT_REPLAY_CONTROLLER] = {
+      getSettledOutput: async () => undefined,
+      persistSettledOutput: async () => undefined,
+    };
+    const node = new ToolNode({
+      tools: [subagentTool],
+      toolDefinitions: new Map([
+        [Constants.SUBAGENT, { name: Constants.SUBAGENT, defer_loading: true }],
+      ]),
+      toolDispatch: true,
+      directToolNames: new Set([Constants.SUBAGENT]),
+      interruptingToolNames: new Set([Constants.SUBAGENT]),
+    });
+    const graph = buildHITLGraph(node, [
+      {
+        id: 'parent_disp_call',
+        name: 'call_tool',
+        args: {
+          name: Constants.SUBAGENT,
+          arguments: JSON.stringify({
+            description: 'inspect logs',
+            subagent_type: 'researcher',
+          }),
+        },
+      },
+    ]);
+    const reviewEvidence = createToolApprovalReviewEvidence(
+      'interrupt_disp_1',
+      {
+        type: 'tool_approval',
+        action_requests: [
+          {
+            tool_call_id: 'child_disp_call',
+            name: 'bash',
+            arguments: { command: 'git status' },
+          },
+        ],
+        review_configs: [
+          {
+            tool_call_id: 'child_disp_call',
+            action_name: 'bash',
+            allowed_decisions: ['approve', 'reject'],
+          },
+        ],
+      }
+    );
+    expect(reviewEvidence).toBeDefined();
+
+    await graph.invoke(
+      { messages: [] },
+      {
+        configurable: {
+          thread_id: 'nested-dispatched-review-evidence',
+          [TOOL_APPROVAL_REVIEW_CONFIG_KEY]: reviewEvidence,
+        },
+      }
+    );
+
+    expect(receivedConfigurables).toHaveLength(1);
     expect(receivedConfigurables[0]?.[TOOL_APPROVAL_REVIEW_CONFIG_KEY]).toBe(
       reviewEvidence
     );

@@ -2,7 +2,7 @@
 import type { ToolCall, ToolCallChunk } from '@langchain/core/messages/tool';
 import type { ChatOpenAIReasoningSummary } from '@langchain/openai';
 import type { AIMessageChunk } from '@langchain/core/messages';
-import type { AgentContext } from '@/agents/AgentContext';
+import type { AgentContext, InlineTextState } from '@/agents/AgentContext';
 import type { RunBreakerScope } from '@/llm/streamLimits';
 import type { StandardGraph } from '@/graphs';
 import type * as t from '@/types';
@@ -14,6 +14,7 @@ import {
   enforceStreamDeltaEventLimit,
   requiresStreamLimitAccounting,
   StreamLimitExceededError,
+  STREAM_LIMIT_ATTEMPT_KEY,
   STREAM_LIMIT_EPOCH_KEY,
   resolveGenerationKey,
 } from '@/llm/streamLimits';
@@ -61,12 +62,14 @@ import {
 } from '@/utils/events';
 import { resolveToolOutcome, outcomeFieldsFromResult } from '@/tools/intentArg';
 import { snapshotValidatedModelChunk } from '@/graphs/acceptedModelResponse';
+import { resolveEffectiveToolDefinition } from '@/tools/CallerCapabilities';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { TOOL_OUTPUT_REF_PATTERN } from '@/tools/toolOutputReferences';
 import { getGoogleGroundingMetadata } from '@/tools/search/google';
 import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { responsesSummaryText } from '@/messages/reasoningTypes';
+import { TOOL_DISPATCHER_NAME } from '@/tools/toolDispatch';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { applyTextEdits } from '@/tools/search/citations';
 import { isReasoningContentBlock } from '@/messages/core';
@@ -82,55 +85,150 @@ type ReasoningSummaryLike = {
   summary?: Array<{ text?: string }>;
 };
 
+const THINK_OPEN = '<think>';
+const THINK_CLOSE = '</think>';
+
+type InlinePiece = {
+  type: ContentTypes.TEXT | ContentTypes.THINK;
+  content: string;
+};
+
 /**
- * Parses content to extract thinking sections enclosed in <think> tags using string operations
- * @param content The content to parse
- * @returns An object with separated text and thinking content
+ * Splits streamed text at `<think>` tags; each tag stays with its reasoning.
+ * `reasoningTail` is the end of the reasoning block still open, if any, so a
+ * closing tag cut by a chunk boundary is found.
  */
-function parseThinkingContent(content: string): {
-  text: string;
-  thinking: string;
-} {
-  // If no think tags, return the original content as text
-  if (!content.includes('<think>')) {
-    return { text: content, thinking: '' };
-  }
-
-  let textResult = '';
-  const thinkingResult: string[] = [];
-  let position = 0;
-
-  while (position < content.length) {
-    const thinkStart = content.indexOf('<think>', position);
-
-    if (thinkStart === -1) {
-      // No more think tags, add the rest and break
-      textResult += content.slice(position);
-      break;
+function splitThinkTags(content: string, reasoningTail?: string): InlinePiece[] {
+  const pieces: InlinePiece[] = [];
+  let rest = content;
+  let tail = reasoningTail;
+  while (rest !== '') {
+    if (tail == null) {
+      const open = rest.indexOf(THINK_OPEN);
+      const end = open === -1 ? rest.length : open;
+      if (end > 0) {
+        pieces.push({ type: ContentTypes.TEXT, content: rest.slice(0, end) });
+      }
+      rest = rest.slice(end);
+      tail = '';
+      continue;
     }
-
-    // Add text before the think tag
-    textResult += content.slice(position, thinkStart);
-
-    const thinkEnd = content.indexOf('</think>', thinkStart);
-    if (thinkEnd === -1) {
-      // Malformed input, no closing tag
-      textResult += content.slice(thinkStart);
-      break;
-    }
-
-    // Add the thinking content
-    const thinkContent = content.slice(thinkStart + 7, thinkEnd);
-    thinkingResult.push(thinkContent);
-
-    // Move position to after the think tag
-    position = thinkEnd + 8; // 8 is the length of '</think>'
+    const close = (tail + rest).indexOf(THINK_CLOSE);
+    const end =
+      close === -1 ? rest.length : close + THINK_CLOSE.length - tail.length;
+    pieces.push({ type: ContentTypes.THINK, content: rest.slice(0, end) });
+    rest = rest.slice(end);
+    tail = undefined;
   }
+  return pieces;
+}
 
-  return {
-    text: textResult.trim(),
-    thinking: thinkingResult.join('\n').trim(),
-  };
+/** Inline `<think>` state for this model attempt; an earlier attempt's is dropped. */
+function getInlineText(
+  agentContext: AgentContext,
+  attempt: number | undefined
+): InlineTextState {
+  const current = agentContext.inlineText;
+  if (current != null && current.attempt === attempt) {
+    return current;
+  }
+  const inlineText = { attempt, started: false, held: '' };
+  agentContext.inlineText = inlineText;
+  agentContext.lastToken = undefined;
+  if (
+    agentContext.currentTokenType === ContentTypes.THINK &&
+    agentContext.tokenTypeSwitch === 'content'
+  ) {
+    agentContext.currentTokenType = ContentTypes.TEXT;
+  }
+  return inlineText;
+}
+
+/**
+ * Pieces of a text chunk ready to dispatch. A reply opening with whitespace or
+ * part of `<think>` is held until a later chunk settles it, so none are
+ * returned; if the reply ends there, the graph dispatches the final message's
+ * text instead.
+ */
+function takeInlinePieces(
+  agentContext: AgentContext,
+  inlineText: InlineTextState,
+  content: string
+): InlinePiece[] {
+  if (agentContext.currentTokenType === ContentTypes.THINK) {
+    return splitThinkTags(content, agentContext.lastToken ?? '');
+  }
+  if (inlineText.started) {
+    return splitThinkTags(content);
+  }
+  const text = inlineText.held + content;
+  const opening = text.trimStart();
+  if (opening !== THINK_OPEN && THINK_OPEN.startsWith(opening)) {
+    inlineText.held = text;
+    return [];
+  }
+  inlineText.started = true;
+  inlineText.held = '';
+  return splitThinkTags(opening.startsWith(THINK_OPEN) ? opening : text);
+}
+
+function setInlineTokenType(
+  agentContext: AgentContext,
+  { type, content }: InlinePiece
+): void {
+  if (type === ContentTypes.THINK) {
+    agentContext.currentTokenType = ContentTypes.THINK;
+    agentContext.tokenTypeSwitch = 'content';
+    agentContext.lastToken = `${agentContext.lastToken ?? ''}${content}`.slice(
+      -THINK_CLOSE.length
+    );
+    return;
+  }
+  agentContext.lastToken = undefined;
+  if (agentContext.currentTokenType !== ContentTypes.TEXT) {
+    agentContext.currentTokenType = ContentTypes.TEXT;
+    agentContext.tokenTypeSwitch = 'content';
+  }
+}
+
+async function dispatchInlinePiece({
+  graph,
+  piece,
+  metadata,
+}: {
+  graph: StandardGraph;
+  piece: InlinePiece;
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  const stepKey = graph.getStepKey(metadata);
+  const messageId = getMessageId(stepKey, graph) ?? '';
+  if (messageId) {
+    await graph.dispatchRunStep(
+      stepKey,
+      {
+        type: StepTypes.MESSAGE_CREATION,
+        message_creation: { message_id: messageId, content_type: piece.type },
+      },
+      metadata
+    );
+  }
+  const stepId = graph.getStepIdByKey(stepKey);
+  if (graph.getRunStep(stepId)?.type === StepTypes.TOOL_CALLS) {
+    return;
+  }
+  if (piece.type === ContentTypes.THINK) {
+    await graph.dispatchReasoningDelta(
+      stepId,
+      { content: [{ type: ContentTypes.THINK, think: piece.content }] },
+      metadata
+    );
+    return;
+  }
+  await graph.dispatchMessageDelta(
+    stepId,
+    { content: [{ type: ContentTypes.TEXT, text: piece.content }] },
+    metadata
+  );
 }
 
 function getNonEmptyValue(possibleValues: string[]): string | undefined {
@@ -189,6 +287,7 @@ function hasAnthropicServerToolId(toolCall: ToolCall): boolean {
 function isEagerExecutionExcludedTool(
   name: string,
   graph: StandardGraph,
+  toolDefinitions: ReadonlyMap<string, t.LCTool>,
   agentContext?: AgentContext
 ): boolean {
   if (name === '') {
@@ -201,6 +300,20 @@ function isEagerExecutionExcludedTool(
   // A protected result must be inspected before its completion is published,
   // which only the committed ToolNode path guarantees.
   if (graph.toolResultProtection?.toolNames.includes(name) === true) {
+    return true;
+  }
+  // ToolNode unwraps dispatched calls and refuses disabled tools; a prestart
+  // would run them before that happens.
+  const effectiveDef = resolveEffectiveToolDefinition(
+    toolDefinitions.get(name),
+    agentContext?.toolRegistry?.get(name)
+  );
+  const dispatch = (agentContext?.toolDispatch ?? false) !== false;
+  if (
+    (dispatch && name === TOOL_DISPATCHER_NAME) ||
+    effectiveDef?.disabled != null ||
+    (dispatch && effectiveDef?.defer_loading === true)
+  ) {
     return true;
   }
   // Run-scoped circuit breaker: once a prestart for this tool diverged from
@@ -845,20 +958,22 @@ function createEagerToolExecutionPlan(args: {
   // ToolNode execution; siblings may still eager-execute. Provider-executed
   // server tool calls (`srvtoolu_`, e.g. Anthropic web_search) already ran on
   // the provider side, so they are never dispatched to the host.
+  const toolDefinitions = new Map(
+    agentContext?.toolDefinitions?.map((def) => [def.name, def])
+  );
   const candidateToolCalls = unstartedToolCalls.filter(
     (toolCall) =>
       !hasAnthropicServerToolId(toolCall) &&
-      !isEagerExecutionExcludedTool(toolCall.name, graph, agentContext)
+      !isEagerExecutionExcludedTool(
+        toolCall.name,
+        graph,
+        toolDefinitions,
+        agentContext
+      )
   );
   if (candidateToolCalls.length === 0) {
     return [];
   }
-  const toolSchemas = new Map(
-    agentContext?.toolDefinitions?.map(({ name, parameters }) => [
-      name,
-      parameters,
-    ])
-  );
 
   // Eager execution must preserve ToolNode batch semantics exactly for every
   // unstarted call. If any candidate cannot be planned, fall back for that
@@ -897,7 +1012,7 @@ function createEagerToolExecutionPlan(args: {
       ),
     })),
     usageCount: graph.getEagerEventToolUsageCount(agentContext?.agentId),
-    getToolSchema: (toolName) => toolSchemas.get(toolName),
+    getToolSchema: (toolName) => toolDefinitions.get(toolName)?.parameters,
   });
   if (plan == null) {
     return undefined;
@@ -1532,10 +1647,17 @@ function startPreparedSubagents(
       toolCallIds: new Set(calls.map((call) => call.id!)),
     });
   }
+  const dispatchEnabled = (agentContext?.toolDispatch ?? false) !== false;
   for (const call of calls) {
+    const subagentDef = resolveEffectiveToolDefinition(
+      agentContext?.toolDefinitions?.find((def) => def.name === call.name),
+      agentContext?.toolRegistry?.get(call.name)
+    );
     if (
       call.name === Constants.SUBAGENT &&
       graph.clientDelegatedToolNames?.has(call.name) !== true &&
+      subagentDef?.disabled == null &&
+      !(dispatchEnabled && subagentDef?.defer_loading === true) &&
       typeof call.args === 'object' &&
       !Array.isArray(call.args) &&
       !hasToolOutputReference(call.args)
@@ -1577,7 +1699,8 @@ export function getChunkContent({
       responsesSummaryText in chunk &&
       typeof chunk[responsesSummaryText] === 'string' &&
       (chunk.content === '' ||
-        (Array.isArray(chunk.content) && chunk.content.every(isReasoningContentBlock)))
+        (Array.isArray(chunk.content) &&
+          chunk.content.every(isReasoningContentBlock)))
     ) {
       return chunk[responsesSummaryText];
     }
@@ -1934,7 +2057,7 @@ export class ChatModelStreamHandler implements t.EventHandler {
       graph.groundSearchCitations(metadata, grounding);
     }
 
-    const content = getChunkContent({
+    let content = getChunkContent({
       chunk,
       reasoningKey: agentContext.reasoningKey,
       provider: agentContext.provider,
@@ -1963,11 +2086,33 @@ export class ChatModelStreamHandler implements t.EventHandler {
     ) {
       return;
     }
+    const inlineText = getInlineText(
+      agentContext,
+      metadata?.[STREAM_LIMIT_ATTEMPT_KEY] as number | undefined
+    );
     this.handleReasoning(chunk, agentContext);
-    const stepKey = graph.getStepKey(metadata);
+    let stepKey = graph.getStepKey(metadata);
     let hasToolCalls = false;
     const hasToolCallChunks =
       (chunk.tool_call_chunks && chunk.tool_call_chunks.length > 0) ?? false;
+    const heldText = inlineText.held;
+    if (
+      heldText !== '' &&
+      (chunk.content == null || chunk.content.length === 0) &&
+      (hasToolCallChunks || (chunk.tool_calls?.length ?? 0) > 0)
+    ) {
+      inlineText.started = true;
+      inlineText.held = '';
+      await dispatchInlinePiece({
+        graph,
+        piece: { type: ContentTypes.TEXT, content: heldText },
+        metadata,
+      });
+      if (runScopeInvalidated()) {
+        return;
+      }
+      throwIfRunBreakerTripped();
+    }
     const hasGoogleServerSideToolContent =
       isGoogleLike(agentContext.provider) &&
       Array.isArray(content) &&
@@ -2109,7 +2254,7 @@ export class ChatModelStreamHandler implements t.EventHandler {
       startPreparedSubagents(graph, agentContext, chunk, metadata);
     }
 
-    if (isEmptyContent) {
+    if (isEmptyContent || content == null) {
       return;
     }
 
@@ -2147,6 +2292,33 @@ export class ChatModelStreamHandler implements t.EventHandler {
         }
         return;
       }
+    }
+
+    const isToolArgs =
+      chunk.tool_call_chunks?.some((tc) => tc.args === chunk.content) === true;
+    if (
+      typeof content === 'string' &&
+      content === chunk.content &&
+      !isToolArgs &&
+      (agentContext.currentTokenType === ContentTypes.TEXT ||
+        agentContext.tokenTypeSwitch === 'content')
+    ) {
+      const pieces = takeInlinePieces(agentContext, inlineText, content);
+      const last = pieces.pop();
+      if (last == null) {
+        return;
+      }
+      for (const piece of pieces) {
+        setInlineTokenType(agentContext, piece);
+        await dispatchInlinePiece({ graph, piece, metadata });
+        if (runScopeInvalidated()) {
+          return;
+        }
+        throwIfRunBreakerTripped();
+      }
+      setInlineTokenType(agentContext, last);
+      content = last.content;
+      stepKey = graph.getStepKey(metadata);
     }
 
     const message_id = getMessageId(stepKey, graph) ?? '';
@@ -2244,53 +2416,6 @@ hasToolCallChunks: ${hasToolCallChunks}
           },
           metadata
         );
-      } else if (agentContext.currentTokenType === 'think_and_text') {
-        const { text, thinking } = parseThinkingContent(content);
-        if (thinking) {
-          await graph.dispatchReasoningDelta(
-            stepId,
-            {
-              content: [
-                {
-                  type: ContentTypes.THINK,
-                  think: thinking,
-                },
-              ],
-            },
-            metadata
-          );
-        }
-        if (text) {
-          agentContext.currentTokenType = ContentTypes.TEXT;
-          agentContext.tokenTypeSwitch = 'content';
-          const newStepKey = graph.getStepKey(metadata);
-          const message_id = getMessageId(newStepKey, graph) ?? '';
-          await graph.dispatchRunStep(
-            newStepKey,
-            {
-              type: StepTypes.MESSAGE_CREATION,
-              message_creation: {
-                message_id,
-                content_type: ContentTypes.TEXT,
-              },
-            },
-            metadata
-          );
-
-          const newStepId = graph.getStepIdByKey(newStepKey);
-          await graph.dispatchMessageDelta(
-            newStepId,
-            {
-              content: [
-                {
-                  type: ContentTypes.TEXT,
-                  text: text,
-                },
-              ],
-            },
-            metadata
-          );
-        }
       } else {
         await graph.dispatchReasoningDelta(
           stepId,
@@ -2409,32 +2534,11 @@ hasToolCallChunks: ${hasToolCallChunks}
       agentContext.currentTokenType = ContentTypes.TEXT;
       agentContext.tokenTypeSwitch = 'content';
       agentContext.reasoningTransitionCount++;
-    } else if (
-      chunk.content != null &&
-      typeof chunk.content === 'string' &&
-      chunk.content.includes('<think>') &&
-      chunk.content.includes('</think>')
-    ) {
-      agentContext.currentTokenType = 'think_and_text';
-      agentContext.tokenTypeSwitch = 'content';
-    } else if (
-      chunk.content != null &&
-      typeof chunk.content === 'string' &&
-      chunk.content.includes('<think>')
-    ) {
-      agentContext.currentTokenType = ContentTypes.THINK;
-      agentContext.tokenTypeSwitch = 'content';
-    } else if (
-      agentContext.lastToken != null &&
-      agentContext.lastToken.includes('</think>')
-    ) {
+    } else if (agentContext.lastToken?.endsWith(THINK_CLOSE) === true) {
       agentContext.currentTokenType = ContentTypes.TEXT;
       agentContext.tokenTypeSwitch = 'content';
+      agentContext.lastToken = undefined;
     }
-    if (typeof chunk.content !== 'string') {
-      return;
-    }
-    agentContext.lastToken = chunk.content;
   }
 }
 
@@ -2602,6 +2706,31 @@ export function createContentAggregator(): t.ContentAggregatorResult {
     }
     syncSeededContent();
     return toolCallContentIndexMap.get(toolCallId);
+  };
+  /**
+   * The content index of a call announced by `runStep`. Providers may repeat a
+   * call id in a later round, so a finished part of another round is not this
+   * call's: its id is released and the call gets a part of its own.
+   */
+  const claimToolCallContentIndex = (
+    toolCallId: string | undefined,
+    { roundId }: t.RunStep
+  ): number | undefined => {
+    const contentIndex = getToolCallContentIndex(toolCallId);
+    if (contentIndex == null || toolCallId == null || roundId == null) {
+      return contentIndex;
+    }
+    const part = contentParts[contentIndex];
+    if (
+      part?.type !== ContentTypes.TOOL_CALL ||
+      part.tool_call?.progress !== 1 ||
+      part.tool_call.roundId === roundId
+    ) {
+      return contentIndex;
+    }
+    toolCallContentIndexMap.delete(toolCallId);
+    providerItemsByToolCallId.delete(toolCallId);
+    return undefined;
   };
   const allocateContentIndex = (minimumIndex = 0): number => {
     syncSeededContent();
@@ -2927,9 +3056,13 @@ export function createContentAggregator(): t.ContentAggregatorResult {
         }
       }
 
+      const dispatched = finalUpdate
+        ? (contentPart.tool_call as t.ToolCallPart).dispatched
+        : undefined;
       contentParts[index] = {
         type: ContentTypes.TOOL_CALL,
-        tool_call: newToolCall,
+        tool_call:
+          dispatched != null ? { ...newToolCall, dispatched } : newToolCall,
       };
       indexContentPart(index, contentParts[index]);
       indexedContentLength = Math.max(indexedContentLength, index + 1);
@@ -3015,7 +3148,10 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       if (toolCalls && toolCalls.length > 0) {
         for (let index = 0; index < toolCalls.length; index++) {
           const toolCallId = toolCalls[index].id;
-          let contentIndex = getToolCallContentIndex(toolCallId);
+          let contentIndex = claimToolCallContentIndex(
+            toolCallId,
+            incomingRunStep
+          );
           if (contentIndex == null) {
             contentIndex =
               index === 0
@@ -3137,7 +3273,10 @@ export function createContentAggregator(): t.ContentAggregatorResult {
             toolCallDelta.id != null && toolCallDelta.id !== ''
               ? toolCallDelta.id
               : undefined;
-          let contentIndex = getToolCallContentIndex(explicitToolCallId);
+          let contentIndex = claimToolCallContentIndex(
+            explicitToolCallId,
+            runStep
+          );
           if (contentIndex == null && chunkIndex != null) {
             contentIndex = toolStepContent.chunkIndices.get(chunkIndex);
           }

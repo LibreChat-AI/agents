@@ -5,6 +5,8 @@ import type { ClientOptions, ProviderName } from '@/types/llm';
 /** One tool call's contribution to the label payload (host-assembled). */
 export type ActivityLabelToolEntry = {
   toolName: string;
+  /** Durable target tool name when `toolName` is the `call_tool` dispatcher (survives `toolInput` truncation). */
+  dispatchedToolName?: string;
   toolInput: unknown;
   toolOutput?: unknown;
   error?: string;

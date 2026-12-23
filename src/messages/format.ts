@@ -87,6 +87,10 @@ import {
   restoreResponsesToolRound,
   alignProviderItemsWithCall,
 } from './responsesToolRounds';
+import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+} from '@/tools/toolDispatch';
 import { normalizeAnthropicToolCallId } from '@/llm/anthropic/utils/message_inputs';
 import { toLangChainContent, toLangChainMessageFields } from './langchain';
 import { flattenLegacyContent, isLegacyConvertible } from './content';
@@ -578,9 +582,9 @@ function getReplayBlocks(
         const { reasoningText, redactedContent } = block;
         if (
           reasoningText?.text != null &&
-          reasoningText.text !== '' &&
-          reasoningText.signature != null &&
-          reasoningText.signature !== ''
+            reasoningText.text !== '' &&
+            reasoningText.signature != null &&
+            reasoningText.signature !== ''
         ) {
           return [
             {
@@ -1232,7 +1236,8 @@ function collectCompactionSemanticEntriesFromPart(
   retainedSourceContentStart: number,
   retainedSourceContentEnd: number,
   intentToolNames?: ReadonlySet<string>,
-  parsedToolInput?: ToolCallPart['args']
+  parsedToolInput?: ToolCallPart['args'],
+  resolvedToolName?: string
 ): void {
   if (
     sourceMessageId.length > COMPACTION_SEMANTIC_INDEX_LIMITS.maxIdentityChars
@@ -1257,9 +1262,10 @@ function collectCompactionSemanticEntriesFromPart(
     ) {
       return;
     }
+    const effectiveToolName = resolvedToolName ?? toolCall.name;
     if (
-      typeof toolCall.name === 'string' &&
-      intentToolNames?.has(toolCall.name) === true
+      typeof effectiveToolName === 'string' &&
+      intentToolNames?.has(effectiveToolName) === true
     ) {
       const intent =
         parsedToolInput != null &&
@@ -1882,9 +1888,7 @@ function formatAssistantMessage(
    * extra message after the tool results. Replayed signed reasoning among
    * that text keeps its order with it.
    */
-  const foldRoundText = (
-    aiMessage: RoleBearingMessage<AIMessage>
-  ): boolean => {
+  const foldRoundText = (aiMessage: RoleBearingMessage<AIMessage>): boolean => {
     const preserve = preserveTextContent === true;
     const text = joinTextParts(currentContent, preserve);
     if (
@@ -2127,13 +2131,35 @@ function formatAssistantMessage(
           ref,
           unresolved_refs,
           resolved_args: _resolvedArgs,
+          dispatched,
           output,
           outputFormat,
           roundId,
           providerItems,
           args: _args,
           ..._tool_call
-        } = part.tool_call as ToolCallPart;
+        } = part.tool_call as ToolCallPart & {
+          dispatched?: { name?: unknown };
+        };
+        const {
+          toolName: resolvedDispatchedName,
+          args: resolvedDispatchedArgs,
+          hasDispatchedMeta,
+        } = resolveDispatchedToolCallPart({
+          ..._tool_call,
+          args: _args,
+          dispatched,
+        } as ToolCallPart & {
+          dispatched?: { name?: unknown; args?: unknown };
+        });
+        const dispatchedToolName =
+          hasDispatchedMeta &&
+          _tool_call.name === TOOL_DISPATCHER_NAME &&
+          resolvedDispatchedName != null &&
+          resolvedDispatchedName !== '' &&
+          resolvedDispatchedName !== TOOL_DISPATCHER_NAME
+            ? resolvedDispatchedName
+            : undefined;
 
         // Skip invalid tool calls that have no name AND no output
         if (
@@ -2255,6 +2281,12 @@ function formatAssistantMessage(
           semanticSourceMessageId != null &&
           typeof sourcePartIndices === 'number'
         ) {
+          const semanticToolInput =
+            dispatchedToolName != null
+              ? parseServerToolInput(
+                  resolvedDispatchedArgs as ToolCallPart['args']
+              )
+              : args;
           collectCompactionSemanticEntriesFromPart(
             compactionSemanticIndex,
             part,
@@ -2263,7 +2295,8 @@ function formatAssistantMessage(
             retainedSourceContentStart,
             retainedSourceContentEnd,
             options?.intentToolNames,
-            args
+            semanticToolInput,
+            dispatchedToolName ?? tool_call.name
           );
         }
         if (
@@ -2289,11 +2322,16 @@ function formatAssistantMessage(
           withMessageRole(
             new ToolMessage({
               tool_call_id: tool_call.id ?? '',
-              ...((ref != null || unresolved_refs != null) && {
+              ...((ref != null ||
+                unresolved_refs != null ||
+                dispatchedToolName != null) && {
                 additional_kwargs: {
                   ...(ref != null && { _refKey: ref }),
                   ...(unresolved_refs != null && {
                     _unresolvedRefs: unresolved_refs,
+                  }),
+                  ...(dispatchedToolName != null && {
+                    [DISPATCHED_TOOL_NAME_KEY]: dispatchedToolName,
                   }),
                 },
               }),
@@ -2422,7 +2460,11 @@ function formatAssistantMessage(
       ) {
         continue;
       } else {
-        if (part.type === ContentTypes.TEXT && !preserveTextContent && !getTextContent(part).trim()) {
+        if (
+          part.type === ContentTypes.TEXT &&
+          !preserveTextContent &&
+          !getTextContent(part).trim()
+        ) {
           continue;
         }
         currentContent.push(part);
@@ -2457,11 +2499,17 @@ function formatAssistantMessage(
       appendAIMessage(content, currentContentProvenance);
     }
   } else if (currentContent.length > 0) {
-    const content = preserveTextContent && currentContent.every((part) => part.type === ContentTypes.TEXT)
-      ? currentContent.map(getTextContent).join('')
-      : toLangChainContent(currentContent);
+    const content =
+      preserveTextContent &&
+      currentContent.every((part) => part.type === ContentTypes.TEXT)
+        ? currentContent.map(getTextContent).join('')
+        : toLangChainContent(currentContent);
     appendAIMessage(content, currentContentProvenance);
-  } else if (preserveTextContent && shouldPreserveReasoningContent && pendingReasoningContent !== '') {
+  } else if (
+    preserveTextContent &&
+    shouldPreserveReasoningContent &&
+    pendingReasoningContent !== ''
+  ) {
     appendAIMessage('', currentContentProvenance);
   }
 
@@ -2676,17 +2724,20 @@ export const labelContentByAgent = (
   let agentContentBuffer: MessageContentComplex[] = [];
   let transferToolCallIndex: number | undefined;
   let transferToolCallId: string | undefined;
+  let transferSourceAgentId: string | undefined;
 
   const flushAgentBuffer = (): void => {
     if (agentContentBuffer.length === 0) {
       return;
     }
 
-    // If this is content from a transferred agent, format it specially
+    // If this is content from a transferred agent (not the issuing agent continuing after a refusal), format it specially
     if (
       currentAgentId != null &&
       currentAgentId !== '' &&
-      transferToolCallIndex !== undefined
+      transferToolCallIndex !== undefined &&
+      (transferSourceAgentId == null ||
+        currentAgentId !== transferSourceAgentId)
     ) {
       const agentName = (agentNames?.[currentAgentId] ?? '') || currentAgentId;
       const formattedParts: string[] = [];
@@ -2743,6 +2794,7 @@ export const labelContentByAgent = (
     agentContentBuffer = [];
     transferToolCallIndex = undefined;
     transferToolCallId = undefined;
+    transferSourceAgentId = undefined;
   };
 
   for (let i = 0; i < contentParts.length; i++) {
@@ -2757,13 +2809,18 @@ export const labelContentByAgent = (
     }
     const agentId = agentIdMap[i];
 
-    // Check if this is a transfer tool call
+    // Check if this is a transfer tool call (including dispatched transfers via call_tool)
+    const rawToolCall =
+      part.type === ContentTypes.TOOL_CALL
+        ? (part as ToolCallContent).tool_call
+        : undefined;
     const isTransferTool =
-      (part.type === ContentTypes.TOOL_CALL &&
-        (part as ToolCallContent).tool_call?.name?.startsWith(
-          'lc_transfer_to_'
-        )) ??
-      false;
+      rawToolCall != null &&
+      resolveDispatchedToolCallPart(
+        rawToolCall as ToolCallPart & {
+          dispatched?: { name?: unknown; args?: unknown };
+        }
+      ).toolName?.startsWith(Constants.LC_TRANSFER_TO_) === true;
 
     // If agent changed, flush previous buffer
     if (agentId !== currentAgentId && currentAgentId !== undefined) {
@@ -2780,6 +2837,7 @@ export const labelContentByAgent = (
       // Mark that the next agent's content should be captured
       transferToolCallIndex = result.length - 1;
       transferToolCallId = (part as ToolCallContent).tool_call?.id;
+      transferSourceAgentId = agentId;
       currentAgentId = undefined; // Reset to capture the next agent
     } else if (part.type === ContentTypes.STEER) {
       /**
@@ -2795,6 +2853,7 @@ export const labelContentByAgent = (
       flushAgentBuffer();
       transferToolCallIndex = undefined;
       transferToolCallId = undefined;
+      transferSourceAgentId = undefined;
       currentAgentId = undefined;
       result.push(part);
     } else {
@@ -3112,6 +3171,60 @@ function extractSkillName(args: unknown): string | undefined {
   return typeof name === 'string' && name !== '' ? name : undefined;
 }
 
+function resolveDispatchedToolCallPart(
+  toolCall: ToolCallPart & { dispatched?: { name?: unknown; args?: unknown } }
+): {
+  toolName: string | undefined;
+  args: unknown;
+  hasDispatchedMeta: boolean;
+} {
+  if (toolCall.name !== TOOL_DISPATCHER_NAME) {
+    return {
+      toolName: toolCall.name,
+      args: toolCall.args,
+      hasDispatchedMeta: false,
+    };
+  }
+  const dispatched = toolCall.dispatched;
+  if (
+    typeof dispatched?.name === 'string' &&
+    dispatched.name !== '' &&
+    dispatched.name !== TOOL_DISPATCHER_NAME
+  ) {
+    let dispatchedArgs: unknown = dispatched.args;
+    if (dispatchedArgs === undefined) {
+      let parsed: { arguments?: unknown } | undefined;
+      if (typeof toolCall.args === 'string') {
+        try {
+          parsed = JSON.parse(toolCall.args) as { arguments?: unknown };
+        } catch {
+          // Malformed args fall back to the outer args.
+        }
+      } else if (typeof toolCall.args === 'object') {
+        parsed = toolCall.args as { arguments?: unknown };
+      }
+      if (
+        typeof parsed?.arguments === 'string' ||
+        (parsed?.arguments != null &&
+          typeof parsed.arguments === 'object' &&
+          !Array.isArray(parsed.arguments))
+      ) {
+        dispatchedArgs = parsed.arguments;
+      }
+    }
+    return {
+      toolName: dispatched.name,
+      args: dispatchedArgs ?? toolCall.args,
+      hasDispatchedMeta: true,
+    };
+  }
+  return {
+    toolName: toolCall.name,
+    args: toolCall.args,
+    hasDispatchedMeta: false,
+  };
+}
+
 function isSdkManagedToolName(name: unknown): name is string {
   return (
     typeof name === 'string' &&
@@ -3144,7 +3257,10 @@ function findReplayStart(
   const [carrierIndex, carrierContentIndex] =
     summaryBoundary?.mode === 'coverage'
       ? [summaryBoundary.carrierIndex, summaryBoundary.carrierContentIndex]
-      : [summaryBoundary?.messageIndex ?? 0, summaryBoundary?.contentIndex ?? -1];
+      : [
+        summaryBoundary?.messageIndex ?? 0,
+        summaryBoundary?.contentIndex ?? -1,
+      ];
   /** Walked from the end: the last unreplayable message ends the walk. */
   for (let i = payload.length - 1; i >= carrierIndex; i--) {
     const message = payload[i];
@@ -3277,7 +3393,11 @@ export const formatAgentMessages = (
   const { boundary: summaryBoundary } = scanSummaryBlocks(payload);
   const replayStart =
     options?.replayProviderReasoning != null
-      ? findReplayStart(payload, options.replayProviderReasoning, summaryBoundary)
+      ? findReplayStart(
+        payload,
+        options.replayProviderReasoning,
+        summaryBoundary
+      )
       : { messageIndex: 0, afterContentIndex: -1 };
 
   // Summary metadata is returned to the caller so it can be forwarded to the
@@ -3414,7 +3534,15 @@ export const formatAgentMessages = (
             continue;
           }
 
-          const toolName = part.tool_call.name;
+          const {
+            toolName,
+            args: resolvedArgs,
+            hasDispatchedMeta,
+          } = resolveDispatchedToolCallPart(
+            part.tool_call as ToolCallPart & {
+              dispatched?: { name?: unknown; args?: unknown };
+            }
+          );
 
           /**
            * If this is a tool_search result with output, extract discovered tool names
@@ -3433,7 +3561,14 @@ export const formatAgentMessages = (
             }
           }
 
-          if (discoveredTools.has(toolName) || isSdkManagedToolName(toolName)) {
+          const outerName = part.tool_call.name;
+          const isAllowed =
+            (toolName != null && discoveredTools.has(toolName)) ||
+            (!hasDispatchedMeta &&
+              outerName != null &&
+              discoveredTools.has(outerName)) ||
+            isSdkManagedToolName(toolName);
+          if (isAllowed) {
             filteredContent.push(part);
             filteredSourceContentPartIndices.push(partSourceContentIndices);
             if (
@@ -3441,7 +3576,7 @@ export const formatAgentMessages = (
               skills?.size != null &&
               skills.size > 0
             ) {
-              const skillName = extractSkillName(part.tool_call.args) ?? '';
+              const skillName = extractSkillName(resolvedArgs) ?? '';
               if (skillName) {
                 (pendingSkillNames ??= new Set()).add(skillName);
               }
@@ -3490,11 +3625,20 @@ export const formatAgentMessages = (
             part == null ||
             typeof part !== 'object' ||
             part.type !== ContentTypes.TOOL_CALL ||
-            part.tool_call?.name !== Constants.SKILL_TOOL
+            part.tool_call == null
           ) {
             continue;
           }
-          const skillName = extractSkillName(part.tool_call.args) ?? '';
+          const { toolName, args: resolvedArgs } =
+            resolveDispatchedToolCallPart(
+              part.tool_call as ToolCallPart & {
+                dispatched?: { name?: unknown; args?: unknown };
+              }
+            );
+          if (toolName !== Constants.SKILL_TOOL) {
+            continue;
+          }
+          const skillName = extractSkillName(resolvedArgs) ?? '';
           if (skillName) {
             (pendingSkillNames ??= new Set()).add(skillName);
           }
@@ -4088,9 +4232,7 @@ function getSyntheticProviderContextProvenanceParts(
     }
     for (const attribution of source.additionalAttributions ?? []) {
       const sourceMessageId =
-        sourceMessageIds.length === 1
-          ? sourceMessageIds[0]
-          : undefined;
+        sourceMessageIds.length === 1 ? sourceMessageIds[0] : undefined;
       const retainedSourceId =
         retainedSourceIds.size === 1
           ? retainedSourceIds.values().next().value
@@ -4989,9 +5131,7 @@ export function foldToolBlocksForToollessAgent(
 ): BaseMessage[] {
   let result: BaseMessage[] | null = null;
   let foldedCount = 0;
-  const foldBudget = createFoldContextBudget(
-    preserveNativeOpenAIResponses
-  );
+  const foldBudget = createFoldContextBudget(preserveNativeOpenAIResponses);
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];

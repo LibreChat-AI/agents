@@ -49,6 +49,18 @@ export async function applyPreToolUseHooksForBridge(
       denyReason: `Approval policy could not be evaluated for "${toolName}" in a background subagent. Ask the parent to run it in the foreground.`,
     };
   }
+  if (
+    hookContext.denyOnHookError === true &&
+    (result == null ||
+      (result.hasHookFailures === true &&
+        result.decision !== 'deny' &&
+        result.decision !== 'ask'))
+  ) {
+    return {
+      input: toolInput,
+      denyReason: `Approval policy could not be evaluated for "${toolName}"; a tool called from code cannot ask for approval, so it was denied.`,
+    };
+  }
   if (result == null) {
     return { input: toolInput };
   }

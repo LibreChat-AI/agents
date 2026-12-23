@@ -26,10 +26,16 @@ import {
   shouldDropLangfuseSpan,
 } from '@/langfuseTraceShaping';
 import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+  extractDispatchedToolName,
+} from '@/tools/toolDispatch';
+import {
   resolveToolOutputTracingConfigForSpan,
   resolveLangfuseConfigForSpan,
 } from '@/langfuseRuntimeScope';
 import { LANGFUSE_OPERATION_METADATA_KEY } from '@/langfuseOperation';
+import { isDroppedThinkingMetadata } from '@/llm/droppedThinking';
 import { DECISION_PROMPT_PREFIX } from '@/decisions/traceMarker';
 import { maskLangfuseSpan } from '@/langfuseMask';
 
@@ -62,7 +68,7 @@ type RedactionResult = {
 type RedactionContext = {
   generatedImageData: Set<string>;
   generatedImageIds: Set<string>;
-  toolNamesByCallId: Map<string, string>;
+  toolNamesByCallId: Map<string, Set<string>>;
 };
 
 const TOOL_OUTPUT_FIELD_KEYS = ['content', 'artifact'];
@@ -175,6 +181,16 @@ export function shouldRedactTool(
   return config.enabled === false || toolNameMatches(toolName, config);
 }
 
+function shouldRedactAnyTool(
+  toolNames: readonly string[],
+  config: ResolvedLangfuseToolOutputTracingConfig
+): boolean {
+  if (config.enabled === false) {
+    return true;
+  }
+  return toolNames.some((name) => toolNameMatches(name, config));
+}
+
 function getStringField(
   value: Record<string, unknown>,
   key: string
@@ -209,10 +225,46 @@ function getSerializedToolCallId(
   );
 }
 
-function getSerializedToolName(
+function getDispatchedToolNameFromValue(
+  value: Record<string, unknown>
+): string | undefined {
+  const fromKwargs =
+    getNestedStringField(
+      value,
+      'additional_kwargs',
+      DISPATCHED_TOOL_NAME_KEY
+    ) ??
+    getNestedStringField(value, 'kwargs', DISPATCHED_TOOL_NAME_KEY) ??
+    (isRecord(value.kwargs)
+      ? getNestedStringField(
+        value.kwargs,
+        'additional_kwargs',
+        DISPATCHED_TOOL_NAME_KEY
+      )
+      : undefined) ??
+    (isRecord(value.data)
+      ? getNestedStringField(
+        value.data,
+        'additional_kwargs',
+        DISPATCHED_TOOL_NAME_KEY
+      )
+      : undefined);
+  if (fromKwargs != null) {
+    return fromKwargs;
+  }
+  const fn = isRecord(value.function) ? value.function : undefined;
+  return (
+    extractDispatchedToolName(value.args) ??
+    extractDispatchedToolName(value.input) ??
+    extractDispatchedToolName(value.arguments) ??
+    extractDispatchedToolName(fn?.arguments)
+  );
+}
+
+function getSerializedToolNames(
   value: Record<string, unknown>,
   redactionContext?: RedactionContext
-): string | undefined {
+): string[] {
   const role = getStringField(value, 'role');
   const explicitName =
     getStringField(value, 'name') ??
@@ -223,14 +275,40 @@ function getSerializedToolName(
     getNestedStringField(value, 'data', 'name') ??
     (role != null && role.toLowerCase() !== 'tool' ? role : undefined);
 
+  const names = new Set<string>();
   if (explicitName != null) {
-    return explicitName;
+    names.add(explicitName);
   }
 
-  const toolCallId = getSerializedToolCallId(value);
-  return toolCallId != null
-    ? redactionContext?.toolNamesByCallId.get(toolCallId)
-    : undefined;
+  if (explicitName === TOOL_DISPATCHER_NAME) {
+    const dispatchedTarget = getDispatchedToolNameFromValue(value);
+    if (dispatchedTarget != null) {
+      names.add(dispatchedTarget);
+    }
+    const toolCallId = getSerializedToolCallId(value);
+    const mapped =
+      toolCallId != null
+        ? redactionContext?.toolNamesByCallId.get(toolCallId)
+        : undefined;
+    if (mapped != null) {
+      for (const name of mapped) {
+        names.add(name);
+      }
+    }
+  } else if (explicitName == null) {
+    const toolCallId = getSerializedToolCallId(value);
+    const mapped =
+      toolCallId != null
+        ? redactionContext?.toolNamesByCallId.get(toolCallId)
+        : undefined;
+    if (mapped != null) {
+      for (const name of mapped) {
+        names.add(name);
+      }
+    }
+  }
+
+  return Array.from(names);
 }
 
 function hasToolMessageIdentity(value: Record<string, unknown>): boolean {
@@ -350,13 +428,15 @@ function redactResponsesReplayOutput(
   if (!hasDirectOutput && !hasNestedOutput) {
     return undefined;
   }
-  let toolName = descriptor.toolName;
+  let toolNames: string[] =
+    descriptor.toolName != null ? [descriptor.toolName] : [];
   if (descriptor.resolveToolNameFromCallId === true) {
-    toolName = getSerializedToolName(value, redactionContext);
+    toolNames = getSerializedToolNames(value, redactionContext);
   } else if (type === 'mcp_call') {
-    toolName = getStringField(value, 'name') ?? descriptor.toolName;
+    const mcpName = getStringField(value, 'name') ?? descriptor.toolName;
+    toolNames = mcpName != null ? [mcpName] : [];
   }
-  if (!shouldRedactTool(toolName, config)) {
+  if (!shouldRedactAnyTool(toolNames, config)) {
     return undefined;
   }
   const redacted = { ...value };
@@ -397,10 +477,12 @@ function redactStandardServerToolResult(
   ) {
     return undefined;
   }
-  const toolName =
-    getNestedStringField(value, 'extras', 'name') ??
-    getSerializedToolName(value, redactionContext);
-  if (!shouldRedactTool(toolName, config)) {
+  const extraName = getNestedStringField(value, 'extras', 'name');
+  const toolNames =
+    extraName != null
+      ? [extraName]
+      : getSerializedToolNames(value, redactionContext);
+  if (!shouldRedactAnyTool(toolNames, config)) {
     return undefined;
   }
   return {
@@ -569,9 +651,16 @@ function collectRedactionContext(
   }
 
   const toolCallId = getSerializedToolCallId(value);
-  const toolName = getSerializedToolName(value);
-  if (toolCallId != null && toolName != null) {
-    redactionContext.toolNamesByCallId.set(toolCallId, toolName);
+  const toolNames = getSerializedToolNames(value);
+  if (toolCallId != null && toolNames.length > 0) {
+    let existing = redactionContext.toolNamesByCallId.get(toolCallId);
+    if (existing == null) {
+      existing = new Set<string>();
+      redactionContext.toolNamesByCallId.set(toolCallId, existing);
+    }
+    for (const name of toolNames) {
+      existing.add(name);
+    }
   }
 
   if (getStringField(value, 'type') === 'image_generation_call') {
@@ -659,8 +748,8 @@ function redactValue(
     return generatedImageBlock;
   }
 
-  const toolName = getSerializedToolName(value, redactionContext);
-  if (hasToolMessageIdentity(value) && shouldRedactTool(toolName, config)) {
+  const toolNames = getSerializedToolNames(value, redactionContext);
+  if (hasToolMessageIdentity(value) && shouldRedactAnyTool(toolNames, config)) {
     return {
       value: redactToolContentFields(value, config),
       changed: true,
@@ -833,12 +922,49 @@ export function getToolObservationMetadata(
   return result;
 }
 
+function shouldRedactToolObservation(
+  span: ReadableSpan,
+  attributes: Record<string, unknown>,
+  config: ResolvedLangfuseToolOutputTracingConfig
+): boolean {
+  if (!isToolObservation(attributes)) {
+    return false;
+  }
+  if (shouldRedactTool(span.name, config)) {
+    return true;
+  }
+  if (span.name !== TOOL_DISPATCHER_NAME) {
+    return false;
+  }
+  const inputTarget = extractDispatchedToolName(
+    attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+  );
+  if (inputTarget != null && shouldRedactTool(inputTarget, config)) {
+    return true;
+  }
+  const rawOutput = attributes[LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT];
+  let parsedOutput: unknown;
+  if (typeof rawOutput === 'string') {
+    try {
+      parsedOutput = JSON.parse(rawOutput);
+    } catch {
+      parsedOutput = undefined;
+    }
+  } else if (isRecord(rawOutput)) {
+    parsedOutput = rawOutput;
+  }
+  const outputTarget = isRecord(parsedOutput)
+    ? getDispatchedToolNameFromValue(parsedOutput)
+    : undefined;
+  return outputTarget != null && shouldRedactTool(outputTarget, config);
+}
+
 function promoteToolObservationMetadata(
   span: ReadableSpan,
   attributes: Record<string, unknown>,
   config: ResolvedLangfuseToolOutputTracingConfig
 ): void {
-  if (!isToolObservation(attributes) || !shouldRedactTool(span.name, config)) {
+  if (!shouldRedactToolObservation(span, attributes, config)) {
     return;
   }
   const metadata = getToolObservationMetadata(
@@ -861,8 +987,7 @@ function redactToolObservationOutput(
 ): void {
   if (
     !(
-      isToolObservation(attributes) &&
-      shouldRedactTool(span.name, config) &&
+      shouldRedactToolObservation(span, attributes, config) &&
       LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT in attributes
     )
   ) {
@@ -973,7 +1098,10 @@ function isFlattenedTraceIdentity(value: unknown): boolean {
   }
 }
 
-function redactFlattenedMetadata(attributes: Record<string, unknown>): void {
+function redactFlattenedMetadata(
+  span: ReadableSpan,
+  attributes: Record<string, unknown>
+): void {
   const prefixes = [
     `${LangfuseOtelSpanAttributes.OBSERVATION_METADATA}.`,
     `${LangfuseOtelSpanAttributes.TRACE_METADATA}.`,
@@ -983,9 +1111,12 @@ function redactFlattenedMetadata(attributes: Record<string, unknown>): void {
     if (prefix == null) {
       continue;
     }
+    const name = key.slice(prefix.length);
     if (
-      PRESERVED_TRACE_IDENTITY_KEY_SET.has(key.slice(prefix.length)) &&
-      isFlattenedTraceIdentity(attributes[key])
+      (prefix === prefixes[0] &&
+        isDroppedThinkingMetadata(span, name, attributes[key])) ||
+      (PRESERVED_TRACE_IDENTITY_KEY_SET.has(name) &&
+        isFlattenedTraceIdentity(attributes[key]))
     ) {
       continue;
     }
@@ -1041,7 +1172,7 @@ function redactLangfuseSpanContent(
         attributes[key] = preserveTraceIdentity(attributes[key], redactionText);
       }
     }
-    redactFlattenedMetadata(attributes);
+    redactFlattenedMetadata(span, attributes);
     redactLangfuseSpanStatusContent(span, redactionText);
   } catch {
     for (const key of [...contentKeys, ...metadataKeys]) {
@@ -1050,7 +1181,7 @@ function redactLangfuseSpanContent(
       }
     }
     try {
-      redactFlattenedMetadata(attributes);
+      redactFlattenedMetadata(span, attributes);
       redactLangfuseSpanStatusContent(span, redactionText);
     } catch {
       // Status redaction is best-effort; content attributes above are the

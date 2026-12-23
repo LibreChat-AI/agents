@@ -488,6 +488,38 @@ describe('LangGraph composition smoke tests', () => {
     expect(graph.getParallelGroupId('final')).toBeUndefined();
   });
 
+  it('keeps other braces of a routing prompt as written', async () => {
+    const model = new CapturingChatModel(['costs $& {name}', 'done']);
+    const graph = new MultiAgentGraph({
+      runId: 'literal-routing-prompt',
+      agents: [makeAgent('source'), makeAgent('destination')],
+      edges: [
+        {
+          from: 'source',
+          to: 'destination',
+          edgeType: 'direct',
+          prompt: 'Reply as {"title": "..."} for {name}:\n{results}',
+          excludeResults: true,
+        },
+      ],
+    });
+    graph.overrideModel = model;
+
+    await graph
+      .createWorkflow()
+      .invoke(
+        { messages: [new HumanMessage('start')] },
+        makeConfig('literal-routing-prompt')
+      );
+
+    const routingPrompt = model.invocations[1].find(
+      (message) => message.additional_kwargs.source === 'routing'
+    );
+    expect(routingPrompt?.content).toBe(
+      'Reply as {"title": "..."} for {name}:\nAI: costs $& {name}'
+    );
+  });
+
   it('bounds results before interpolating a routing prompt', async () => {
     const largeResult = `BEGIN\n${'large routed result '.repeat(2000)}\nEND`;
     const model = new CapturingChatModel([largeResult, 'done']);

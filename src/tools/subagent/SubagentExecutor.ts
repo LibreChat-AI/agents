@@ -66,12 +66,14 @@ import type {
   SubagentTaskRuntime,
   SubagentResolveConfigurable,
   SubagentHostArgs,
+  SubagentInterruptScope,
   SubagentAgentInputsResolver,
   SubagentResolveRequestContext,
   SubagentResolveUserContext,
   StepCompleted,
   SubagentUpdateEvent,
   SubagentUpdatePhase,
+  SubagentUsageResponseMetadata,
   SubagentUsageSink,
   ToolApprovalInterruptPayload,
   ToolExecuteBatchRequest,
@@ -165,6 +167,7 @@ import {
   createChildGraphPlan,
   isGraphSubagentConfig,
 } from './childGraphConfig';
+import { isAskUserQuestionInterrupt, isBackgroundDenyMode } from '@/types/hitl';
 import { cloneToolApprovalInterruptPayload } from '@/hitl/approvalReview';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { stripRunStepResumeState } from '@/tools/runStepResume';
@@ -172,7 +175,6 @@ import { seedAgentInitialSessions } from '@/utils/toolSessions';
 import { stableStringify } from '@/tools/eagerEventExecution';
 import { convertInjectedMessages } from '@/messages/injected';
 import { resolveClientOptionsModel } from '@/llm/request';
-import { isBackgroundDenyMode } from '@/types/hitl';
 import { composeAbortSignals } from '@/utils/misc';
 import { HandlerRegistry } from '@/events';
 import { sleep } from '@/utils/run';
@@ -942,19 +944,23 @@ function isToolApprovalPayload(
   );
 }
 
+/** Names the child that asks, unless a deeper one is named already. */
+function scopePayload(payload: unknown, scope: SubagentInterruptScope): unknown {
+  return isToolApprovalPayload(payload) || isAskUserQuestionInterrupt(payload)
+    ? { ...payload, subagent: payload.subagent ?? scope }
+    : payload;
+}
+
 function addSubagentScope(
   interrupts: Interrupt[],
-  scope: NonNullable<ToolApprovalInterruptPayload['subagent']>,
+  scope: SubagentInterruptScope,
   resumeManifest?: SubagentResumeManifest
 ): Interrupt[] {
   return interrupts.map((childInterrupt) => {
-    let payload = stripRunStepResumeState(childInterrupt.value);
-    if (isToolApprovalPayload(payload)) {
-      payload = {
-        ...payload,
-        subagent: payload.subagent ?? scope,
-      };
-    }
+    const payload = scopePayload(
+      stripRunStepResumeState(childInterrupt.value),
+      scope
+    );
     return {
       ...childInterrupt,
       value:
@@ -2257,8 +2263,17 @@ export class SubagentExecutor {
                   : [
                     {
                       interruptId: pending.id,
-                      payload: cloneToolApprovalInterruptPayload(
-                        getPublicToolInterruptPayload(pending.value)
+                      payload: scopePayload(
+                        cloneToolApprovalInterruptPayload(
+                          getPublicToolInterruptPayload(pending.value)
+                        ),
+                        {
+                          run_id: activeRun.childRunId,
+                          agent_id: activeRun.childAgentId,
+                          subagent_type:
+                            binding?.subagentType ?? activeRun.childAgentId,
+                          parent_tool_call_id: parentToolCallId,
+                        }
                       ),
                     },
                   ]
@@ -4162,6 +4177,7 @@ function createUsageCaptureHandler(args: {
           if (usage == null) {
             continue;
           }
+          const responseMetadata = getRawUsage(message?.response_metadata);
           /**
            * Awaited so async host sinks (billing/persistence) complete
            * before the model call resolves — `awaitHandlers` only waits on
@@ -4172,6 +4188,7 @@ function createUsageCaptureHandler(args: {
           try {
             await sink({
               usage,
+              ...(responseMetadata != null && { responseMetadata }),
               model,
               provider: callProvider,
               subagentType,
@@ -4202,6 +4219,27 @@ function createUsageCaptureHandler(args: {
    */
   handler.awaitHandlers = true;
   return handler;
+}
+
+/** Only the provider's usage numbers from a message's `response_metadata`. */
+function getRawUsage(
+  metadata?: Record<string, unknown>
+): SubagentUsageResponseMetadata | undefined {
+  const usage = asRecord(metadata?.usage);
+  const streamedUsage = asRecord(asRecord(metadata?.metadata)?.usage);
+  if (usage == null && streamedUsage == null) {
+    return undefined;
+  }
+  return {
+    ...(usage != null && { usage }),
+    ...(streamedUsage != null && { metadata: { usage: streamedUsage } }),
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value != null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 }
 
 function asNonEmptyString(value: unknown): string | undefined {

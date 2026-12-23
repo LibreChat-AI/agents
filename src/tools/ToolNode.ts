@@ -1,15 +1,9 @@
+import { v4 } from 'uuid';
 import { nanoid } from 'nanoid';
 import { createHash } from 'crypto';
 import { ToolCall } from '@langchain/core/messages/tool';
 import { RunnableLambda } from '@langchain/core/runnables';
 import { AsyncLocalStorageProviderSingleton } from '@langchain/core/singletons';
-import {
-  AIMessage,
-  ToolMessage,
-  HumanMessage,
-  isAIMessage,
-  isBaseMessage,
-} from '@langchain/core/messages';
 import {
   END,
   Send,
@@ -20,6 +14,14 @@ import {
   isGraphInterrupt,
   MessagesAnnotation,
 } from '@langchain/langgraph';
+import {
+  AIMessage,
+  ToolMessage,
+  HumanMessage,
+  isAIMessage,
+  isBaseMessage,
+  coerceMessageLikeToMessage,
+} from '@langchain/core/messages';
 import type {
   RunnableConfig,
   RunnableToolLike,
@@ -28,10 +30,11 @@ import type {
   ToolRuntime,
   StructuredToolInterface,
 } from '@langchain/core/tools';
+import type { BaseMessage, BaseMessageLike } from '@langchain/core/messages';
 import type { LangGraphRunnableConfig } from '@langchain/langgraph';
-import type { BaseMessage } from '@langchain/core/messages';
 import type {
   ToolOutputResolveView,
+  ResolveOptions,
   ToolOutputReferenceState,
   PreResolvedArgsMap,
   ResolvedArgsByCallId,
@@ -52,6 +55,7 @@ import type { SettledToolBatchResult } from '@/tools/toolBatchReplay';
 import type { PreparedSubagents } from '@/tools/preparedSubagents';
 import type { ToolResultGate } from '@/protection/toolResult';
 import type { RunBreakerScope } from '@/llm/streamLimits';
+import type { ModelToolCall } from '@/tools/toolDispatch';
 import type * as t from '@/types';
 import {
   TOOL_BATCH_REPLAY_KEY,
@@ -70,6 +74,16 @@ import {
   getToolReplayResumeStatus,
 } from '@/tools/toolBatchReplay';
 import {
+  type CallerCapabilityProjection,
+  allowsToolCaller,
+  createCallerCapabilityProjectionSnapshot,
+  isToolDefinitionActive,
+  isProgrammaticControlTool,
+  mergeCallerCapabilityDefinitions,
+  resolveCallerCapabilityProjection,
+  resolveEffectiveToolDefinition,
+} from '@/tools/CallerCapabilities';
+import {
   cloneToolMessageWithContent,
   compactToolContent,
   hasComputerCallOutputMarker,
@@ -80,14 +94,6 @@ import {
   serializeToolResultBlocks,
   shrinkToolResultContent,
 } from '@/utils/toolContent';
-import {
-  type CallerCapabilityProjection,
-  createCallerCapabilityProjectionSnapshot,
-  isToolDefinitionActive,
-  isProgrammaticControlTool,
-  mergeCallerCapabilityDefinitions,
-  resolveCallerCapabilityProjection,
-} from '@/tools/CallerCapabilities';
 import {
   attachSubagentResumeManifest,
   SUBAGENT_RESUME_MANIFEST_CONFIG_KEY,
@@ -102,6 +108,14 @@ import {
   toolApprovalProposalMatches,
   TOOL_APPROVAL_REVIEW_CONFIG_KEY,
 } from '@/hitl/approvalReview';
+import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+  canRewriteToolCalls,
+  resolveDispatchedCall,
+  resolveToolDispatch,
+  rewriteDispatchedToolCalls,
+} from '@/tools/toolDispatch';
 import {
   buildToolExecutionRequestPlan,
   coerceArgsForSchema,
@@ -247,6 +261,14 @@ function getToolApprovalReplaySessionId(
     : hookSessionId;
 }
 
+type DispatcherCallEntry = ModelToolCall & {
+  targetName: string;
+  targetArgs: string;
+  restoreToolCallId?: string;
+};
+type DispatcherCallMap = Map<string, DispatcherCallEntry>;
+type ReadonlyDispatcherCallMap = ReadonlyMap<string, DispatcherCallEntry>;
+
 /**
  * Per-call batch context for `runTool`. Bundles every optional
  * batch-scoped value the method needs so the signature stays at
@@ -255,6 +277,8 @@ function getToolApprovalReplaySessionId(
 type RunToolBatchContext<T = unknown> = {
   /** Position of this call within the parent ToolNode batch. */
   batchIndex?: number;
+  /** Invocation-local dispatcher metadata keyed by tool call id. */
+  dispatcherCalls?: ReadonlyDispatcherCallMap;
   /** Batch turn shared across every call in the batch. */
   turn?: number;
   /** Registry partition scope (run id or anonymous batch id). */
@@ -454,6 +478,8 @@ type DispatchBatchContext = {
   preBatchSnapshot?: ToolOutputResolveView;
   /** Adds definitions this batch's results return, while the run it began in lasts. */
   addToolDefinitions?: (definitions: readonly t.LCTool[]) => void;
+  /** Invocation-local dispatcher metadata keyed by tool call id. */
+  dispatcherCalls?: ReadonlyDispatcherCallMap;
 };
 
 /**
@@ -490,10 +516,16 @@ function findHandoffMessage(
       continue;
     }
     const toolMessage = message as ToolMessage;
+    const dispatched = toolMessage.additional_kwargs[DISPATCHED_TOOL_NAME_KEY];
+    const resolvedName =
+      toolMessage.name === TOOL_DISPATCHER_NAME &&
+      typeof dispatched === 'string'
+        ? dispatched
+        : toolMessage.name;
     const isStandardHandoff =
-      toolMessage.name === `${Constants.LC_TRANSFER_TO_}${destination}`;
+      resolvedName === `${Constants.LC_TRANSFER_TO_}${destination}`;
     const isConditionalHandoff =
-      toolMessage.name === 'conditional_transfer' &&
+      resolvedName === 'conditional_transfer' &&
       toolMessage.additional_kwargs.handoff_destination === destination;
     if (isStandardHandoff || isConditionalHandoff) {
       return toolMessage;
@@ -524,6 +556,7 @@ function describeOfferedShape(value: unknown): string {
 
 type AssistantBatch = {
   message: AIMessage;
+  index: number;
 };
 
 function findAssistantBatch(
@@ -532,7 +565,7 @@ function findAssistantBatch(
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (isAIMessage(message)) {
-      return { message };
+      return { message, index: i };
     }
   }
   return undefined;
@@ -991,6 +1024,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   >();
   /** Tool registry for filtering (lazy computation of programmatic maps) */
   private toolRegistry?: t.LCToolRegistry;
+  private liveToolRegistry?: t.LCToolRegistry;
+  private getToolRegistry?: () => t.LCToolRegistry | undefined;
   /** Schema-only definitions used when event mode has no runtime registry. */
   private toolDefinitions?: t.LCToolRegistry;
   /** Tool-map entries created or replaced by the local execution resolver. */
@@ -1001,6 +1036,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   private openToolAdditions?: t.ToolNodeOptions['openToolAdditions'];
   /** Reads the definitions added during this run from the owning agent context. */
   private getToolAdditions?: () => ReadonlyMap<string, t.LCTool>;
+  /** Whether the agent binds the dispatcher tool (`AgentInputs.toolDispatch`). */
+  private toolDispatch: false | t.ToolDispatchOptions;
   /** Reference to Graph's sessions map for automatic session injection */
   private sessions?: t.ToolSessionMap;
   /** Partition within `sessions` owned by this agent's execution profile. */
@@ -1111,10 +1148,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     handleToolErrors,
     loadRuntimeTools,
     toolRegistry,
+    getToolRegistry,
     toolDefinitions,
     getDiscoveredToolNames,
     openToolAdditions,
     getToolAdditions,
+    toolDispatch,
     sessions,
     codeSessionKey,
     eventDrivenMode,
@@ -1187,15 +1226,30 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             : (assistantBatch?.message.tool_calls ?? []);
           const trustedParentCallIds = new Set(
             calls
-              .filter(
-                (call) =>
-                  call.name === Constants.SUBAGENT &&
+              .filter((call) => {
+                const resolved =
+                  call.name === TOOL_DISPATCHER_NAME &&
+                  this.toolDispatch !== false &&
+                  typeof call.args.name === 'string'
+                    ? resolveDispatchedCall(
+                      call,
+                      (name) => this.getEffectiveToolDefinition(name),
+                      this.toolDispatch
+                    )
+                    : undefined;
+                const targetName =
+                  resolved != null && !('error' in resolved)
+                    ? resolved.call.name
+                    : call.name;
+                return (
+                  targetName === Constants.SUBAGENT &&
                   (
-                    this.toolMap.get(call.name) as
+                    this.toolMap.get(targetName) as
                       | ReplayableSubagentTool
                       | undefined
                   )?.[SUBAGENT_REPLAY_CONTROLLER] != null
-              )
+                );
+              })
               .map((call) => call.id ?? '')
           );
           isChildReplay =
@@ -1404,6 +1458,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         ? undefined
         : createToolResultGate(toolResultProtection);
     this.toolUsageCount = new Map<string, number>();
+    this.liveToolRegistry = toolRegistry;
+    this.getToolRegistry = getToolRegistry;
     this.toolRegistry = resolveLocalToolRegistry({
       toolRegistry,
       toolExecution,
@@ -1438,6 +1494,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         : undefined;
     this.maxToolResultChars =
       maxToolResultChars ?? calculateMaxToolResultChars(maxContextTokens);
+    this.toolDispatch = resolveToolDispatch(toolDispatch);
     this.hookRegistry = hookRegistry;
     this.humanInTheLoop = humanInTheLoop;
     this.toolExecution = toolExecution;
@@ -1665,6 +1722,320 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     this.settledDirectResultsByBatch.clear();
   }
 
+  private getLiveResolvedToolRegistry(): t.LCToolRegistry | undefined {
+    const activeLive =
+      this.getToolRegistry != null
+        ? this.getToolRegistry()
+        : this.liveToolRegistry;
+    return resolveLocalToolRegistry({
+      toolRegistry: activeLive,
+      toolExecution: this.toolExecution,
+    });
+  }
+
+  /**
+   * Resolves a tool's effective definition by merging schema-only `toolDefinitions`
+   * with runtime `toolRegistry` metadata overrides (`allowed_callers`, `defer_loading`,
+   * `disabled`), falling back to runtime `toolAdditions`.
+   */
+  private getEffectiveToolDefinition(name: string): t.LCTool | undefined {
+    return (
+      resolveEffectiveToolDefinition(
+        this.toolDefinitions?.get(name),
+        this.getLiveResolvedToolRegistry()?.get(name)
+      ) ?? this.getToolAdditions?.().get(name)
+    );
+  }
+
+  /**
+   * Replaces dispatched calls with their targets. A call that cannot be
+   * resolved stays as is and its error is recorded in `refused`; `rewrites`
+   * collects direct calls to deferred tools with the dispatcher call that
+   * replaces each in the history.
+   */
+  private unwrapDispatcherCalls(
+    calls: ToolCall[],
+    refused: Map<ToolCall, string>,
+    rewrites: Map<string, ModelToolCall>,
+    dispatcherCalls: DispatcherCallMap,
+    completedCallIds?: ReadonlySet<string>
+  ): ToolCall[] {
+    const usedIds = new Set(
+      calls
+        .map((c) => c.id)
+        .filter((id): id is string => id != null && id !== '')
+    );
+    let idlessSeq = 0;
+    return calls.map((call) => {
+      if (
+        call.id != null &&
+        call.id !== '' &&
+        completedCallIds?.has(call.id) === true
+      ) {
+        return call;
+      }
+      const resolved = resolveDispatchedCall(
+        call,
+        (name) => this.getEffectiveToolDefinition(name),
+        this.toolDispatch
+      );
+      if ('error' in resolved) {
+        refused.set(call, resolved.error);
+        return call;
+      }
+      if (resolved.modelCall != null) {
+        const hasCallId = call.id != null && call.id !== '';
+        if (hasCallId || resolved.rewritten !== true) {
+          const target = resolved.call;
+          // The args a completion reports for an unedited call (the event path
+          // coerces them to the schema), serialized before any hook runs, so an
+          // in-place edit shows up too.
+          const targetArgs =
+            this.eventDrivenMode &&
+            this.directToolNames?.has(target.name) !== true
+              ? this.coerceEventToolArgs(target.name, target.args)
+              : target.args;
+          let trackingId = call.id ?? '';
+          if (!hasCallId) {
+            do {
+              trackingId = `__lc_idless_dispatch_${++idlessSeq}__`;
+            } while (usedIds.has(trackingId));
+            usedIds.add(trackingId);
+          }
+          dispatcherCalls.set(trackingId, {
+            ...resolved.modelCall,
+            targetName: target.name,
+            targetArgs: serializeToolContentBounded(
+              targetArgs,
+              this.maxToolResultChars
+            ),
+            ...(!hasCallId && { restoreToolCallId: call.id ?? '' }),
+          });
+          if (hasCallId && resolved.rewritten === true) {
+            rewrites.set(call.id!, resolved.modelCall);
+          }
+          if (!hasCallId) {
+            return { ...target, id: trackingId };
+          }
+        }
+      }
+      return resolved.call;
+    });
+  }
+
+  private buildRefusedDispatchedMetadata(
+    toolName: string,
+    args: Record<string, unknown>
+  ): { name: string; args: string } | undefined {
+    if (this.toolDispatch === false || toolName !== TOOL_DISPATCHER_NAME) {
+      return undefined;
+    }
+    const target = (args as { name?: unknown }).name;
+    if (
+      typeof target !== 'string' ||
+      target === '' ||
+      target === TOOL_DISPATCHER_NAME
+    ) {
+      return undefined;
+    }
+    const rawTargetArgs = (args as { arguments?: unknown }).arguments;
+    const serializedArgs =
+      typeof rawTargetArgs === 'string'
+        ? truncateToolResultContent(rawTargetArgs, this.maxToolResultChars)
+        : serializeToolContentBounded(
+          rawTargetArgs ?? {},
+          this.maxToolResultChars
+        );
+    return { name: target, args: serializedArgs };
+  }
+
+  private createRefusedToolMessage(call: ToolCall, error: string): ToolMessage {
+    const dispatchedTarget = this.buildRefusedDispatchedMetadata(
+      call.name,
+      call.args
+    )?.name;
+    return new ToolMessage({
+      status: 'error',
+      content: formatToolErrorContent(error, this.maxToolResultChars),
+      name: call.name,
+      tool_call_id: call.id ?? '',
+      ...(dispatchedTarget != null && {
+        additional_kwargs: {
+          [DISPATCHED_TOOL_NAME_KEY]: dispatchedTarget,
+        },
+      }),
+    });
+  }
+
+  private toModelToolCall(
+    toolCall: t.ProcessedToolCall,
+    dispatcherCalls?: ReadonlyDispatcherCallMap
+  ): t.ProcessedToolCall {
+    const call = dispatcherCalls?.get(toolCall.id);
+    if (call == null) {
+      return toolCall;
+    }
+    const { resolved_args, ...modelCall } = toolCall;
+    /** A hook or approval edit is persisted as it ran, as for a direct call;
+     *  otherwise the model's own bytes stay. */
+    const args =
+      toolCall.args === call.targetArgs
+        ? call.args
+        : { name: toolCall.name, arguments: toolCall.args };
+    return {
+      ...modelCall,
+      name: call.name,
+      args: serializeToolContentBounded(args, this.maxToolResultChars),
+      dispatched: {
+        name: toolCall.name,
+        args: toolCall.args,
+        ...(resolved_args != null && { resolved_args }),
+      },
+    };
+  }
+
+  private normalizeDispatchedToolMessage(
+    output: ToolMessage,
+    dispatcherCalls: ReadonlyDispatcherCallMap
+  ): void {
+    const dispatched = dispatcherCalls.get(output.tool_call_id);
+    if (dispatched == null) {
+      return;
+    }
+    const targetName =
+      output.name != null && output.name !== ''
+        ? output.name
+        : dispatched.targetName;
+    if (targetName !== '' && targetName !== dispatched.name) {
+      output.additional_kwargs = {
+        ...output.additional_kwargs,
+        [DISPATCHED_TOOL_NAME_KEY]: targetName,
+      };
+    }
+    output.name = dispatched.name;
+    if (dispatched.restoreToolCallId !== undefined) {
+      output.tool_call_id = dispatched.restoreToolCallId;
+    }
+  }
+
+  private normalizeCommandMessagesPayload(
+    messages: unknown,
+    dispatcherCalls: ReadonlyDispatcherCallMap
+  ): unknown {
+    if (messages == null) {
+      return messages;
+    }
+    const isArray = Array.isArray(messages);
+    const items: unknown[] = isArray ? messages : [messages];
+    let replaced = false;
+    const next: unknown[] = [];
+    for (const entry of items) {
+      if (entry == null) {
+        next.push(entry);
+        continue;
+      }
+      if (ToolMessage.isInstance(entry)) {
+        this.normalizeDispatchedToolMessage(entry, dispatcherCalls);
+        next.push(entry);
+        continue;
+      }
+      if (isCommand(entry)) {
+        this.toModelMessages([entry], dispatcherCalls);
+        next.push(entry);
+        continue;
+      }
+      if (!isBaseMessage(entry)) {
+        try {
+          const coerced = coerceMessageLikeToMessage(entry as BaseMessageLike);
+          if (
+            ToolMessage.isInstance(coerced) &&
+            dispatcherCalls.has(coerced.tool_call_id)
+          ) {
+            this.normalizeDispatchedToolMessage(coerced, dispatcherCalls);
+            replaced = true;
+            next.push(coerced);
+            continue;
+          }
+        } catch {
+          // Leave unrecognized entries untouched for downstream handling.
+        }
+      }
+      next.push(entry);
+    }
+    if (!replaced) {
+      return messages;
+    }
+    return isArray ? next : next[0];
+  }
+
+  private toModelMessages(
+    outputs: (BaseMessage | Command)[],
+    dispatcherCalls?: ReadonlyDispatcherCallMap
+  ): (BaseMessage | Command)[] {
+    if (dispatcherCalls == null || dispatcherCalls.size === 0) {
+      return outputs;
+    }
+    for (const output of outputs) {
+      if (ToolMessage.isInstance(output)) {
+        this.normalizeDispatchedToolMessage(output, dispatcherCalls);
+      } else if (isCommand(output)) {
+        if (Array.isArray(output.update)) {
+          for (const entry of output.update as unknown[]) {
+            if (
+              Array.isArray(entry) &&
+              entry[0] === 'messages' &&
+              entry[1] != null
+            ) {
+              const normalized = this.normalizeCommandMessagesPayload(
+                entry[1],
+                dispatcherCalls
+              );
+              if (normalized !== entry[1]) {
+                entry[1] = normalized;
+              }
+            }
+          }
+        } else if (output.update != null && typeof output.update === 'object') {
+          const update = output.update as Record<string, unknown>;
+          if (update.messages != null) {
+            const normalized = this.normalizeCommandMessagesPayload(
+              update.messages,
+              dispatcherCalls
+            );
+            if (normalized !== update.messages) {
+              update.messages = normalized;
+            }
+          }
+        }
+        let gotoTargets: unknown[] = [];
+        if (Array.isArray(output.goto)) {
+          gotoTargets = output.goto;
+        } else if (output.goto != null) {
+          gotoTargets = [output.goto];
+        }
+        for (const target of gotoTargets) {
+          if (
+            isSend(target) &&
+            target.args != null &&
+            typeof target.args === 'object'
+          ) {
+            const sendArgs = target.args as Record<string, unknown>;
+            if (sendArgs.messages != null) {
+              const normalized = this.normalizeCommandMessagesPayload(
+                sendArgs.messages,
+                dispatcherCalls
+              );
+              if (normalized !== sendArgs.messages) {
+                sendArgs.messages = normalized;
+              }
+            }
+          }
+        }
+      }
+    }
+    return outputs;
+  }
+
   /** Returns the live caller projection used by direct and event execution. */
   private getCallerCapabilityProjection(): CallerCapabilityProjection {
     const discoveredToolNames = new Set(this.getDiscoveredToolNames?.() ?? []);
@@ -1677,13 +2048,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     );
   }
 
-  /** The configured registry plus definitions added during this run. */
+  /** The live resolved registry plus definitions added during this run. */
   private getRunToolRegistry(): t.LCToolRegistry | undefined {
+    const base = this.getLiveResolvedToolRegistry();
     const additions = this.getToolAdditions?.();
     if (additions == null || additions.size === 0) {
-      return this.toolRegistry;
+      return base;
     }
-    const registry: t.LCToolRegistry = new Map(this.toolRegistry);
+    const registry: t.LCToolRegistry = new Map(base);
     for (const [name, definition] of additions) {
       if (!registry.has(name)) registry.set(name, definition);
     }
@@ -1723,11 +2095,25 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const toolMap: t.ToolMap = new Map();
     const toolDefs: t.LCTool[] = [];
     const discoveredToolNames = new Set(this.getDiscoveredToolNames?.() ?? []);
+    const mergedDefs = mergeCallerCapabilityDefinitions(
+      this.toolDefinitions?.values(),
+      this.getRunToolRegistry()?.values()
+    );
     const executableCapabilities = resolveCallerCapabilityProjection(
-      this.toolRegistry?.values() ?? [],
+      mergedDefs,
       (toolDef) => isToolDefinitionActive(toolDef, discoveredToolNames)
     );
     const protectedToolDefs: t.LCTool[] = [];
+    const disabledToolDefs: t.LCTool[] = [];
+    for (const toolDef of mergedDefs) {
+      if (
+        toolDef.disabled != null &&
+        allowsToolCaller(toolDef, 'code_execution') &&
+        isToolDefinitionActive(toolDef, discoveredToolNames)
+      ) {
+        disabledToolDefs.push({ name: toolDef.name });
+      }
+    }
     for (const toolDef of executableCapabilities.codeExecutionTools) {
       if (this.protectedResultGate(toolDef.name) != null) {
         protectedToolDefs.push({ name: toolDef.name });
@@ -1748,13 +2134,25 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     }
     const activeCapabilities = this.getCallerCapabilityProjection();
 
+    const disallowedNames = new Set<string>();
+    const disallowedToolDefs: t.LCTool[] = [];
+    for (const toolDef of [
+      ...activeCapabilities.directOnlyTools.filter(
+        (def) => !isProgrammaticControlTool(def.name)
+      ),
+      ...protectedToolDefs,
+      ...disabledToolDefs,
+    ]) {
+      if (!disallowedNames.has(toolDef.name)) {
+        disallowedNames.add(toolDef.name);
+        disallowedToolDefs.push({ name: toolDef.name });
+      }
+    }
+
     return {
       toolMap,
       toolDefs,
-      disallowedToolDefs: activeCapabilities.directOnlyTools
-        .filter((toolDef) => !isProgrammaticControlTool(toolDef.name))
-        .map((toolDef) => ({ name: toolDef.name }))
-        .concat(protectedToolDefs),
+      disallowedToolDefs,
     };
   }
 
@@ -1912,6 +2310,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     capacity: number
   ): void {
     const runId = (config.configurable?.run_id as string | undefined) ?? '';
+    const effectiveDef = this.getEffectiveToolDefinition(call.name);
     if (
       call.name !== Constants.SUBAGENT ||
       call.id == null ||
@@ -1921,6 +2320,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       this.hookRegistry?.hasResultAlteringHooks(runId) === true ||
       this.eagerEventToolExecution?.excludeToolNames?.includes(call.name) ===
         true ||
+      effectiveDef?.disabled != null ||
+      (this.toolDispatch !== false && effectiveDef?.defer_loading === true) ||
       this.protectedResultGate(call.name) != null
     ) {
       return;
@@ -2049,9 +2450,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       args: T
     ) => ResolveResult<T>;
     let resolveFn: ResolveFn | undefined;
-    const resolveOptions = {
-      substituteIntentKey: this.toolDeclaresBusinessIntent(call.name),
-    };
+    const resolveOptions = this.getReferenceOptions(call);
     if (preBatchSnapshot != null) {
       resolveFn = <T>(_runId: string | undefined, args: T): ResolveResult<T> =>
         preBatchSnapshot.resolve(args, resolveOptions);
@@ -2183,6 +2582,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           hookContext: {
             registry: this.hookRegistry,
             failClosedOnHookError: isBackgroundDenyMode(this.humanInTheLoop),
+            denyOnHookError: this.humanInTheLoop?.enabled === true,
             runId: (config.configurable?.run_id as string | undefined) ?? '',
             threadId: config.configurable?.thread_id as string | undefined,
             agentId: this.agentId,
@@ -2371,7 +2771,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       if (isRunSafetyError(e)) {
         throw e;
       }
-      if (this.errorHandler) {
+      // The handler would complete a dispatched call under the target's name;
+      // the completion loop reports it under the dispatcher call instead.
+      if (
+        this.errorHandler &&
+        batchContext.dispatcherCalls?.has(call.id ?? '') !== true
+      ) {
         try {
           const dispatched = await this.errorHandler(
             {
@@ -2765,9 +3170,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     // value the PreToolUse hook observes matches the value the
     // (later-awaited) `runTool` will actually run with — both are
     // anchored to the pre-batch registry state.
-    const hookResolveOptions = {
-      substituteIntentKey: this.toolDeclaresBusinessIntent(call.name),
-    };
+    const hookResolveOptions = this.getReferenceOptions(call);
     const referenceView =
       batchContext.preBatchSnapshot ??
       this.toolOutputRegistry?.snapshot(registryRunId);
@@ -2828,7 +3231,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         templateArgs !== resolvedArgs && hasReferencePlaceholder(templateArgs)
           ? serializeForComparison(resolvedArgs)
           : undefined;
-      const preResult: AggregatedHookResult | undefined =
+      const rawPreResult: AggregatedHookResult | undefined =
         hookRegistry == null
           ? {
             additionalContexts: [],
@@ -2857,7 +3260,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           }).catch((): AggregatedHookResult | undefined =>
             approvalReviewEvidence == null &&
               !isBackgroundDenyMode(this.humanInTheLoop)
-              ? undefined
+              ? {
+                hasHookFailures: true,
+                additionalContexts: [],
+                injectedMessages: [],
+                errors: [],
+              }
               : {
                 decision: 'deny',
                 reason: isBackgroundDenyMode(this.humanInTheLoop)
@@ -2871,6 +3279,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 errors: [],
               }
           );
+
+      const preResult =
+        rawPreResult == null ? undefined : this.askOnHookFailure(rawPreResult);
 
       if (
         beforeHook != null &&
@@ -3184,6 +3595,57 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 approvalBaseline
               ),
             };
+            const editedReferenceError = this.unresolvedReferenceMessage(
+              call,
+              inputResolution,
+              referenceView
+            );
+            if (editedReferenceError != null)
+              return persistOutput(editedReferenceError);
+            const editedArgs = effectiveCall.args as Record<string, unknown>;
+            const editedBaseline =
+              referenceView == null
+                ? undefined
+                : snapshotResolvedArgs(editedArgs);
+            const beforeRecheck = serializeForComparison(editedArgs);
+            const recheck = await this.recheckEditedInput({
+              call,
+              args: editedArgs,
+              stepId,
+              turn,
+              runId,
+              threadId,
+            });
+            const newContexts = recheck.additionalContexts.filter(
+              (context) => !preResult.additionalContexts.includes(context)
+            );
+            replayAdditionalContexts.push(...newContexts);
+            batchContext.additionalContextsSink?.push(...newContexts);
+            if (recheck.decision === 'deny') {
+              return persistOutput(
+                this.blockDirectCall({
+                  call,
+                  resolvedArgs: editedArgs,
+                  reason: recheck.reason ?? 'Blocked by hook',
+                  hookRegistry,
+                  runId,
+                  threadId,
+                }),
+                editedArgs
+              );
+            }
+            /** As in the first pass, a hook may also edit the input in place. */
+            const recheckedArgs = recheck.updatedInput ?? editedArgs;
+            if (
+              recheck.updatedInput != null ||
+              serializeForComparison(editedArgs) !== beforeRecheck
+            ) {
+              templateArgs = recheckedArgs;
+            }
+            effectiveCall = {
+              ...call,
+              args: resolveDirectArgs(recheckedArgs, editedBaseline),
+            };
             // fall through to executing the edited call
           }
           if (declaredType !== 'approve' && declaredType !== 'edit') {
@@ -3395,6 +3857,72 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
    * deny path looks identical whether the block came from `'deny'` or
    * from a fail-closed/`'reject'`/policy-violation path.
    */
+  /**
+   * A foreground PreToolUse hook that threw or timed out leaves no decision, which would run
+   * the tool unguarded. Coerce that to `ask` so the approval prompt (or the no-channel block)
+   * decides. Background deny runs block on `hasHookFailures` before reaching this.
+   */
+  private askOnHookFailure(result: AggregatedHookResult): AggregatedHookResult {
+    if (
+      result.hasHookFailures !== true ||
+      result.decision === 'deny' ||
+      result.decision === 'ask' ||
+      this.humanInTheLoop?.enabled !== true ||
+      isBackgroundDenyMode(this.humanInTheLoop)
+    ) {
+      return result;
+    }
+    return {
+      ...result,
+      decision: 'ask',
+      reason: 'Approval policy could not be evaluated',
+    };
+  }
+
+  /**
+   * Runs the `PreToolUse` hooks on arguments an approver edited, which the hooks
+   * have not seen. A deny and an `updatedInput` rewrite apply as usual; an ask
+   * needs no second prompt, since the approver has just answered it. One-shot
+   * hooks already ran for this call and are not run again. The edit may contain
+   * a hook's earlier rewrite, so rewrites should give the same result twice.
+   */
+  private async recheckEditedInput(args: {
+    call: ToolCall;
+    args: Record<string, unknown>;
+    stepId: string;
+    turn: number;
+    runId: string;
+    threadId: string | undefined;
+  }): Promise<AggregatedHookResult> {
+    const { call, stepId, turn, runId, threadId } = args;
+    const unchanged: AggregatedHookResult = {
+      additionalContexts: [],
+      injectedMessages: [],
+      errors: [],
+    };
+    if (this.hookRegistry?.hasHookFor('PreToolUse', runId) !== true) {
+      return unchanged;
+    }
+    return executeHooks({
+      registry: this.hookRegistry,
+      input: {
+        hook_event_name: 'PreToolUse',
+        runId,
+        threadId,
+        agentId: this.agentId,
+        executionContext: this.executionContext,
+        executingAgentId: this.executingAgentId,
+        toolName: call.name,
+        toolInput: args.args,
+        toolUseId: call.id ?? '',
+        stepId,
+        turn,
+      },
+      sessionId: runId,
+      matchQuery: call.name,
+    }).catch(() => unchanged);
+  }
+
   private blockDirectCall(args: {
     call: ToolCall;
     resolvedArgs: Record<string, unknown>;
@@ -3660,7 +4188,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       string,
       ReadonlyMap<string, string>
     >,
-    errorOwnership?: ToolErrorOwnership
+    errorOwnership?: ToolErrorOwnership,
+    dispatcherCalls?: ReadonlyDispatcherCallMap
   ): Promise<void> {
     const ownership = errorOwnership ?? this.looseErrorOwnership;
     for (let i = 0; i < calls.length; i++) {
@@ -3784,7 +4313,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             id: stepId,
             index: turn,
             type: 'tool_call' as const,
-            tool_call,
+            tool_call: this.toModelToolCall(tool_call, dispatcherCalls),
             completed_at: Date.now(),
           },
         },
@@ -3900,9 +4429,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           unresolvedByCallId.set(call.id, pre.unresolved);
         }
       } else if (registry != null) {
-        const options = {
-          substituteIntentKey: this.toolDeclaresBusinessIntent(call.name),
-        };
+        const options = this.getReferenceOptions(call);
         const { resolved, unresolved } = referenceView!.resolve(
           originalArgs,
           options
@@ -4097,10 +4624,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 onceReplayKey: approvalReplayKey,
                 onceReplaySessionId: approvalReplaySessionId,
               }).catch(
-                (): AggregatedHookResult =>
-                  isBackgroundDenyMode(this.humanInTheLoop)
-                    ? { ...HOOK_FALLBACK, hasHookFailures: true }
-                    : HOOK_FALLBACK
+                (): AggregatedHookResult => ({
+                  ...HOOK_FALLBACK,
+                  hasHookFailures: true,
+                })
               );
             })
           );
@@ -4191,7 +4718,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             undefined,
             undefined,
             undefined,
-            item.args
+            item.args,
+            batchContext.dispatcherCalls
           );
           if (hookRegistry?.hasHookFor('PermissionDenied', runId) === true) {
             executeHooks({
@@ -4235,9 +4763,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             (before != null && serializeForComparison(nextArgs) !== before);
           const { resolved, unresolved } = referenceView!.resolve(nextArgs, {
             previouslyResolved: referenceBaselines?.get(entry),
-            substituteIntentKey: this.toolDeclaresBusinessIntent(
-              entry.call.name
-            ),
+            ...this.getReferenceOptions(entry.call),
           });
           entry.args = this.coerceEventToolArgs(
             entry.call.name,
@@ -4279,7 +4805,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }> = [];
 
       for (let i = 0; i < preToolCalls.length; i++) {
-        const hookResult = preResults[i];
+        const hookResult = this.askOnHookFailure(preResults[i]);
         const entry = preToolCalls[i];
 
         for (const ctx of hookResult.additionalContexts) {
@@ -4587,7 +5113,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               entry.call.name,
               persistedArgs(entry.call.id, entry.args),
               truncatedResponse,
-              config
+              config,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              batchContext.dispatcherCalls
             );
             continue;
           }
@@ -4620,6 +5152,28 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             }
             applyInputOverride(entry, updatedInput as Record<string, unknown>);
             if (rejectReferences(entry)) continue;
+            referenceBaselines?.set(entry, snapshotResolvedArgs(entry.args));
+            const recheck = await this.recheckEditedInput({
+              call: entry.call,
+              args: entry.args,
+              stepId: entry.stepId,
+              turn: this.toolUsageCount.get(entry.call.name) ?? 0,
+              runId,
+              threadId,
+            });
+            for (const context of recheck.additionalContexts) {
+              if (!batchAdditionalContexts.includes(context)) {
+                batchAdditionalContexts.push(context);
+              }
+            }
+            if (recheck.decision === 'deny') {
+              blockEntry(entry, recheck.reason ?? 'Blocked by hook');
+              continue;
+            }
+            if (recheck.updatedInput != null || referenceView != null) {
+              applyInputOverride(entry, recheck.updatedInput ?? entry.args);
+              if (rejectReferences(entry)) continue;
+            }
             approvedEntries.push(entry);
             continue;
           }
@@ -4684,7 +5238,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         undefined,
         undefined,
         undefined,
-        rejection.additional_kwargs as t.ToolMessageRefMetadata
+        rejection.additional_kwargs as t.ToolMessageRefMetadata,
+        undefined,
+        batchContext.dispatcherCalls
       );
     }
     const injected: BaseMessage[] = [];
@@ -4842,7 +5398,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             request,
             config,
             earlyRefMeta,
-            persistedArgs(result.toolCallId, request.args)
+            persistedArgs(result.toolCallId, request.args),
+            batchContext.dispatcherCalls
           ).then(
             (dispatched) => {
               if (!dispatched) {
@@ -5209,7 +5766,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             }),
             receivedAtById.get(result.toolCallId) ?? result.received_at,
             refMeta,
-            request?.args
+            request?.args,
+            batchContext.dispatcherCalls
           );
         }
 
@@ -5503,6 +6061,22 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       : { args: serialized, resolved_args: resolved };
   }
 
+  /** How `{{tool<i>turn<n>}}` references in a call's arguments are resolved. */
+  private getReferenceOptions({ name, id }: ToolCall): ResolveOptions {
+    return {
+      substituteIntentKey: this.toolDeclaresBusinessIntent(name),
+      call: { name, id: id ?? '', defaultLang: this.getDefaultLang(name) },
+    };
+  }
+
+  /** The default a tool declares for its `lang` parameter, if it has one. */
+  private getDefaultLang(name: string): string | undefined {
+    const instance = this.toolMap.get(name) as
+      | { schema?: { properties?: { lang?: { default?: string } } } }
+      | undefined;
+    return instance?.schema?.properties?.lang?.default;
+  }
+
   /**
    * Whether `name`'s own schema declares a BUSINESS parameter called
    * `intent` (declared, and not the injected label contract — see
@@ -5543,7 +6117,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     outcome?: string,
     receivedAt?: number,
     refMeta?: t.ToolMessageRefMetadata,
-    resolvedArgs?: Record<string, unknown>
+    resolvedArgs?: Record<string, unknown>,
+    dispatcherCalls?: ReadonlyDispatcherCallMap
   ): Promise<boolean> {
     const stepId = this.toolCallStepIds?.get(toolCallId) ?? '';
     if (!stepId) {
@@ -5555,6 +6130,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       );
     }
 
+    const fallbackDispatched =
+      dispatcherCalls?.get(toolCallId) == null
+        ? this.buildRefusedDispatchedMetadata(toolName, args)
+        : undefined;
+
     const dispatched = await safeDispatchCustomEvent(
       GraphEvents.ON_RUN_STEP_COMPLETED,
       {
@@ -5562,15 +6142,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           id: stepId,
           index: turn ?? this.toolUsageCount.get(toolName) ?? 0,
           type: 'tool_call' as const,
-          tool_call: {
-            ...this.buildCompletionArgs(args, resolvedArgs),
-            name: toolName,
-            id: toolCallId,
-            ...buildCompletionRefFields(refMeta),
-            output,
-            progress: 1,
-            ...(outcome != null && { outcome }),
-          } as t.ProcessedToolCall,
+          tool_call: this.toModelToolCall(
+            {
+              ...this.buildCompletionArgs(args, resolvedArgs),
+              name: toolName,
+              id: toolCallId,
+              ...buildCompletionRefFields(refMeta),
+              output,
+              progress: 1,
+              ...(outcome != null && { outcome }),
+              ...(fallbackDispatched != null && {
+                dispatched: fallbackDispatched,
+              }),
+            } as t.ProcessedToolCall,
+            dispatcherCalls
+          ),
           completed_at: receivedAt ?? Date.now(),
         },
       },
@@ -5591,7 +6177,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     request: t.ToolCallRequest,
     config: RunnableConfig,
     refMeta?: t.ToolMessageRefMetadata,
-    persistedArgs?: Record<string, unknown>
+    persistedArgs?: Record<string, unknown>,
+    dispatcherCalls?: ReadonlyDispatcherCallMap
   ): Promise<boolean> {
     const output =
       result.status === 'error'
@@ -5618,7 +6205,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       }),
       result.received_at,
       refMeta,
-      request.args
+      request.args,
+      dispatcherCalls
     );
   }
 
@@ -5978,13 +6566,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
    * captured locally by the caller. Both are threaded so concurrent
    * invocations cannot race on shared mutable state.
    */
-  private async executeViaEvent(
+  private async executeEventBatch(
     toolCalls: ToolCall[],
     config: RunnableConfig,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    input: any,
     batchContext: DispatchBatchContext = {}
-  ): Promise<T> {
+  ): Promise<{ toolMessages: ToolMessage[]; injected: BaseMessage[] }> {
     if (this.canDeferReadFile(toolCalls, config)) {
       const primaryIndices: number[] = [];
       const readFileIndices: number[] = [];
@@ -6012,27 +6598,38 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         config,
         sliceBatchContext(readFileIndices)
       );
-      const orderedToolMessages: BaseMessage[] = new Array(toolCalls.length);
+      const orderedToolMessages: ToolMessage[] = new Array(toolCalls.length);
       primaryIndices.forEach((origIdx, k) => {
         orderedToolMessages[origIdx] = primaryResult.toolMessages[k];
       });
       readFileIndices.forEach((origIdx, k) => {
         orderedToolMessages[origIdx] = readFileResult.toolMessages[k];
       });
-      const outputs: BaseMessage[] = [
-        ...orderedToolMessages,
-        ...primaryResult.injected,
-        ...readFileResult.injected,
-      ];
-      return (Array.isArray(input) ? outputs : { messages: outputs }) as T;
+      return {
+        toolMessages: orderedToolMessages,
+        injected: [...primaryResult.injected, ...readFileResult.injected],
+      };
     }
 
-    const { toolMessages, injected } = await this.dispatchToolEvents(
+    return this.dispatchToolEvents(toolCalls, config, batchContext);
+  }
+
+  private async executeViaEvent(
+    toolCalls: ToolCall[],
+    config: RunnableConfig,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    input: any,
+    batchContext: DispatchBatchContext = {}
+  ): Promise<T> {
+    const { toolMessages, injected } = await this.executeEventBatch(
       toolCalls,
       config,
       batchContext
     );
-    const outputs: BaseMessage[] = [...toolMessages, ...injected];
+    const outputs = this.toModelMessages(
+      [...toolMessages, ...injected],
+      batchContext.dispatcherCalls
+    );
     return (Array.isArray(input) ? outputs : { messages: outputs }) as T;
   }
 
@@ -6144,18 +6741,54 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
      *  otherwise overwrite the replacement message). */
     let promotedAiMessage: AIMessage | undefined;
     let invalidCallResults: ToolMessage[] = [];
+    const dispatcherCalls: DispatcherCallMap = new Map();
+    const rewrittenDispatches = new Map<string, ModelToolCall>();
 
     if (this.isSendInput(input)) {
+      const sendRefusals = new Map<ToolCall, string>();
+      const sendRewrites = new Map<string, ModelToolCall>();
+      const [sendCall] = this.unwrapDispatcherCalls(
+        [input.lg_tool_call],
+        sendRefusals,
+        sendRewrites,
+        dispatcherCalls
+      );
+      // A Send carries no assistant message to rewrite, so a direct call to a
+      // deferred tool keeps the target's name in its result.
+      for (const id of sendRewrites.keys()) {
+        dispatcherCalls.delete(id);
+      }
+      const sendRefusal = sendRefusals.get(sendCall);
+      if (sendRefusal != null) {
+        const refusedOutput = this.createRefusedToolMessage(
+          sendCall,
+          sendRefusal
+        );
+        if (
+          sendCall.id != null &&
+          (this.toolCallStepIds?.get(sendCall.id) ?? '') !== ''
+        ) {
+          await this.dispatchStepCompleted(
+            sendCall.id,
+            sendCall.name,
+            sendCall.args,
+            refusedOutput.content as string,
+            config
+          );
+        }
+        return { messages: [refusedOutput] } as T;
+      }
       const isLocalTool =
-        this.directToolNames?.has(input.lg_tool_call.name) === true ||
-        this.shouldHandleUnknownHandoffLocally(input.lg_tool_call.name);
+        this.directToolNames?.has(sendCall.name) === true ||
+        this.shouldHandleUnknownHandoffLocally(sendCall.name);
       if (this.eventDrivenMode && !isLocalTool) {
-        return this.executeViaEvent([input.lg_tool_call], config, input, {
+        return this.executeViaEvent([sendCall], config, input, {
           batchIndices: [0],
           turn,
           batchScopeId,
           preBatchSnapshot: batchReferenceSnapshot,
           addToolDefinitions,
+          dispatcherCalls,
         });
       }
       // Same per-batch sink the message-state branches use so
@@ -6180,7 +6813,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             getToolBatchReplayScope(config)
           );
       const sendOutput = await this.runDirectToolWithLifecycleHooks(
-        input.lg_tool_call,
+        sendCall,
         config,
         {
           batchIndex: 0,
@@ -6193,6 +6826,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           additionalContextsSink: directAdditionalContexts,
           replayBatchKey: sendReplayBatchKey,
           runInput: sendState as T,
+          dispatcherCalls,
         }
       );
       outputs =
@@ -6211,14 +6845,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           ]
           : [sendOutput];
       await this.handleRunToolCompletions(
-        [input.lg_tool_call],
+        [sendCall],
         // Pass only the tool output to completion handling; the
         // HumanMessage isn't a tool result.
         [sendOutput],
         config,
         resolvedArgsByCallId,
         codeSessionBaselineByCallId,
-        errorOwnership
+        errorOwnership,
+        dispatcherCalls
       );
     } else {
       let messages: BaseMessage[];
@@ -6232,17 +6867,20 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         );
       }
 
-      const toolMessageIds: Set<string> = new Set(
-        messages
-          .filter((msg) => msg._getType() === 'tool')
-          .map((msg) => (msg as ToolMessage).tool_call_id)
-      );
-
       const assistantBatch = findAssistantBatch(messages);
       if (assistantBatch == null) {
         throw new Error('ToolNode only accepts AIMessages as input.');
       }
       const aiMessage = assistantBatch.message;
+      /** Providers may repeat a call id in a later round, so only results that
+       *  follow this assistant message answer its calls. */
+      const toolMessageIds = new Set<string>();
+      for (let i = assistantBatch.index + 1; i < messages.length; i++) {
+        const message = messages[i];
+        if (message._getType() === 'tool') {
+          toolMessageIds.add((message as ToolMessage).tool_call_id);
+        }
+      }
       replayBatchKey =
         getToolBatchReplayScope(config) == null
           ? undefined
@@ -6251,36 +6889,49 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             getToolBatchReplayScope(config)
           );
 
+      const refusedDispatches = new Map<ToolCall, string>();
+      const toolCalls = this.unwrapDispatcherCalls(
+        aiMessage.tool_calls ?? [],
+        refusedDispatches,
+        rewrittenDispatches,
+        dispatcherCalls,
+        toolMessageIds
+      );
+
       if (this.loadRuntimeTools) {
-        const { tools, toolMap } = this.loadRuntimeTools(
-          aiMessage.tool_calls ?? []
-        );
+        const { tools, toolMap } = this.loadRuntimeTools(toolCalls);
         this.toolMap =
           toolMap ?? new Map(tools.map((tool) => [tool.name, tool]));
         this.applyToolExecutionOverrides();
       }
 
       const replayCallPositions = new Map(
-        (aiMessage.tool_calls ?? []).map((call, i) => [call, i])
+        toolCalls.map((call, i) => [call, i])
       );
-      const filteredCalls =
-        aiMessage.tool_calls?.filter((call) => {
-          /**
-           * Filter out:
-           * 1. Already processed tool calls (present in toolMessageIds)
-           * 2. Server tool calls (e.g., web_search with IDs starting with 'srvtoolu_')
-           *    which are executed by the provider's API and don't require invocation
-           */
-          return (
-            (call.id == null ||
-              call.id === '' ||
-              !toolMessageIds.has(call.id)) &&
-            !(
-              call.id?.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ??
-              false
-            )
+      const refusedCalls: ToolCall[] = [];
+      const refusedCallsById = new Map<string, ToolCall>();
+      const filteredCalls = toolCalls.filter((call) => {
+        /**
+         * Filter out:
+         * 1. Already processed tool calls (present in toolMessageIds)
+         * 2. Server tool calls (e.g., web_search with IDs starting with 'srvtoolu_')
+         *    which are executed by the provider's API and don't require invocation
+         * 3. Refused dispatcher calls, answered with an error below
+         */
+        const pending =
+          (call.id == null || call.id === '' || !toolMessageIds.has(call.id)) &&
+          !(
+            call.id?.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ?? false
           );
-        }) ?? [];
+        if (pending && refusedDispatches.has(call)) {
+          refusedCalls.push(call);
+          if (call.id != null && call.id !== '') {
+            refusedCallsById.set(call.id, call);
+          }
+          return false;
+        }
+        return pending;
+      });
 
       /**
        * Synthesize error results for `invalid_tool_calls` — calls whose
@@ -6333,6 +6984,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             tool_call_id: call.id!,
           })
       );
+      for (const call of refusedCalls) {
+        invalidCallResults.push(
+          this.createRefusedToolMessage(call, refusedDispatches.get(call) ?? '')
+        );
+      }
 
       /**
        * Promote the answered invalid calls into well-formed `tool_calls` on a
@@ -6374,6 +7030,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             ),
           })
           : undefined;
+      if (rewrittenDispatches.size > 0) {
+        if (canPromoteInvalidCalls && canRewriteToolCalls(aiMessage)) {
+          promotedAiMessage = rewriteDispatchedToolCalls(
+            promotedAiMessage ?? aiMessage,
+            rewrittenDispatches
+          );
+        } else {
+          // The history keeps the direct call, so its result keeps the
+          // target's name, as for a Send.
+          for (const id of rewrittenDispatches.keys()) {
+            dispatcherCalls.delete(id);
+          }
+          rewrittenDispatches.clear();
+        }
+      }
 
       if (this.eventDrivenMode && filteredCalls.length > 0) {
         const directToolNames = this.directToolNames;
@@ -6397,13 +7068,18 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           }
         }
 
-        if (directEntries.length === 0 && invalidCallResults.length === 0) {
+        if (
+          directEntries.length === 0 &&
+          invalidCallResults.length === 0 &&
+          promotedAiMessage == null
+        ) {
           return this.executeViaEvent(filteredCalls, config, input, {
             batchIndices: eventEntries.map((entry) => entry.batchIndex),
             turn,
             batchScopeId,
             preBatchSnapshot: batchReferenceSnapshot,
             addToolDefinitions,
+            dispatcherCalls,
           });
         }
 
@@ -6445,11 +7121,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             if (entry.call.id != null) {
               const { resolved, unresolved } = preBatchSnapshot.resolve(
                 entry.call.args as Record<string, unknown>,
-                {
-                  substituteIntentKey: this.toolDeclaresBusinessIntent(
-                    entry.call.name
-                  ),
-                }
+                this.getReferenceOptions(entry.call)
               );
               preResolvedEventArgs.set(entry.call.id, {
                 resolved: resolved as Record<string, unknown>,
@@ -6482,6 +7154,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 replayCallPositions,
                 approvalScopeCallIds,
                 runInput: input as T,
+                dispatcherCalls,
               }
             )
             : [];
@@ -6513,7 +7186,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             config,
             resolvedArgsByCallId,
             codeSessionBaselineByCallId,
-            errorOwnership
+            errorOwnership,
+            dispatcherCalls
           );
           for (let i = 0; i < directCalls.length; i++) {
             const settled = settledDirectResults?.get(
@@ -6530,13 +7204,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
 
         const eventResult =
           eventCalls.length > 0
-            ? await this.dispatchToolEvents(eventCalls, config, {
+            ? await this.executeEventBatch(eventCalls, config, {
               batchIndices: eventIndices,
               turn,
               batchScopeId,
               preResolvedArgs: preResolvedEventArgs,
               preBatchSnapshot,
               addToolDefinitions,
+              dispatcherCalls,
             })
             : {
               toolMessages: [] as ToolMessage[],
@@ -6595,6 +7270,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             replayCallPositions,
             approvalScopeCallIds,
             runInput: input as T,
+            dispatcherCalls,
           }
         );
         await this.handleRunToolCompletions(
@@ -6603,7 +7279,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           config,
           resolvedArgsByCallId,
           codeSessionBaselineByCallId,
-          errorOwnership
+          errorOwnership,
+          dispatcherCalls
         );
         // Append accumulated additionalContexts as a single
         // HumanMessage so the next model turn sees them. Codex P2 #39.
@@ -6645,12 +7322,19 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         await this.dispatchStepCompleted(
           result.tool_call_id,
           result.name ?? 'unknown',
-          {},
+          refusedCallsById.get(result.tool_call_id)?.args ?? {},
           typeof result.content === 'string' ? result.content : '',
           config
         );
       }
+      /** The batch finished, so no resume can re-enter it: a later round that
+       *  repeats one of these ids takes a turn of its own. */
+      for (const call of filteredCalls) {
+        this.directPathTurns.delete(call.id ?? '');
+      }
     }
+
+    outputs = this.toModelMessages(outputs, dispatcherCalls);
 
     if (!outputs.some(isCommand)) {
       if (replayBatchKey != null) {
@@ -6660,14 +7344,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     }
 
     /**
-     * Carry the invalid-call promotion into handoff commands. A handoff
-     * tool's Command snapshots `update.messages` from the PRE-promotion
-     * state (MultiAgentGraph builds a filtered same-id copy of the original
-     * AI message), and commands apply after the sibling reducer updates —
-     * so the stale copy would overwrite the replacement message, and a
-     * Send handoff's child state could omit the synthesized results
-     * entirely. Patch each command's same-id AI message with the promotion
-     * and append any missing synthesized results.
+     * Carry the invalid-call promotion and direct-call dispatcher rewrites into
+     * handoff commands. A handoff tool's Command snapshots `update.messages`
+     * from the PRE-promotion state (MultiAgentGraph builds a filtered same-id
+     * copy of the original AI message), and commands apply after the sibling
+     * reducer updates, so the stale copy would overwrite the replacement
+     * message, and a Send handoff's child state could omit the synthesized
+     * results entirely. Patch each command's same-id AI message with the
+     * rewrite/promotion and append any missing synthesized results.
      */
     if (promotedAiMessage != null) {
       outputs = outputs.map((output) =>
@@ -6675,11 +7359,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           ? patchCommandUpdateForPromotedInvalidCalls(
             output,
               promotedAiMessage!,
-              invalidCallResults
+              invalidCallResults,
+              rewrittenDispatches
           )
           : output
       );
     }
+
+    const batchMessages = outputs.flatMap((output) =>
+      isCommand(output) ? getCommandToolMessages(output) : [output]
+    );
+    outputs = outputs.map((output) =>
+      isCommand(output)
+        ? addBatchMessagesToHandoff(output, batchMessages)
+        : output
+    );
 
     const combinedOutputs: (
       | { messages: BaseMessage[] }
@@ -6985,31 +7679,58 @@ function normalizeInvalidCallName(name: string | undefined | null): string {
  * copy's own `tool_calls` narrowing (parallel handoffs filter to a single
  * call) is preserved. Commands without a same-id AI message pass through.
  */
-function patchCommandUpdateForPromotedInvalidCalls(
-  command: Command,
-  promoted: AIMessage,
-  invalidResults: ToolMessage[]
-): Command {
-  const update = command.update as { messages?: BaseMessage[] } | undefined;
-  const messages = update?.messages;
-  if (
-    !Array.isArray(messages) ||
-    promoted.id == null ||
-    invalidResults.length === 0
-  ) {
-    return command;
+function coerceCommandMessageEntry(entry: unknown): BaseMessage | undefined {
+  if (entry == null) {
+    return undefined;
   }
-  const hasSameIdAiMessage = messages.some(
-    (msg) => isAIMessage(msg) && msg.id === promoted.id
+  if (isBaseMessage(entry)) {
+    return entry;
+  }
+  try {
+    return coerceMessageLikeToMessage(entry as BaseMessageLike);
+  } catch {
+    return undefined;
+  }
+}
+
+function patchMessageListForPromotedInvalidCalls(
+  rawMessages: unknown,
+  promoted: AIMessage,
+  invalidResults: ToolMessage[],
+  rewrittenDispatches: ReadonlyMap<string, ModelToolCall>
+): unknown {
+  if (rawMessages == null) {
+    return undefined;
+  }
+  const isArray = Array.isArray(rawMessages);
+  const rawList: unknown[] = isArray ? rawMessages : [rawMessages];
+  const entries = rawList.map((entry) => ({
+    raw: entry,
+    coerced: coerceCommandMessageEntry(entry),
+  }));
+  const hasSameIdAiMessage = entries.some(
+    ({ coerced }) =>
+      coerced != null && isAIMessage(coerced) && coerced.id === promoted.id
   );
   if (!hasSameIdAiMessage) {
-    return command;
+    return undefined;
   }
-  const next: BaseMessage[] = messages.map((msg) => {
-    if (!isAIMessage(msg) || msg.id !== promoted.id) {
-      return msg;
+  const next: unknown[] = entries.map(({ raw, coerced }) => {
+    if (
+      coerced == null ||
+      !isAIMessage(coerced) ||
+      coerced.id !== promoted.id
+    ) {
+      return coerced ?? raw;
     }
-    const existingIds = new Set((msg.tool_calls ?? []).map((call) => call.id));
+    const base =
+      rewrittenDispatches.size > 0
+        ? rewriteDispatchedToolCalls(coerced, rewrittenDispatches)
+        : coerced;
+    if (invalidResults.length === 0) {
+      return base;
+    }
+    const existingIds = new Set((base.tool_calls ?? []).map((call) => call.id));
     const promotedEntries = invalidResults
       .filter((result) => !existingIds.has(result.tool_call_id))
       .map((result) => ({
@@ -7019,29 +7740,197 @@ function patchCommandUpdateForPromotedInvalidCalls(
         type: 'tool_call' as const,
       }));
     return new AIMessage({
-      id: msg.id,
+      id: base.id,
       content: promoted.content,
-      name: msg.name,
-      additional_kwargs: msg.additional_kwargs,
-      response_metadata: msg.response_metadata,
-      usage_metadata: msg.usage_metadata,
-      tool_calls: [...(msg.tool_calls ?? []), ...promotedEntries],
+      name: base.name,
+      additional_kwargs: base.additional_kwargs,
+      response_metadata: base.response_metadata,
+      usage_metadata: base.usage_metadata,
+      tool_calls: [...(base.tool_calls ?? []), ...promotedEntries],
       invalid_tool_calls: promoted.invalid_tool_calls,
     });
   });
   const presentResultIds = new Set(
     next
-      .filter((msg): msg is ToolMessage => msg._getType() === 'tool')
+      .filter((msg): msg is ToolMessage => ToolMessage.isInstance(msg))
       .map((msg) => msg.tool_call_id)
   );
   const missingResults = invalidResults.filter(
     (result) => !presentResultIds.has(result.tool_call_id)
   );
+  const combined = [...next, ...missingResults];
+  return isArray || combined.length !== 1 ? combined : combined[0];
+}
+
+function patchCommandUpdateForPromotedInvalidCalls(
+  command: Command,
+  promoted: AIMessage,
+  invalidResults: ToolMessage[],
+  rewrittenDispatches: ReadonlyMap<string, ModelToolCall> = new Map()
+): Command {
+  if (
+    promoted.id == null ||
+    (invalidResults.length === 0 && rewrittenDispatches.size === 0)
+  ) {
+    return command;
+  }
+  let updateChanged = false;
+  let nextUpdate = command.update;
+  if (Array.isArray(command.update)) {
+    const mappedTuples = (command.update as unknown[]).map((entry) => {
+      if (
+        !Array.isArray(entry) ||
+        entry[0] !== 'messages' ||
+        entry[1] == null
+      ) {
+        return { entry, changed: false };
+      }
+      const patched = patchMessageListForPromotedInvalidCalls(
+        entry[1],
+        promoted,
+        invalidResults,
+        rewrittenDispatches
+      );
+      if (patched == null) {
+        return { entry, changed: false };
+      }
+      return { entry: [entry[0], patched, ...entry.slice(2)], changed: true };
+    });
+    if (mappedTuples.some((item) => item.changed)) {
+      updateChanged = true;
+      nextUpdate = mappedTuples.map((item) => item.entry) as Command['update'];
+    }
+  } else if (command.update != null && typeof command.update === 'object') {
+    const update = command.update as { messages?: unknown };
+    const patchedUpdateMessages =
+      update.messages != null
+        ? patchMessageListForPromotedInvalidCalls(
+          update.messages,
+          promoted,
+          invalidResults,
+          rewrittenDispatches
+        )
+        : undefined;
+    if (patchedUpdateMessages != null) {
+      updateChanged = true;
+      nextUpdate = { ...update, messages: patchedUpdateMessages };
+    }
+  }
+  const patchGotoTarget = (
+    target: unknown
+  ): { target: unknown; changed: boolean } => {
+    if (
+      !isSend(target) ||
+      target.args == null ||
+      typeof target.args !== 'object'
+    ) {
+      return { target, changed: false };
+    }
+    const sendArgs = target.args as { messages?: unknown };
+    if (sendArgs.messages == null) {
+      return { target, changed: false };
+    }
+    const patchedSendMessages = patchMessageListForPromotedInvalidCalls(
+      sendArgs.messages,
+      promoted,
+      invalidResults,
+      rewrittenDispatches
+    );
+    if (patchedSendMessages == null) {
+      return { target, changed: false };
+    }
+    return {
+      target: new Send(target.node, {
+        ...sendArgs,
+        messages: patchedSendMessages,
+      }),
+      changed: true,
+    };
+  };
+  let gotoChanged = false;
+  let nextGoto = command.goto;
+  if (Array.isArray(command.goto)) {
+    const mapped = command.goto.map(patchGotoTarget);
+    if (mapped.some((entry) => entry.changed)) {
+      gotoChanged = true;
+      nextGoto = mapped.map((entry) => entry.target) as Command['goto'];
+    }
+  } else if (command.goto != null) {
+    const mapped = patchGotoTarget(command.goto);
+    if (mapped.changed) {
+      gotoChanged = true;
+      nextGoto = mapped.target as Command['goto'];
+    }
+  }
+  if (!updateChanged && !gotoChanged) {
+    return command;
+  }
+  return new Command({
+    graph: command.graph,
+    goto: nextGoto,
+    resume: command.resume,
+    update: nextUpdate,
+  });
+}
+
+/** Tool results a command writes to the message history. */
+function getCommandToolMessages(command: Command): BaseMessage[] {
+  const update: unknown = command.update;
+  const entries: unknown[] = Array.isArray(update)
+    ? update.map((entry) =>
+      Array.isArray(entry) && entry[0] === 'messages' ? entry[1] : undefined
+    )
+    : [(update as { messages?: unknown } | null | undefined)?.messages];
+  return entries.flat().flatMap((entry) => {
+    const message = coerceCommandMessageEntry(entry);
+    return message?.getType() === 'tool' ? [message] : [];
+  });
+}
+
+/**
+ * A handoff command leaves the agent's subgraph, and the batch's other outputs
+ * do not follow it. Add them to the command's own history: the results of calls
+ * that history contains, then the messages hooks injected after the batch.
+ */
+function addBatchMessagesToHandoff(
+  command: Command,
+  batchMessages: BaseMessage[]
+): Command {
+  const update = command.update as { messages?: BaseMessage[] } | undefined;
+  if (command.graph !== Command.PARENT || !Array.isArray(update?.messages)) {
+    return command;
+  }
+  const batch = findAssistantBatch(update.messages);
+  if (batch == null) {
+    return command;
+  }
+  const openCallIds = new Set(batch.message.tool_calls?.map(({ id }) => id));
+  for (let i = batch.index + 1; i < update.messages.length; i++) {
+    const message = update.messages[i];
+    if (message.getType() === 'tool') {
+      openCallIds.delete((message as ToolMessage).tool_call_id);
+    }
+  }
+  const added = batchMessages.filter(
+    (message) =>
+      message.getType() === 'human' ||
+      (message.getType() === 'tool' &&
+        openCallIds.has((message as ToolMessage).tool_call_id))
+  );
+  if (added.length === 0) {
+    return command;
+  }
+  for (const message of added) {
+    /** Parallel recipients return these messages to one shared history, which
+     *  merges them by id. */
+    message.id ??= v4();
+    message.lc_kwargs.id = message.id;
+  }
   return new Command({
     graph: command.graph,
     goto: command.goto,
     resume: command.resume,
-    update: { ...update, messages: [...next, ...missingResults] },
+    update: { ...update, messages: [...update.messages, ...added] },
   });
 }
 
