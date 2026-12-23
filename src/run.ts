@@ -22,6 +22,7 @@ import type {
 } from '@langchain/core/messages';
 import type { StringPromptValue } from '@langchain/core/prompt_values';
 import type { RunnableConfig } from '@langchain/core/runnables';
+import type { BaseCheckpointSaver } from '@langchain/langgraph';
 import type { SubagentResumeManifest } from '@/tools/subagent/SubagentReplay';
 import type { AggregatedHookResult, HookRegistry } from '@/hooks';
 import type { MultiAgentGraph } from '@/graphs/MultiAgentGraph';
@@ -447,23 +448,69 @@ function getPersistedMessages(
   return messages;
 }
 
+/** The abort of an early stop, as LangGraph and LangChain pass it on. */
+function isStopError(error: unknown, signal?: AbortSignal): boolean {
+  if (!(error instanceof Error) || signal?.aborted !== true) return false;
+  return (
+    error === signal.reason ||
+    error.cause === signal.reason ||
+    /** What LangChain throws for an abort reason that is no `Error`. */
+    error.message === 'Aborted'
+  );
+}
+
 /**
  * Leaving the event loop early stops the run. LangGraph may report that stop as
- * an error of the stream; the caller asked for it, so it is no failure.
+ * an error of the stream; the caller asked for it, so it is no failure. Every
+ * other error is.
  */
-function stopOnBreak<T>(stream: AsyncIterable<T>): AsyncIterable<T> {
+function stopOnBreak<T>(
+  stream: AsyncIterable<T> & { signal?: AbortSignal },
+  getFailedSave: () => { error: unknown } | undefined
+): AsyncIterable<T> {
   return {
     [Symbol.asyncIterator](): AsyncIterator<T> {
       const events = stream[Symbol.asyncIterator]();
       return {
         next: () => events.next(),
         return: async (): Promise<IteratorResult<T>> => {
-          await events.return?.().catch(() => undefined);
+          try {
+            await events.return?.();
+          } catch (error) {
+            if (!isStopError(error, stream.signal)) throw error;
+          }
+          const failed = getFailedSave();
+          if (failed != null) throw failed.error;
           return { done: true, value: undefined };
         },
       };
     },
   };
+}
+
+/**
+ * When a run is stopped early, LangGraph reports the stop and drops the error of
+ * a save that failed meanwhile. This reports each failed save to the run as well.
+ */
+function watchSaves(
+  saver: BaseCheckpointSaver,
+  onFailure: (error: unknown) => void
+): BaseCheckpointSaver {
+  return new Proxy(saver, {
+    get(target, key): unknown {
+      const value: unknown = Reflect.get(target, key, target);
+      if (typeof value !== 'function' || key === 'constructor') return value;
+      if (key !== 'put' && key !== 'putWrites') return value.bind(target);
+      return async (...args: unknown[]): Promise<unknown> => {
+        try {
+          return await value.apply(target, args);
+        } catch (error) {
+          onFailure(error);
+          throw error;
+        }
+      };
+    },
+  });
 }
 
 type ResumeCommandUpdate = ConstructorParameters<typeof Command>[0]['update'];
@@ -558,6 +605,8 @@ export class Run<_T extends t.BaseGraphState> {
    * caller options, dropping the fallback checkpointer from that metadata.
    */
   private hasCheckpointer: boolean = false;
+  /** The first save that failed in the current stream. */
+  private failedSave?: { error: unknown };
   private _streamResult: t.MessageContentComplex[] | undefined;
   /**
    * Captured interrupt payload typed as `unknown` because the SDK
@@ -691,6 +740,17 @@ export class Run<_T extends t.BaseGraphState> {
       if (this.Graph) {
         this.Graph.handlerRegistry = handlerRegistry;
       }
+    }
+    const compiled = this.graphRunnable as unknown as {
+      checkpointer?: BaseCheckpointSaver | boolean | null;
+    };
+    if (
+      compiled.checkpointer != null &&
+      typeof compiled.checkpointer === 'object'
+    ) {
+      compiled.checkpointer = watchSaves(compiled.checkpointer, (error) => {
+        this.failedSave ??= { error };
+      });
     }
 
     if (config.initialSessions && this.Graph) {
@@ -1654,6 +1714,7 @@ export class Run<_T extends t.BaseGraphState> {
          * arg to `BaseGraphState`. Cast on the call so the resume path
          * type-checks without widening the wrapper for every caller.
          */
+        this.failedSave = undefined;
         const stream = graphRunnable.streamEvents(
           streamInputs as t.IState,
           { ...streamConfig, runName: graph.runName },
@@ -1664,7 +1725,7 @@ export class Run<_T extends t.BaseGraphState> {
           }
         );
 
-        for await (const event of stopOnBreak(stream)) {
+        for await (const event of stopOnBreak(stream, () => this.failedSave)) {
           const { data, metadata, ...info } = event;
           const eventName: t.EventName = info.event;
           // The batched attempt owns start and delta delivery and their deadline.

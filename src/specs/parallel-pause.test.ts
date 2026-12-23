@@ -452,4 +452,83 @@ describe('a single waiting agent', () => {
       expect(count(h.calls, 'solo')).toBe(1);
     }
   );
+
+  describe('a save that fails while a hook stops the run', () => {
+    class FailingSaver extends MemorySaver {
+      saves = 0;
+      broken = true;
+      override async put(
+        ...args: Parameters<MemorySaver['put']>
+      ): ReturnType<MemorySaver['put']> {
+        this.saves++;
+        if (this.broken) throw new Error('The checkpoint was not saved');
+        return super.put(...args);
+      }
+    }
+    const stopping = (): HookRegistry => {
+      const hooks = new HookRegistry();
+      hooks.register('PostToolUse', {
+        hooks: [
+          async () => ({ preventContinuation: true, stopReason: 'enough' }),
+        ],
+      });
+      return hooks;
+    };
+
+    test('is reported by the run', async () => {
+      const saver = new FailingSaver();
+      const run = await build(stopping()).create(saver);
+      await expect(
+        run.processStream(
+          { messages: [new HumanMessage('Hi')] },
+          config('failed-save')
+        )
+      ).rejects.toThrow('The checkpoint was not saved');
+      expect(saver.saves).toBeGreaterThan(0);
+      expect(run.getHaltReason()).toBe('enough');
+    });
+
+    test('does not make the next run of the same saver fail', async () => {
+      const saver = new FailingSaver();
+      const h = build(stopping());
+      const input = { messages: [new HumanMessage('Hi')] };
+      await expect(
+        (await h.create(saver)).processStream(input, config('first'))
+      ).rejects.toThrow('The checkpoint was not saved');
+      saver.broken = false;
+      const next = await h.create(saver);
+      await next.processStream(input, config('second'));
+      expect(next.getHaltReason()).toBe('enough');
+    });
+  });
+
+  test('an error of the stream other than the stop itself is reported', async () => {
+    const hooks = new HookRegistry();
+    hooks.register('PostToolUse', {
+      hooks: [
+        async () => ({ preventContinuation: true, stopReason: 'enough' }),
+      ],
+    });
+    const run = await build(hooks).create();
+    const graph = run.graphRunnable!;
+    const streamEvents = graph.streamEvents.bind(graph);
+    jest.spyOn(graph, 'streamEvents').mockImplementation(((
+      ...args: Parameters<typeof streamEvents>
+    ) => {
+      const stream = streamEvents(...args);
+      const events = stream[Symbol.asyncIterator]();
+      const close = events.return!.bind(events);
+      events.return = async (): ReturnType<typeof close> => {
+        await close().catch(() => undefined);
+        throw new Error('The stream could not be closed');
+      };
+      return Object.assign(stream, { [Symbol.asyncIterator]: () => events });
+    }) as typeof graph.streamEvents);
+    await expect(
+      run.processStream(
+        { messages: [new HumanMessage('Hi')] },
+        config('stream-error')
+      )
+    ).rejects.toThrow('The stream could not be closed');
+  });
 });
