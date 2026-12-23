@@ -19,14 +19,14 @@ export function resolveServingToolFiles({
   messages,
   provider,
   clientOptions,
-  override,
+  getOverride,
   getTools,
   config,
 }: {
   messages: BaseMessage[];
   provider: t.ProviderName;
   clientOptions?: t.ClientOptions;
-  override?: t.ChatModel;
+  getOverride?: () => t.ChatModel | undefined;
   getTools?: () => t.GraphTools | undefined;
   config?: RunnableConfig;
 }): ToolFileDestination {
@@ -35,7 +35,7 @@ export function resolveServingToolFiles({
   }
   try {
     const model =
-      override ??
+      getOverride?.() ??
       initializeModel({ provider, clientOptions, tools: getTools?.() });
     return resolveToolFileDestination(
       provider,

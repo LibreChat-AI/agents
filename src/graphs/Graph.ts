@@ -1432,6 +1432,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   readonly runName: string = STANDARD_GRAPH_RUN_NAME;
   overrideModel?: t.ChatModel;
   private subagentModelOverride?: t.ChatModel;
+  /** Models that agents supplied themselves, one per agent of this graph. */
+  private suppliedModels = new WeakMap<AgentContext, t.ChatModelInstance>();
   private readonly graphFactory: GraphFactory;
   private readonly supportsMultiAgentChildren: boolean;
   /** Optional compile options passed into workflow.compile() */
@@ -3483,6 +3485,19 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
   }
 
+  /** The model to use for the agent, instead of building one. */
+  private getSuppliedModel(agentContext: AgentContext): t.ChatModel | undefined {
+    if (this.overrideModel != null || agentContext.createModel == null) {
+      return this.overrideModel;
+    }
+    let model = this.suppliedModels.get(agentContext);
+    if (model == null) {
+      model = agentContext.createModel(this);
+      this.suppliedModels.set(agentContext, model);
+    }
+    return model;
+  }
+
   cleanupSignalListener(currentModel?: t.ChatModel): void {
     if (!this.signal) {
       return;
@@ -3885,7 +3900,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             messages: providerMessages,
             provider: agentContext.provider,
             clientOptions: agentContext.clientOptions,
-            override: this.overrideModel,
+            getOverride: () => this.getSuppliedModel(agentContext),
             getTools: () => this.getPreparedToolsForBinding(agentContext),
             config,
           }),
@@ -4081,7 +4096,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       const toolNameAliases = agentContext.getToolNameAliases();
 
       let model =
-        this.overrideModel ??
+        this.getSuppliedModel(agentContext) ??
         initializeModel({
           tools: toolsForBinding,
           toolNameAliases,
