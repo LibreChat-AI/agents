@@ -12,7 +12,7 @@ import { DynamicStructuredTool } from '@langchain/core/tools';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import type { AIMessageChunk } from '@langchain/core/messages';
 import type * as t from '@/types';
-import { ContentTypes, GraphEvents, Providers } from '@/common';
+import { Providers, GraphEvents, TitleMethod, ContentTypes } from '@/common';
 import { createContentAggregator } from '@/stream';
 import { AzureChatOpenAI } from '@/llm/openai';
 import { ToolEndHandler } from '@/events';
@@ -310,6 +310,50 @@ describe('Mistral typed content on Chat Completions', () => {
     );
     expect(reply?.content).toBe(ANSWER);
   });
+
+  it.each([
+    ['a typed list', (json: string) => [think(REASONING, true), text(json)]],
+    ['a string', (json: string) => json],
+  ])(
+    'reads a structured title sent as %s @scenario:mistral-structured-title',
+    async (_shape, toContent) => {
+      const fetch = createFetch([
+        () =>
+          Response.json({
+            id: 'mistral-title',
+            object: 'chat.completion',
+            created: 0,
+            model: MODEL,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: toContent('{"title":"Freelancers Explained"}'),
+                },
+                finish_reason: 'stop',
+              },
+            ],
+          }),
+      ]);
+      const config = llmConfig(fetch);
+      const run = await Run.create<t.IState>({
+        runId: 'mistral-structured-title',
+        graphConfig: { type: 'standard', llmConfig: config },
+      });
+
+      const title = await run.generateTitle({
+        provider: Providers.OPENAI,
+        inputText: 'What is a freelancer?',
+        contentParts: [{ type: ContentTypes.TEXT, text: ANSWER }],
+        titleMethod: TitleMethod.STRUCTURED,
+        skipLanguage: true,
+        clientOptions: { ...config, streaming: false } as t.ClientOptions,
+      });
+
+      expect(title.title).toBe('Freelancers Explained');
+    }
+  );
 
   it('keeps the first words on Azure Chat Completions @scenario:mistral-azure-stream-keeps-answer-start', async () => {
     const fetch = createFetch([() => toSse(answerStream)]);
