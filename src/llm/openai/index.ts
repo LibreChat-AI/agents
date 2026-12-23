@@ -148,7 +148,8 @@ type LibreChatOpenAIFields = t.ChatOpenAIFields &
     responsesPromptCacheTtl?: PromptCacheTtl;
   };
 type LibreChatAzureOpenAIFields = t.AzureOpenAIInput &
-  ManagedRequestOptions & {
+  ManagedRequestOptions &
+  Partial<Pick<t.ChatOpenAIFields, 'model' | 'completions' | 'responses'>> & {
     _lc_stream_delay?: number;
   };
 type ReasoningCallOptions = {
@@ -3294,8 +3295,10 @@ export class AzureChatOpenAI extends OriginalAzureChatOpenAI {
 
   constructor(fields?: LibreChatAzureOpenAIFields) {
     super(fields);
-    this.completions = new LibreChatAzureOpenAICompletions(fields);
-    this.responses = new LibreChatAzureOpenAIResponses(fields);
+    this.completions =
+      fields?.completions ?? new LibreChatAzureOpenAICompletions(fields);
+    this.responses =
+      fields?.responses ?? new LibreChatAzureOpenAIResponses(fields);
     this.fields = {
       ...this.fields,
       completions: this.completions,
@@ -3323,6 +3326,19 @@ export class AzureChatOpenAI extends OriginalAzureChatOpenAI {
   static lc_name(): 'LibreChatAzureOpenAI' {
     return 'LibreChatAzureOpenAI';
   }
+
+  /** LangChain's own version returns its plain `ChatOpenAI`, also from `bindTools`. */
+  override withConfig(config: Partial<t.ChatOpenAICallOptions>): this {
+    const Ctor = this.constructor as new (
+      fields?: LibreChatAzureOpenAIFields
+    ) => this;
+    const newModel = new Ctor(this.fields);
+    newModel.defaultOptions = { ...this.defaultOptions, ...config };
+    newModel._lc_stream_delay = this._lc_stream_delay;
+    newModel.firstPartyEndpoint = this.firstPartyEndpoint;
+    return newModel;
+  }
+
   /**
    * Returns backwards compatible reasoning parameters from constructor params and call options
    * @internal

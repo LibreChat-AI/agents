@@ -8,11 +8,17 @@ type Fields = {
   reasoning?: { summary: 'auto' };
 };
 
+const tool = {
+  type: 'function' as const,
+  function: { name: 'noop', parameters: { type: 'object', properties: {} } },
+};
+
 /** Sends one request and returns the path it went to. */
 async function requestedPath(
   provider: 'openai' | 'compatible' | 'azure' | 'openrouter',
   fields: Fields,
-  streaming: boolean
+  streaming: boolean,
+  withTool = false
 ): Promise<string> {
   let requested = '';
   const common = {
@@ -47,8 +53,11 @@ async function requestedPath(
         azureOpenAIApiVersion: '2025-04-01-preview',
       }),
   };
+  const model = create[provider]();
   await expect(
-    create[provider]().invoke([new HumanMessage('Hi')])
+    (withTool ? model.bindTools([tool]) : model).invoke([
+      new HumanMessage('Hi'),
+    ])
   ).rejects.toThrow('Captured');
   return requested;
 }
@@ -78,6 +87,29 @@ describe.each(providers)('which API serves a request: %s', (provider) => {
       ).toMatch(/\/responses$/);
     }
   });
+
+  it.each([false, true])(
+    'keeps the chosen API with a bound tool, streaming=%s',
+    async (streaming) => {
+      const model = 'gpt-5.6-luna';
+      expect(
+        await requestedPath(
+          provider,
+          { model, useResponsesApi: false },
+          streaming,
+          true
+        )
+      ).toMatch(/\/chat\/completions$/);
+      expect(
+        await requestedPath(
+          provider,
+          { model, useResponsesApi: true },
+          streaming,
+          true
+        )
+      ).toMatch(/\/responses$/);
+    }
+  );
 
   it('still sends what only the Responses API has to the Responses API', async () => {
     const requests: Fields[] = [{ model: 'gpt-5.6-codex' }];
