@@ -447,6 +447,25 @@ function getPersistedMessages(
   return messages;
 }
 
+/**
+ * Leaving the event loop early stops the run. LangGraph may report that stop as
+ * an error of the stream; the caller asked for it, so it is no failure.
+ */
+function stopOnBreak<T>(stream: AsyncIterable<T>): AsyncIterable<T> {
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<T> {
+      const events = stream[Symbol.asyncIterator]();
+      return {
+        next: () => events.next(),
+        return: async (): Promise<IteratorResult<T>> => {
+          await events.return?.().catch(() => undefined);
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
+}
+
 type ResumeCommandUpdate = ConstructorParameters<typeof Command>[0]['update'];
 
 function overwriteResumeRunStepState(
@@ -1645,7 +1664,7 @@ export class Run<_T extends t.BaseGraphState> {
           }
         );
 
-        for await (const event of stream) {
+        for await (const event of stopOnBreak(stream)) {
           const { data, metadata, ...info } = event;
           const eventName: t.EventName = info.event;
           // The batched attempt owns start and delta delivery and their deadline.
@@ -2199,7 +2218,7 @@ export class Run<_T extends t.BaseGraphState> {
   }
 
   /**
-   * Resume an interrupted run. `commandOptions` forwards langgraph 1.4.5
+   * Resume an interrupted run. `commandOptions` forwards langgraph
    * `Command` fields applied together with `resume` in one superstep:
    * - `update`: channel updates committed at the resume point. On a *rebuilt*
    *   Run (new instance + durable checkpointer), `update.messages` are the first
@@ -2225,7 +2244,7 @@ export class Run<_T extends t.BaseGraphState> {
       callerConfig,
       commandOptions?.update
     );
-    // langgraph 1.4.5 applies resume + state update + reroute in one superstep
+    // langgraph applies resume + state update + reroute in one superstep
     // (single checkpoint). `update`/`goto` are omitted unless the caller sets them.
     return this.processStream(
       new Command({

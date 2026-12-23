@@ -945,7 +945,10 @@ function isToolApprovalPayload(
 }
 
 /** Names the child that asks, unless a deeper one is named already. */
-function scopePayload(payload: unknown, scope: SubagentInterruptScope): unknown {
+function scopePayload(
+  payload: unknown,
+  scope: SubagentInterruptScope
+): unknown {
   return isToolApprovalPayload(payload) || isAskUserQuestionInterrupt(payload)
     ? { ...payload, subagent: payload.subagent ?? scope }
     : payload;
@@ -2162,22 +2165,28 @@ export class SubagentExecutor {
             writesByTask.set(taskId, writes);
           }
           /** Repeated unconsumed forks must persist their current owner. */
-          const reboundValue =
-            channel === INTERRUPT &&
+          const rebind = (pending: unknown): unknown =>
             approvalScope != null &&
-            value != null &&
-            typeof value === 'object' &&
-            'value' in value
+            pending != null &&
+            typeof pending === 'object' &&
+            'value' in pending
               ? {
-                ...value,
+                ...pending,
                 value: rebindToolBatchReplayPayload(
-                  value.value,
+                  pending.value,
                   approvalScope.source,
                   approvalScope.target,
                   targetThreadId
                 ),
               }
-              : value;
+              : pending;
+          /** LangGraph 1.7 saves a list of interrupts, older versions saved one. */
+          let reboundValue = value;
+          if (channel === INTERRUPT) {
+            reboundValue = Array.isArray(value)
+              ? value.map(rebind)
+              : rebind(value);
+          }
           writes.push([channel, reboundValue]);
         }
         for (const [taskId, writes] of writesByTask) {
@@ -2271,7 +2280,7 @@ export class SubagentExecutor {
                           run_id: activeRun.childRunId,
                           agent_id: activeRun.childAgentId,
                           subagent_type:
-                            binding?.subagentType ?? activeRun.childAgentId,
+                                binding?.subagentType ?? activeRun.childAgentId,
                           parent_tool_call_id: parentToolCallId,
                         }
                       ),
