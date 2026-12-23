@@ -1095,30 +1095,42 @@ function remapResponsesTextBlockIndex(
   chunk.message.lc_kwargs.content = content;
 }
 
+/**
+ * Added/summary events already stream id, type, and summary. Only merge
+ * terminal fields here so chunk concatenation does not duplicate summary.
+ * Takes precedence over LangChain's conversion, which leaves `status` out.
+ */
+function convertCompletedReasoning(
+  event: OpenAIClient.Responses.ResponseStreamEvent
+): ChatGenerationChunk | null {
+  if (
+    event.type !== 'response.output_item.done' ||
+    event.item.type !== 'reasoning'
+  ) {
+    return null;
+  }
+  return new ChatGenerationChunk({
+    text: '',
+    message: new AIMessageChunk({
+      content: [],
+      additional_kwargs: {
+        reasoning: {
+          status: event.item.status,
+          ...(typeof event.item.encrypted_content === 'string'
+            ? { encrypted_content: event.item.encrypted_content }
+            : {}),
+        },
+      },
+      response_metadata: { model_provider: 'openai' },
+    }),
+  });
+}
+
 function convertDroppedResponsesReplayOutput(
   event: OpenAIClient.Responses.ResponseStreamEvent
 ): ChatGenerationChunk | null {
   if (event.type !== 'response.output_item.done') {
     return null;
-  }
-  if (event.item.type === 'reasoning') {
-    // Added/summary events already stream id, type, and summary. Only merge
-    // terminal fields here so chunk concatenation does not duplicate summary.
-    return new ChatGenerationChunk({
-      text: '',
-      message: new AIMessageChunk({
-        content: [],
-        additional_kwargs: {
-          reasoning: {
-            status: event.item.status,
-            ...(typeof event.item.encrypted_content === 'string'
-              ? { encrypted_content: event.item.encrypted_content }
-              : {}),
-          },
-        },
-        response_metadata: { model_provider: 'openai' },
-      }),
-    });
   }
   if (!RESPONSES_REPLAY_OUTPUT_ITEM_TYPES.has(event.item.type)) {
     return null;
@@ -1305,6 +1317,7 @@ async function* convertLibreChatResponsesStream(
       }
       ensureResponsesOutputAnnotations(event);
       const convertedChunk =
+        convertCompletedReasoning(event) ??
         convertResponseEvent(event) ??
         convertDroppedResponsesReplayOutput(event);
       if (convertedChunk == null) {
@@ -3114,6 +3127,21 @@ function withLibreChatOpenAIFields(
   };
 }
 
+/**
+ * `@langchain/openai` 1.6 sends every model named `gpt-5.6` to the Responses API, even with
+ * `useResponsesApi: false` and on compatible servers that only have Chat Completions. The caller
+ * selects the API here, so this view of the model hides that name from the check. The names that
+ * exist only in the Responses API, such as Codex, still count.
+ */
+function withCallerSelectedApi<T extends { model: string }>(model: T): T {
+  if (!model.model.includes('gpt-5.6')) {
+    return model;
+  }
+  return Object.create(model, {
+    model: { value: model.model.replaceAll('gpt-5.6', 'gpt') },
+  }) as T;
+}
+
 export class ChatOpenAI extends OriginalChatOpenAI<t.ChatOpenAICallOptions> {
   protected firstPartyEndpoint?: boolean;
 
@@ -3130,6 +3158,13 @@ export class ChatOpenAI extends OriginalChatOpenAI<t.ChatOpenAICallOptions> {
     super(withLibreChatOpenAIFields(fields));
     this._lc_stream_delay = resolveStreamDelay(fields?._lc_stream_delay);
     this.firstPartyEndpoint = fields?.firstPartyEndpoint;
+  }
+
+  /** @see {@link withCallerSelectedApi} */
+  protected override _useResponsesApi(
+    options: this['ParsedCallOptions'] | undefined
+  ): boolean {
+    return super._useResponsesApi.call(withCallerSelectedApi(this), options);
   }
 
   public get exposedClient(): CustomOpenAIClient {
@@ -3262,6 +3297,13 @@ export class AzureChatOpenAI extends OriginalAzureChatOpenAI {
       this.responses as OpenAIClientDelegate,
       this._useResponsesApi(undefined)
     ) as CustomOpenAIClient;
+  }
+
+  /** @see {@link withCallerSelectedApi} */
+  protected override _useResponsesApi(
+    options: this['ParsedCallOptions'] | undefined
+  ): boolean {
+    return super._useResponsesApi.call(withCallerSelectedApi(this), options);
   }
 
   static lc_name(): 'LibreChatAzureOpenAI' {

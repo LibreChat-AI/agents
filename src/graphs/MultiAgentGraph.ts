@@ -40,6 +40,7 @@ import { withInstructionlessHandoffCue } from '@/messages/handoffCue';
 import { HandoffRouting, handoffStateAnnotation } from './handoff';
 import { serializeToolContentBounded } from '@/utils/toolContent';
 import { Constants, MULTI_AGENT_GRAPH_RUN_NAME } from '@/common';
+import { settleLazyToolCalls } from './acceptedModelResponse';
 import { StandardGraph } from './Graph';
 
 /** Pattern to extract instructions from transfer ToolMessage content */
@@ -1626,6 +1627,7 @@ export class MultiAgentGraph extends StandardGraph {
         this.handoffRouting?.restore(state.handoffState);
         let result: t.MultiAgentGraphState;
         let inputMessages = state.messages;
+        settleLazyToolCalls(inputMessages);
         const agentContext = this.agentContexts.get(agentId);
         const recursionLimitedConfig =
           this.memberRecursionLimit == null

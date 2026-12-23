@@ -142,6 +142,11 @@ import {
   getFallbackOverflowCandidates,
 } from '@/llm/invoke';
 import {
+  InvalidModelToolCallError,
+  settleLazyToolCalls,
+  snapshotAcceptedModelResponse,
+} from './acceptedModelResponse';
+import {
   hasToolOutputTracingConfig,
   resolveLangfuseConfig,
   resolveToolOutputTracingConfig,
@@ -159,10 +164,6 @@ import {
   annotateMessagesForLLM,
   ToolOutputReferenceRegistry,
 } from '@/tools/toolOutputReferences';
-import {
-  InvalidModelToolCallError,
-  snapshotAcceptedModelResponse,
-} from './acceptedModelResponse';
 import {
   collectSubagentHostArgNames,
   pickSubagentHostArgInput,
@@ -3486,7 +3487,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   }
 
   /** The model to use for the agent, instead of building one. */
-  private getSuppliedModel(agentContext: AgentContext): t.ChatModel | undefined {
+  private getSuppliedModel(
+    agentContext: AgentContext
+  ): t.ChatModel | undefined {
     if (this.overrideModel != null || agentContext.createModel == null) {
       return this.overrideModel;
     }
@@ -3817,6 +3820,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       }
 
       const { messages } = state;
+      settleLazyToolCalls(messages);
 
       const discoveredNames = extractToolDiscoveries(messages);
       if (discoveredNames.length > 0) {

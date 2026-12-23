@@ -76,6 +76,7 @@ import { renderCompactionSemanticIndex } from '@/summarization/semanticIndex';
 import { readSummarizationUsage, buildSummarizationStepUsage } from './usage';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { safeDispatchCustomEvent, emitAgentLog } from '@/utils/events';
+import { settleLazyToolCalls } from '@/graphs/acceptedModelResponse';
 import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
 import { attemptInvoke, tryFallbackProviders } from '@/llm/invoke';
 import { serializeToolContentBounded } from '@/utils/toolContent';
@@ -1624,6 +1625,7 @@ export function createSummarizeNode({
     queuedCompactionApplied?: boolean;
     queuedCompactionSummary?: t.AgentSubgraphState['queuedCompactionSummary'];
   }> => {
+    settleLazyToolCalls(state.messages);
     /** The breaker signal is captured at node ENTRY, before dispatchRunStep,
      * ON_SUMMARIZE_START, or PreCompact awaits: a sibling's trip plus a
      * prompt next run can reset the controller during one of those awaits,
@@ -2451,7 +2453,10 @@ export function applySummarizationHistoryCache(params: {
   if (params.provider === Providers.BEDROCK) {
     return addBedrockTailCacheControl(
       [...params.messages],
-      resolveBedrockPromptCacheTtl(params.promptCacheTtl, params.bedrockModelId),
+      resolveBedrockPromptCacheTtl(
+        params.promptCacheTtl,
+        params.bedrockModelId
+      ),
       { excludeToolTurns: isNovaModelId(params.bedrockModelId) }
     );
   }

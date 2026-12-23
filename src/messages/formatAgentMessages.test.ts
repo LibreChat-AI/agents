@@ -1098,8 +1098,8 @@ describe('formatAgentMessages', () => {
     expect(
       messages.flatMap(
         (message) =>
-          getProviderMessageProvenance(message)?.parts.filter((part) =>
-            part.sourceContentPartIndices?.includes(1) === true
+          getProviderMessageProvenance(message)?.parts.filter(
+            (part) => part.sourceContentPartIndices?.includes(1) === true
           ) ?? []
       )
     ).toEqual([
@@ -4631,7 +4631,7 @@ describe('formatAgentMessages', () => {
     });
 
     expect(message.content).toEqual([
-      { type: 'reasoning', reasoning: '' },
+      { type: 'reasoning', reasoning: '', id: 'rs_interrupted' },
       { type: 'text', text: 'Partial answer.' },
       {
         type: 'server_tool_call',
@@ -8664,7 +8664,9 @@ describe('formatAgentMessages provider reasoning replay', () => {
         provider_replay: {
           anthropic: {
             model,
-            blocks: [{ type: ContentTypes.THINKING, thinking: 'plan', signature }],
+            blocks: [
+              { type: ContentTypes.THINKING, thinking: 'plan', signature },
+            ],
           },
         },
       }),
@@ -8707,7 +8709,11 @@ describe('formatAgentMessages provider reasoning replay', () => {
               anthropic: {
                 model: anthropicModel,
                 blocks: [
-                  { type: ContentTypes.THINKING, thinking: '', signature: 'sig-1' },
+                  {
+                    type: ContentTypes.THINKING,
+                    thinking: '',
+                    signature: 'sig-1',
+                  },
                   { type: 'redacted_thinking', data: 'opaque' },
                 ],
               },
@@ -8721,7 +8727,9 @@ describe('formatAgentMessages provider reasoning replay', () => {
       },
     ];
 
-    const { messages, indexTokenCountMap } = format(payload, anthropicTarget, { 0: 700 });
+    const { messages, indexTokenCountMap } = format(payload, anthropicTarget, {
+      0: 700,
+    });
 
     const ai = messages.filter((message) => message.getType() === 'ai');
     expect(contentOf([ai[0]])).toEqual([
@@ -8752,7 +8760,10 @@ describe('formatAgentMessages provider reasoning replay', () => {
                     type: ContentTypes.REASONING_CONTENT,
                     reasoningText: { text: 'plan', signature: 'sig-b' },
                   },
-                  { type: ContentTypes.REASONING_CONTENT, redactedContent: 'opaque' },
+                  {
+                    type: ContentTypes.REASONING_CONTENT,
+                    redactedContent: 'opaque',
+                  },
                 ],
               },
             },
@@ -8762,7 +8773,10 @@ describe('formatAgentMessages provider reasoning replay', () => {
       },
     ];
 
-    const { messages } = format(payload, { provider: Providers.BEDROCK, model: bedrockModel });
+    const { messages } = format(payload, {
+      provider: Providers.BEDROCK,
+      model: bedrockModel,
+    });
 
     expect(contentOf(messages)).toEqual([
       {
@@ -8776,16 +8790,25 @@ describe('formatAgentMessages provider reasoning replay', () => {
   it('replays only to the provider and model that signed the blocks, and only when asked', () => {
     const payload = [turn('sig-1')];
     const sent = (target?: { provider: Providers; model: string }): boolean =>
-      JSON.stringify(format(payload, target, { 0: 50 }).messages).includes('sig-1');
+      JSON.stringify(format(payload, target, { 0: 50 }).messages).includes(
+        'sig-1'
+      );
 
     expect(sent(anthropicTarget)).toBe(true);
-    expect(sent({ provider: Providers.ANTHROPIC, model: 'claude-opus-4-8' })).toBe(false);
-    expect(sent({ provider: Providers.BEDROCK, model: bedrockModel })).toBe(false);
+    expect(
+      sent({ provider: Providers.ANTHROPIC, model: 'claude-opus-4-8' })
+    ).toBe(false);
+    expect(sent({ provider: Providers.BEDROCK, model: bedrockModel })).toBe(
+      false
+    );
     expect(sent(undefined)).toBe(false);
     // A turn that is not replayed keeps its stored weight.
     expect(
-      format(payload, { provider: Providers.BEDROCK, model: bedrockModel }, { 0: 50 })
-        .indexTokenCountMap
+      format(
+        payload,
+        { provider: Providers.BEDROCK, model: bedrockModel },
+        { 0: 50 }
+      ).indexTokenCountMap
     ).toEqual({ 0: 50 });
   });
 
@@ -8801,7 +8824,12 @@ describe('formatAgentMessages provider reasoning replay', () => {
     } as MessageContentComplex;
 
     const { messages } = format(
-      [{ role: 'assistant', content: [unsigned, { type: ContentTypes.TEXT, text: 'answer' }] }],
+      [
+        {
+          role: 'assistant',
+          content: [unsigned, { type: ContentTypes.TEXT, text: 'answer' }],
+        },
+      ],
       anthropicTarget
     );
 
@@ -8810,20 +8838,28 @@ describe('formatAgentMessages provider reasoning replay', () => {
 
   it('replays nothing before a turn whose reasoning cannot be replayed', () => {
     const sent = (payload: TPayload): string[] => [
-      ...new Set(JSON.stringify(format(payload, anthropicTarget).messages).match(/sig-\d/g)),
+      ...new Set(
+        JSON.stringify(format(payload, anthropicTarget).messages).match(
+          /sig-\d/g
+        )
+      ),
     ];
 
     expect(sent([turn('sig-1'), turn('sig-2')])).toEqual(['sig-1', 'sig-2']);
     // A signed block is bound to everything before it: a missing or foreign turn breaks the chain.
     expect(sent([turn('sig-1'), turn(), turn('sig-3')])).toEqual(['sig-3']);
-    expect(sent([turn('sig-1'), turn('sig-2', 'claude-other'), turn('sig-3')])).toEqual([
-      'sig-3',
-    ]);
+    expect(
+      sent([turn('sig-1'), turn('sig-2', 'claude-other'), turn('sig-3')])
+    ).toEqual(['sig-3']);
   });
 
   it('starts a new chain after the summary, for a retained tail and for a positional summary', () => {
     const sent = (payload: TPayload): string[] => [
-      ...new Set(JSON.stringify(format(payload, anthropicTarget).messages).match(/sig-\d/g)),
+      ...new Set(
+        JSON.stringify(format(payload, anthropicTarget).messages).match(
+          /sig-\d/g
+        )
+      ),
     ];
     const summary = (coverage?: { retainedFromMessageId: string }) =>
       ({
@@ -8832,7 +8868,9 @@ describe('formatAgentMessages provider reasoning replay', () => {
         tokenCount: 3,
         ...(coverage != null && { coverage }),
       }) as MessageContentComplex;
-    const payload = (coverage?: { retainedFromMessageId: string }): TPayload => [
+    const payload = (coverage?: {
+      retainedFromMessageId: string;
+    }): TPayload => [
       { messageId: 'm1', role: 'user', content: 'Covered question' },
       { messageId: 'm2', ...turn('sig-1') },
       {
