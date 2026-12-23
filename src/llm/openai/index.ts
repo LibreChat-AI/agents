@@ -396,13 +396,24 @@ function normalizeResponsesToolChoice<
   return { ...options, tool_choice: { type: 'function', function: { name } } };
 }
 
-/** Deployment aliases must not determine the logical model's token parameter. */
+/**
+ * Deployment aliases must not determine the logical model's token parameter.
+ * For reasoning models, LangChain replaces a limit from `modelKwargs` with
+ * `maxTokens`, even when that is unset, so the limit is put back here.
+ */
 function preserveReasoningTokenLimit(
   params: ReturnType<OriginalChatOpenAICompletions['invocationParams']>,
   model: string,
-  maxTokens: number | undefined
+  maxTokens: number | undefined,
+  modelKwargs: OriginalChatOpenAICompletions['modelKwargs']
 ): ReturnType<OriginalChatOpenAICompletions['invocationParams']> {
-  if (!isReasoningModel(model) || isReasoningModel(params.model)) {
+  if (isReasoningModel(params.model)) {
+    const configured = modelKwargs?.max_completion_tokens;
+    return maxTokens == null && configured != null
+      ? { ...params, max_completion_tokens: configured }
+      : params;
+  }
+  if (!isReasoningModel(model)) {
     return params;
   }
   const normalized = {
@@ -2149,7 +2160,8 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
           preserveReasoningTokenLimit(
             super.invocationParams(options, extra),
             this.model,
-            this.maxTokens
+            this.maxTokens,
+            this.modelKwargs
           ),
           {
             promptCacheExplicit: this.promptCacheExplicit,
@@ -2765,7 +2777,8 @@ class LibreChatAzureOpenAICompletions extends OriginalAzureChatOpenAICompletions
           preserveReasoningTokenLimit(
             super.invocationParams(options, extra),
             this.model,
-            this.maxTokens
+            this.maxTokens,
+            this.modelKwargs
           ),
           {
             promptCacheExplicit: this.promptCacheExplicit,

@@ -48,6 +48,29 @@ describe.each([ChatOpenAI, AzureChatOpenAI])(
       }
     );
 
+    it.each(
+      ['gpt-5.6-luna', 'gpt-6-sol'].flatMap((model) => [
+        { model, maxTokens: undefined, expected: 1536 },
+        { model, maxTokens: 2048, expected: 2048 },
+        { model, maxTokens: -1, expected: undefined },
+      ])
+    )(
+      'keeps a limit from modelKwargs without an alias for %j',
+      ({ model: name, maxTokens, expected }) => {
+        const model = new Model({
+          ...connection,
+          azureOpenAIApiDeploymentName: name,
+          model: name,
+          useResponsesApi: false,
+          maxTokens,
+          modelKwargs: { max_completion_tokens: 1536 },
+        });
+        const request = model.invocationParams();
+        expect(request).toHaveProperty('max_completion_tokens', expected);
+        expect(request).not.toHaveProperty('max_tokens');
+      }
+    );
+
     it('keeps ordinary Chat Completions limits unchanged', () => {
       const model = new Model({
         ...connection,
