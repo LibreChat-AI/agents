@@ -1648,6 +1648,54 @@ function attachLibreChatMessageFields(
   return message;
 }
 
+function isPerplexityBaseURL(baseURL?: string): boolean {
+  if (!baseURL) {
+    return false;
+  }
+  try {
+    return new URL(baseURL).hostname.toLowerCase() === 'api.perplexity.ai';
+  } catch {
+    return false;
+  }
+}
+
+function withPerplexityIntegrationHeader(
+  headers: OpenAIClientConfig['defaultHeaders'],
+  baseURL?: string
+): OpenAIClientConfig['defaultHeaders'] {
+  if (!isPerplexityBaseURL(baseURL)) {
+    return headers;
+  }
+  if (headers instanceof Headers) {
+    if (!headers.has('x-pplx-integration')) {
+      headers.set('X-Pplx-Integration', 'librechat');
+    }
+    return headers;
+  }
+  if (Array.isArray(headers)) {
+    const hasHeader = headers.some(
+      (entry) =>
+        Array.isArray(entry) &&
+        typeof entry[0] === 'string' &&
+        entry[0].toLowerCase() === 'x-pplx-integration'
+    );
+    return hasHeader
+      ? headers
+      : [...headers, ['X-Pplx-Integration', 'librechat']];
+  }
+  const record = (headers ?? {}) as Record<string, string | null | undefined>;
+  const hasHeader = Object.keys(record).some(
+    (key) => key.toLowerCase() === 'x-pplx-integration'
+  );
+  if (hasHeader) {
+    return headers;
+  }
+  return {
+    ...record,
+    'X-Pplx-Integration': 'librechat',
+  };
+}
+
 function getCustomOpenAIClientOptions(
   owner: OpenAIClientOwner,
   options?: OpenAICoreRequestOptions
@@ -1668,7 +1716,10 @@ function getCustomOpenAIClientOptions(
       delete params.baseURL;
     }
 
-    params.defaultHeaders = getHeadersWithUserAgent(params.defaultHeaders);
+    params.defaultHeaders = withPerplexityIntegrationHeader(
+      getHeadersWithUserAgent(params.defaultHeaders),
+      endpoint
+    );
     owner.client = new CustomOpenAIClient(params);
   }
   const requestOptions = {
