@@ -22,7 +22,10 @@ import { Run } from '@/run';
 const provider = Providers.OPENAI;
 const describeIfOpenAI = hasEnv('OPENAI_API_KEY') ? describe : describe.skip;
 
-describeIfOpenAI(`${capitalizeFirstLetter(provider)} Streaming Tests`, () => {
+describeIfOpenAI.each([
+  { api: 'Responses', configName: provider },
+  { api: 'Chat Completions', configName: 'openAIChatCompletions' },
+])('OpenAI Streaming Tests ($api API)', ({ configName }) => {
   jest.setTimeout(30000);
   let run: Run<t.IState>;
   let runningHistory: BaseMessage[];
@@ -116,7 +119,7 @@ describeIfOpenAI(`${capitalizeFirstLetter(provider)} Streaming Tests`, () => {
 
   test(`${capitalizeFirstLetter(provider)}: should process a simple message, generate title`, async () => {
     const { userName, location } = await getArgs();
-    const llmConfig = getLLMConfig(provider);
+    const llmConfig = getLLMConfig(configName);
     const customHandlers = setupCustomHandlers();
 
     run = await Run.create<t.IState>({
@@ -189,7 +192,7 @@ describeIfOpenAI(`${capitalizeFirstLetter(provider)} Streaming Tests`, () => {
 
   test(`${capitalizeFirstLetter(provider)}: should generate title using completion method`, async () => {
     const { userName, location } = await getArgs();
-    const llmConfig = getLLMConfig(provider);
+    const llmConfig = getLLMConfig(configName);
     const customHandlers = setupCustomHandlers();
 
     run = await Run.create<t.IState>({
@@ -250,7 +253,7 @@ describeIfOpenAI(`${capitalizeFirstLetter(provider)} Streaming Tests`, () => {
       runningHistory[runningHistory.length - 1].content
     );
     const { userName, location } = await getArgs();
-    const llmConfig = getLLMConfig(provider);
+    const llmConfig = getLLMConfig(configName);
     const customHandlers = setupCustomHandlers();
 
     run = await Run.create<t.IState>({

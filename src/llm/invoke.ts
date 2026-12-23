@@ -1864,10 +1864,13 @@ export async function tryFallbackProviders({
   prepareProviderMessages,
   invokeModel = attemptInvoke,
   toolNameMaxLength,
+  toolNameAliases,
 }: {
   fallbacks: t.FallbackConfig[];
   /** The primary's limit, used by each fallback that sets none. */
   toolNameMaxLength?: number;
+  /** Other names the model may call a tool by, each with the tool's own name. */
+  toolNameAliases?: ReadonlyMap<string, string>;
   /** Allows callers to retry or validate a completed provider attempt. */
   invokeModel?: typeof attemptInvoke;
   tools?: t.GraphTools;
@@ -1949,6 +1952,7 @@ export async function tryFallbackProviders({
             ? fb.clientOptions
             : { toolNameMaxLength, ...fb.clientOptions },
         tools: getTools != null ? getTools(fb) : tools,
+        toolNameAliases,
         ...(disableToolCalling == null ? {} : { disableToolCalling }),
       });
       /**
