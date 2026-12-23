@@ -1485,7 +1485,12 @@ const hasBedrock = hasEveryEnv(requiredBedrockEnv);
     );
     logTurn('T5', conversationHistory);
 
+    // Provider output length varies, so add deterministic history.
     if (spies.onSummarizeStartSpy.mock.calls.length === 0) {
+      addDeterministicSummarizationPressure(
+        conversationHistory,
+        'bedrock-calculator'
+      );
       run = await createRun(3000);
       await runTurn(
         { run, conversationHistory },
