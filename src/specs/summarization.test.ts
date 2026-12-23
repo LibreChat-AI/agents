@@ -1442,6 +1442,9 @@ const hasBedrock = hasEveryEnv(requiredBedrockEnv);
         spies,
         tokenCounter,
         indexTokenCountMap,
+        summaryPrompt:
+          'Write a concise checkpoint preserving the goal, verified calculations, tool results, exact identifiers, and next actions. Do not call tools, perform calculations, or continue the task. Summarize the existing transcript only.',
+        summaryReserveRatio: 0.4,
       });
     };
 
@@ -1485,13 +1488,15 @@ const hasBedrock = hasEveryEnv(requiredBedrockEnv);
     );
     logTurn('T5', conversationHistory);
 
-    // Provider output length varies, so add deterministic history.
+    // Provider output length varies, so add deterministic history: enough to
+    // pass the trigger, and little enough for the summary request to fit.
     if (spies.onSummarizeStartSpy.mock.calls.length === 0) {
       addDeterministicSummarizationPressure(
         conversationHistory,
-        'bedrock-calculator'
+        'bedrock-calculator',
+        6
       );
-      run = await createRun(3000);
+      run = await createRun(4000);
       await runTurn(
         { run, conversationHistory },
         'Calculate 111111 * 111111 with calculator.',
