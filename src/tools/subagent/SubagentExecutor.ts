@@ -72,6 +72,7 @@ import type {
   StepCompleted,
   SubagentUpdateEvent,
   SubagentUpdatePhase,
+  SubagentUsageResponseMetadata,
   SubagentUsageSink,
   ToolApprovalInterruptPayload,
   ToolExecuteBatchRequest,
@@ -4164,6 +4165,7 @@ function createUsageCaptureHandler(args: {
             continue;
           }
           const eventSeq = seq++;
+          const responseMetadata = getRawUsage(message?.response_metadata);
           /**
            * Awaited so async host sinks (billing/persistence) complete
            * before the model call resolves — `awaitHandlers` only waits on
@@ -4174,6 +4176,7 @@ function createUsageCaptureHandler(args: {
           try {
             await sink({
               usage,
+              ...(responseMetadata != null && { responseMetadata }),
               model,
               provider: callProvider,
               subagentType,
@@ -4206,6 +4209,27 @@ function createUsageCaptureHandler(args: {
    */
   handler.awaitHandlers = true;
   return handler;
+}
+
+/** Only the provider's usage numbers from a message's `response_metadata`. */
+function getRawUsage(
+  metadata?: Record<string, unknown>
+): SubagentUsageResponseMetadata | undefined {
+  const usage = asRecord(metadata?.usage);
+  const streamedUsage = asRecord(asRecord(metadata?.metadata)?.usage);
+  if (usage == null && streamedUsage == null) {
+    return undefined;
+  }
+  return {
+    ...(usage != null && { usage }),
+    ...(streamedUsage != null && { metadata: { usage: streamedUsage } }),
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value != null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 }
 
 function asNonEmptyString(value: unknown): string | undefined {

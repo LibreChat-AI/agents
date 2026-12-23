@@ -14,8 +14,25 @@ import type {
   MessageContentComplex,
 } from '@langchain/core/messages';
 import type { RunnableConfig, Runnable } from '@langchain/core/runnables';
+import type { BedrockTailCacheOptions, PromptCacheTtl } from '@/messages/cache';
 import type { ExactTokenCountCache } from '@/llm/contextPressureMeter';
 import type * as t from '@/types';
+import {
+  addTailCacheControl,
+  isSyntheticMetaMessage,
+  addBedrockTailCacheControl,
+  isNovaModelId,
+  stripBedrockCacheControl,
+  stripAnthropicCacheControl,
+  addCacheControlToStablePrefixMessages,
+  buildAnthropicCacheControl,
+  buildBedrockCachePoint,
+  resolvePromptCacheTtl,
+  resolveBedrockPromptCacheTtl,
+  supportsBedrockToolCache,
+  cloneMessage,
+  getCacheControl,
+} from '@/messages/cache';
 import {
   type CallerCapabilityProjection,
   allowsToolCaller,
@@ -25,19 +42,11 @@ import {
   isProgrammaticControlTool,
   mergeCallerCapabilityDefinitions,
   resolveCallerCapabilityProjection,
+  resolveEffectiveToolDefinition,
 } from '@/tools/CallerCapabilities';
 import {
-  addTailCacheControl,
-  stripAnthropicCacheControl,
-  addCacheControlToStablePrefixMessages,
-  buildAnthropicCacheControl,
-  buildBedrockCachePoint,
-  resolvePromptCacheTtl,
-  resolveBedrockPromptCacheTtl,
-  cloneMessage,
-  type PromptCacheTtl,
-} from '@/messages/cache';
-import {
+  bindableToolNames,
+  filterBindableTools,
   isProgrammaticRunnerAutoBound,
   isProgrammaticRunnerResolvedDirectly,
   filterToolsByLocalAllowlist,
@@ -49,6 +58,9 @@ import {
   ORIGINAL_CONTENT_MAX_CHARS,
   clampCalibrationRatio,
   createPruneMessages,
+  findLastIndex,
+  getProviderMessageProvenance,
+  isSyntheticProviderContextMessage,
   syncBudgetDerivedFields,
 } from '@/messages';
 import {
@@ -58,6 +70,11 @@ import {
   Constants,
   Providers,
 } from '@/common';
+import {
+  TOOL_DISPATCHER_NAME,
+  createToolDispatcherDefinition,
+  resolveToolDispatch,
+} from '@/tools/toolDispatch';
 import {
   hasComputerCallOutputMarker,
   cloneToolMessageWithContent,
@@ -69,12 +86,51 @@ import { flattenLegacyContent, isLegacyConvertible } from '@/messages/content';
 import { normalizeToPythonIdentifier } from '@/tools/ProgrammaticToolCalling';
 import { createExactTokenCountCache } from '@/llm/contextPressureMeter';
 import { omitImageBlocks, omitArtifactImages } from '@/messages/vision';
+import { markStableInstructions } from '@/messages/stableInstructions';
 import { markProviderTextInput } from '@/protection/providerTextInput';
+import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { buildSummaryCarrierText } from '@/summarization/shared';
 import { createSchemaOnlyTools } from '@/tools/schema';
 import { apportionTokenCounts } from '@/utils/tokens';
 import { isThinkingEnabled } from '@/llm/request';
 import { toJsonSchema } from '@/utils/schema';
+
+const PROVIDER_EXECUTED_TOOL_TYPES = new Set([
+  'web_search',
+  'web_search_preview',
+  'web_fetch',
+  'file_search',
+  'code_interpreter',
+  'code_execution',
+  'image_generation',
+  'mcp',
+  'mcp_toolset',
+]);
+
+const PROVIDER_EXECUTED_TOOL_PREFIXES = [
+  'web_search_',
+  'web_fetch_',
+  'code_execution_',
+  'tool_search_tool_',
+];
+
+const GOOGLE_NATIVE_TOOL_KEYS = [
+  'googleSearch',
+  'googleSearchRetrieval',
+  'codeExecution',
+  'urlContext',
+  'googleMaps',
+] as const;
+
+function isProviderExecutedToolType(type: unknown): type is string {
+  if (typeof type !== 'string' || type === '') {
+    return false;
+  }
+  return (
+    PROVIDER_EXECUTED_TOOL_TYPES.has(type) ||
+    PROVIDER_EXECUTED_TOOL_PREFIXES.some((prefix) => type.startsWith(prefix))
+  );
+}
 
 type AgentSystemTextBlock = {
   type: 'text';
@@ -86,7 +142,150 @@ type AgentSystemContentBlock =
   | AgentSystemTextBlock
   | { cachePoint: { type: 'default'; ttl?: '1h' } };
 
+export type InlineTextState = {
+  /** Model attempt this state belongs to */
+  attempt?: number;
+  /** Whether the attempt has streamed any text yet */
+  started: boolean;
+  /** Opening text withheld because a `<think>` tag may still follow */
+  held: string;
+};
+
 type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;
+
+/** Anthropic's limit of cache_control blocks per request. */
+const MAX_PROMPT_CACHE_BREAKPOINTS = 4;
+
+/** The last messages the Bedrock tail marker can land on or be stripped from. */
+const BEDROCK_TAIL_WINDOW = 8;
+
+function hasMarkerBefore(
+  messages: readonly BaseMessage[],
+  end: number
+): boolean {
+  for (let i = 0; i < end; i++) {
+    const content = messages[i].content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    for (const block of content) {
+      if (
+        typeof block === 'object' &&
+        ('cachePoint' in block || 'cache_control' in block)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * The messages before `end` without their cache points, in one read of their blocks: only a marked
+ * message is cloned, and a system message keeps its checkpoint, as the full pass keeps it.
+ * `undefined` at an Anthropic marker, which only the full pass removes.
+ */
+function stripOlderCachePoints(
+  messages: readonly BaseMessage[],
+  end: number
+): BaseMessage[] | undefined {
+  const result = messages.slice(0, end);
+  for (let i = 0; i < end; i++) {
+    const content = result[i].content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    let marked = false;
+    for (const block of content) {
+      if (typeof block !== 'object') {
+        continue;
+      }
+      if ('cache_control' in block) {
+        return undefined;
+      }
+      marked ||= 'cachePoint' in block;
+    }
+    if (marked && result[i].getType() !== 'system') {
+      result[i] = stripBedrockCacheControl([result[i]])[0];
+    }
+  }
+  return result;
+}
+
+/**
+ * `addBedrockTailCacheControl` over the history's last messages only. It walks every content block
+ * of every message it visits, so the older messages are kept as they are, apart from dropping
+ * their cache points: the Graph's pass leaves a second one on an earlier human message, often
+ * outside the window. Falls back to the whole history for an Anthropic marker, or when no message
+ * in the window can hold the marker, so the result is the same.
+ */
+function addBedrockTailWithinWindow(
+  messages: BaseMessage[],
+  ttl: PromptCacheTtl | undefined,
+  options: BedrockTailCacheOptions
+): BaseMessage[] {
+  const start = messages.length - BEDROCK_TAIL_WINDOW;
+  const older = start > 0 ? stripOlderCachePoints(messages, start) : undefined;
+  if (older == null) {
+    return addBedrockTailCacheControl(messages, ttl, options);
+  }
+  const window = addBedrockTailCacheControl(
+    messages.slice(start),
+    ttl,
+    options
+  );
+  if (!hasMarkerBefore(window, window.length)) {
+    return addBedrockTailCacheControl(messages, ttl, options);
+  }
+  for (const message of window) {
+    older.push(message);
+  }
+  return older;
+}
+
+/**
+ * Drops the earliest message cache points until the request fits Bedrock's limit. The tail ones
+ * stay: they write what the next call reads. A system message's checkpoints stay too.
+ */
+function dropEarliestCachePoints(
+  body: BaseMessage[],
+  excess: number
+): BaseMessage[] {
+  const result = [...body];
+  let left = excess;
+  for (let i = 0; i < result.length && left > 0; i++) {
+    const message = result[i];
+    if (message.getType() === 'system') {
+      continue;
+    }
+    const points = countMarkedBlocks([message], 'cachePoint');
+    if (points === 0) {
+      continue;
+    }
+    result[i] = stripBedrockCacheControl([message])[0];
+    left -= points;
+  }
+  return result;
+}
+
+/** Cache markers already in the body; runs on every cached request, so it counts without copying. */
+function countMarkedBlocks(
+  messages: BaseMessage[],
+  marker: 'cache_control' | 'cachePoint'
+): number {
+  let count = 0;
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (typeof block === 'object' && marker in block) {
+        count++;
+      }
+    }
+  }
+  return count;
+}
 
 type ProgrammaticToolInstructionTarget = {
   name: string;
@@ -102,6 +301,41 @@ type ProgrammaticToolInstructionTarget = {
  * bounds spend as much as it bounds the compaction loop.
  */
 const MAX_SUMMARIZATION_FAILURES = 3;
+
+/**
+ * User-role context the SDK builds, such as tool history folded for an agent
+ * without tools or the payload `projectArtifactPayload` appends for a tool's
+ * images. Provenance survives the copies legacy formatting makes: a fold's
+ * starts with a synthetic part, and a tool payload's names no user part.
+ */
+function isProviderContextMessage(message: BaseMessage): boolean {
+  if (isSyntheticProviderContextMessage(message)) {
+    return true;
+  }
+  const parts = getProviderMessageProvenance(message)?.parts ?? [];
+  return (
+    parts.length > 0 &&
+    (parts.some((part) => part.attribution === 'synthetic') ||
+      !parts.some((part) => part.attribution === 'user'))
+  );
+}
+
+/** The user's own message: not a cue, a skill prime or context the SDK built. */
+function isUserMessage(message: BaseMessage): boolean {
+  return (
+    message.getType() === 'human' &&
+    !isSyntheticMetaMessage(message) &&
+    !isProviderContextMessage(message)
+  );
+}
+
+/** Whether a message carries a cache breakpoint. */
+function hasCacheMarker(message: BaseMessage): boolean {
+  return (
+    Array.isArray(message.content) &&
+    message.content.some((block) => getCacheControl(block) != null)
+  );
+}
 
 /**
  * Encapsulates agent-specific state that can vary between agents in a multi-agent system
@@ -131,9 +365,11 @@ export class AgentContext {
       toolDefinitions,
       instructions,
       additional_instructions,
+      conversation_instructions,
       streamBuffer,
       maxContextTokens,
       reasoningKey,
+      providerReasoningReplay,
       useLegacyContent,
       vision,
       discoveredTools,
@@ -148,6 +384,7 @@ export class AgentContext {
       subagentConfigs,
       maxSubagentDepth,
       graphTools,
+      toolDispatch,
     } = agentConfig;
 
     const agentContext = new AgentContext({
@@ -167,6 +404,7 @@ export class AgentContext {
       toolDefinitions,
       instructions,
       additionalInstructions: additional_instructions,
+      conversationInstructions: conversation_instructions,
       reasoningKey,
       toolEnd,
       instructionTokens: 0,
@@ -191,6 +429,7 @@ export class AgentContext {
         };
     agentContext.subagentConfigs = subagentConfigs;
     agentContext.maxSubagentDepth = maxSubagentDepth;
+    agentContext.toolDispatch = resolveToolDispatch(toolDispatch);
     /**
      * Host-supplied direct tools (see `AgentInputs.graphTools`). Copied — never
      * aliased — because the SDK later pushes graph-managed tools (handoff /
@@ -202,6 +441,21 @@ export class AgentContext {
           | t.GenericTool[]
           | undefined) ?? []),
       ] as t.GraphTools;
+    }
+    agentContext.assertNoDispatcherNameCollision();
+    if (providerReasoningReplay === true) {
+      agentContext.providerReasoningReplay = true;
+      if (provider === Providers.ANTHROPIC) {
+        agentContext.clientOptions = {
+          ...clientOptions,
+          dropMismatchedThinkingBlocks: true,
+        } as t.ClientOptions;
+      } else if (provider === Providers.BEDROCK) {
+        agentContext.clientOptions = {
+          ...clientOptions,
+          retryWithoutReasoningOnRejection: true,
+        } as t.ClientOptions;
+      }
     }
 
     if (initialSummary?.text != null && initialSummary.text !== '') {
@@ -356,10 +610,12 @@ export class AgentContext {
     }
   }
 
-  /** Total instruction overhead: system message + tool schemas + pending summary. */
+  /** Total instruction overhead: system message + tool schemas + summary carried as a message. */
   get instructionTokens(): number {
     const summaryOverhead =
-      this._summaryLocation === 'user_message' ? this.summaryTokenCount : 0;
+      this._summaryLocation === 'user_message' || this.summaryAsMessage
+        ? this.summaryTokenCount
+        : 0;
     return (
       this.systemMessageTokens +
       this.dynamicInstructionTokens +
@@ -389,8 +645,17 @@ export class AgentContext {
    * When provided, ToolNode operates in event-driven mode.
    */
   toolDefinitions?: t.LCTool[];
+  /** Binds the `call_tool` dispatcher (`AgentInputs.toolDispatch`). */
+  toolDispatch: false | t.ToolDispatchOptions = false;
   /** Set of tool names discovered via tool search (to be loaded) */
   discoveredToolNames: Set<string> = new Set();
+  /** Definitions added by tool results during this run, in the order they arrived. */
+  private toolAdditions = new Map<string, t.LCTool>();
+  /** The agent's own definitions and registry, restored when a new run starts. */
+  private configuredTools?: Pick<
+    AgentContext,
+    'toolDefinitions' | 'toolRegistry'
+  >;
   /** Original AgentInputs used to create this context — used for self-spawn subagent resolution. */
   _sourceInputs?: t.AgentInputs;
   /** Subagent configurations for hierarchical delegation. */
@@ -401,17 +666,22 @@ export class AgentContext {
   instructions?: string;
   /** Additional instructions for this agent */
   additionalInstructions?: string;
+  /** Per-conversation instructions kept at a fixed position after `instructions` */
+  conversationInstructions?: string;
   /** Reasoning key for this agent */
   reasoningKey: 'reasoning_content' | 'reasoning' = 'reasoning_content';
-  /** Last token for reasoning detection */
+  /** End of the inline `<think>` reasoning streamed so far, for finding its closing tag */
   lastToken?: string;
+  /** Inline `<think>` detection for the current model attempt */
+  inlineText?: InlineTextState;
   /** Token type switch state */
   tokenTypeSwitch?: 'reasoning' | 'content';
   /** Tracks how many reasoning→text transitions have occurred (ensures unique post-reasoning step keys) */
   reasoningTransitionCount = 0;
+  /** Streamed reasoning carries signed provider blocks (`provider_replay`). */
+  providerReasoningReplay = false;
   /** Current token type being processed */
-  currentTokenType: ContentTypes.TEXT | ContentTypes.THINK | 'think_and_text' =
-    ContentTypes.TEXT;
+  currentTokenType: ContentTypes.TEXT | ContentTypes.THINK = ContentTypes.TEXT;
   /** Whether tools should end the workflow */
   toolEnd: boolean = false;
   /** Cached system runnable (created lazily) */
@@ -447,6 +717,8 @@ export class AgentContext {
    * - `'system_prompt'`: cross-run summary, included in the dynamic system tail
    * - `'user_message'`: mid-run compaction, injected as HumanMessage on clean slate
    * - `'none'`: no summary present
+   * With `conversation_instructions` both kinds are injected as the same
+   * message right after the system message (see `summaryAsMessage`).
    */
   private _summaryLocation: 'system_prompt' | 'user_message' | 'none' = 'none';
   /** Whether a mid-run summary must appear before every retained message. */
@@ -489,6 +761,12 @@ export class AgentContext {
    * disturbing a `maxContextTokens` that no correction ever touched.
    */
   private _preOverflowMaxContextTokens?: number;
+  /**
+   * Provider-space headroom the pruner leaves for wire formatting it cannot
+   * see. Grown only by a local pre-invoke overflow and cleared with the rest
+   * of the run's overflow state.
+   */
+  private _formattingReserveTokens: number = 0;
   private correctedContextBudgetMode?: t.ContextBudgetMode;
 
   get summarizationBudgetMode(): t.ContextBudgetMode {
@@ -534,6 +812,7 @@ export class AgentContext {
     toolDefinitions,
     instructions,
     additionalInstructions,
+    conversationInstructions,
     reasoningKey,
     toolEnd,
     instructionTokens,
@@ -564,6 +843,7 @@ export class AgentContext {
     toolDefinitions?: t.LCTool[];
     instructions?: string;
     additionalInstructions?: string;
+    conversationInstructions?: string;
     reasoningKey?: 'reasoning_content' | 'reasoning';
     toolEnd?: boolean;
     instructionTokens?: number;
@@ -598,12 +878,10 @@ export class AgentContext {
       toolExecution,
     });
     this.toolExecution = toolExecution;
-    this.toolDefinitions = filterToolsByLocalAllowlist(
-      toolDefinitions as t.GraphTools | undefined,
-      toolExecution
-    ) as t.LCTool[] | undefined;
+    this.toolDefinitions = this.filterAllowedDefinitions(toolDefinitions);
     this.instructions = instructions;
     this.additionalInstructions = additionalInstructions;
+    this.conversationInstructions = conversationInstructions;
     if (reasoningKey) {
       this.reasoningKey = reasoningKey;
     }
@@ -632,6 +910,16 @@ export class AgentContext {
         this.discoveredToolNames.add(toolName);
       }
     }
+  }
+
+  /** Applies the run's local tool allowlist to schema-only definitions. */
+  private filterAllowedDefinitions(
+    definitions: t.LCTool[] | undefined
+  ): t.LCTool[] | undefined {
+    return filterToolsByLocalAllowlist(
+      definitions as t.GraphTools | undefined,
+      this.toolExecution
+    ) as t.LCTool[] | undefined;
   }
 
   /** Builds the caller boundary and schemas for programmatic-only tools. */
@@ -891,7 +1179,10 @@ export class AgentContext {
     }
     const activeCapabilities = this.getCallerCapabilityProjection();
     const executableCapabilities = resolveCallerCapabilityProjection(
-      this.toolRegistry?.values() ?? [],
+      mergeCallerCapabilityDefinitions(
+        this.toolDefinitions,
+        this.toolRegistry?.values()
+      ),
       (toolDef) =>
         implementationNames.has(toolDef.name) &&
         isToolDefinitionActive(toolDef, this.discoveredToolNames)
@@ -931,6 +1222,7 @@ export class AgentContext {
 
     this.cachedSystemRunnable = this.buildSystemRunnable({
       stableInstructions: this.buildStableInstructionsString(),
+      conversationInstructions: this.conversationInstructions ?? '',
       dynamicInstructions: this.buildDynamicInstructionsString(),
     });
     this.systemRunnableStale = false;
@@ -945,6 +1237,7 @@ export class AgentContext {
     if (this.systemRunnableStale || this.cachedSystemRunnable === undefined) {
       this.cachedSystemRunnable = this.buildSystemRunnable({
         stableInstructions: this.buildStableInstructionsString(),
+        conversationInstructions: this.conversationInstructions ?? '',
         dynamicInstructions: this.buildDynamicInstructionsString(),
       });
       this.systemRunnableStale = false;
@@ -976,6 +1269,17 @@ export class AgentContext {
   }
 
   /**
+   * With `conversation_instructions` the summary is its own message right
+   * after the system message, rendered the same way whether it came from a
+   * compaction in this run or from `initialSummary`, so the requests after a
+   * compaction and the next run share their prefix. Hosts that do not pass
+   * the field keep the earlier placement.
+   */
+  private get summaryAsMessage(): boolean {
+    return this.conversationInstructions != null;
+  }
+
+  /**
    * Builds the dynamic system-tail string (without creating SystemMessage).
    * Keep this out of prompt-cache-marked content so volatile context does not
    * invalidate the stable prefix.
@@ -995,6 +1299,7 @@ export class AgentContext {
     // summaries are injected as a HumanMessage on the post-compaction clean
     // slate instead (see buildSystemRunnable).
     if (
+      !this.summaryAsMessage &&
       this._summaryLocation === 'system_prompt' &&
       this.summaryText != null &&
       this.summaryText !== ''
@@ -1039,9 +1344,11 @@ export class AgentContext {
    */
   private buildSystemRunnable({
     stableInstructions,
+    conversationInstructions,
     dynamicInstructions,
   }: {
     stableInstructions: string;
+    conversationInstructions: string;
     dynamicInstructions: string;
   }):
     | Runnable<
@@ -1051,27 +1358,46 @@ export class AgentContext {
       >
     | undefined {
     const hasMidRunSummary =
-      this._summaryLocation === 'user_message' &&
-      this.summaryText != null &&
-      this.summaryText !== '';
+      (this.summaryAsMessage || this._summaryLocation === 'user_message') &&
+      this.hasSummary();
 
-    if (!stableInstructions && !dynamicInstructions && !hasMidRunSummary) {
+    if (
+      !stableInstructions &&
+      !conversationInstructions &&
+      !dynamicInstructions &&
+      !hasMidRunSummary
+    ) {
       this.systemMessageTokens = 0;
       this.dynamicInstructionTokens = 0;
       return undefined;
     }
 
     const promptCacheProvider = this.getPromptCacheProvider();
+    const anchorsOnUser = this.anchorsPromptCacheOnUser(promptCacheProvider);
+    /**
+     * Bedrock reads `tools`, `system` and `messages` in that order, so text after the
+     * last system checkpoint sits in front of the whole history and a changing tail
+     * there misses every message checkpoint. With prompt caching the tail moves behind
+     * the history, as for Anthropic, even without stable instructions: per-turn text
+     * left in the system message would invalidate the cached prefix on every turn.
+     */
+    const bedrockCache = this.hasBedrockPromptCache();
     const shouldMoveDynamicInstructions =
-      promptCacheProvider != null &&
-      stableInstructions !== '' &&
+      (promptCacheProvider != null || bedrockCache) &&
       dynamicInstructions !== '';
-    const systemMessage = this.buildSystemMessage({
-      stableInstructions,
-      dynamicInstructions,
-      promptCacheProvider,
-      shouldMoveDynamicInstructions,
-    });
+    const movedBedrockTail = bedrockCache && shouldMoveDynamicInstructions;
+    const buildSystem = (
+      markConversation: boolean
+    ): SystemMessage | undefined =>
+      this.buildSystemMessage({
+        stableInstructions,
+        conversationInstructions,
+        dynamicInstructions,
+        promptCacheProvider,
+        shouldMoveDynamicInstructions,
+        markConversation,
+      });
+    const systemMessage = buildSystem(true);
 
     if (this.tokenCounter) {
       this.systemMessageTokens = systemMessage
@@ -1084,24 +1410,42 @@ export class AgentContext {
 
     return markProviderTextInput(
       RunnableLambda.from((messages: BaseMessage[]) => {
-        const prefix: BaseMessage[] = systemMessage ? [systemMessage] : [];
-
         // Build the non-system portion (summary + conversation), then apply
         // cache markers separately so addCacheControl doesn't strip the
         // SystemMessage's own cache_control breakpoint set above.
+        const summaryMessageFirst = this.summaryAsMessage && this.hasSummary();
         const hasSummaryBody =
+          !this.summaryAsMessage &&
           this._summaryLocation === 'user_message' &&
-          this.summaryText != null &&
-          this.summaryText !== '';
+          this.hasSummary();
+
+        if (anchorsOnUser) {
+          return [
+            ...(systemMessage ? [systemMessage] : []),
+            ...(summaryMessageFirst
+              ? [this.buildSummaryHumanMessage(undefined)]
+              : []),
+            ...this.buildUserAnchoredPromptCacheBody({
+              messages,
+              dynamicInstructions: shouldMoveDynamicInstructions
+                ? dynamicInstructions
+                : '',
+              hasSummaryBody,
+              ttl: this.getPromptCacheTtl(promptCacheProvider),
+            }),
+          ];
+        }
 
         const bodyWithSummary =
-          hasSummaryBody && promptCacheProvider == null
+          hasSummaryBody && promptCacheProvider == null && !movedBedrockTail
             ? [this.buildSummaryHumanMessage(promptCacheProvider), ...messages]
             : messages;
         const dynamicTail = this.buildPromptCacheDynamicTail({
           dynamicInstructions,
           hasSummaryBody,
-          promptCacheProvider,
+          promptCacheProvider:
+            promptCacheProvider ??
+            (movedBedrockTail ? Providers.BEDROCK : undefined),
           shouldMoveDynamicInstructions,
         });
         let body = this.buildBodyWithPromptCacheDynamicTail(
@@ -1120,7 +1464,41 @@ export class AgentContext {
             this.getPromptCacheTtl(promptCacheProvider)
           );
         }
-        return [...prefix, ...body];
+
+        if (summaryMessageFirst) {
+          body = [this.buildSummaryHumanMessage(undefined), ...body];
+        }
+        // The conversation block gets a breakpoint only while one is left after
+        // tools, the stable block and the markers already in the body.
+        const toolPoints = bedrockCache
+          ? Number(
+            supportsBedrockToolCache(
+              (this.clientOptions as { model?: string } | undefined)?.model
+            )
+          )
+          : 1;
+        const stablePoints = stableInstructions !== '' ? 1 : 0;
+        const markers = countMarkedBlocks(
+          body,
+          bedrockCache ? 'cachePoint' : 'cache_control'
+        );
+        const room =
+          MAX_PROMPT_CACHE_BREAKPOINTS - toolPoints - stablePoints - markers;
+        const system = room >= 1 ? systemMessage : buildSystem(false);
+        /**
+         * A system message in the history can carry its own checkpoint beside the Graph's two. The
+         * tools' point gives way to the stable one before a message point does (`yieldToolCachePoint`):
+         * the stable point's prefix reads the tools back too.
+         */
+        const excess =
+          stablePoints +
+          markers -
+          MAX_PROMPT_CACHE_BREAKPOINTS +
+          (stablePoints > 0 ? 0 : toolPoints);
+        if (bedrockCache && excess > 0) {
+          body = dropEarliestCachePoints(body, excess);
+        }
+        return system ? [system, ...body] : body;
       })
     ).withConfig({ runName: 'prompt' });
   }
@@ -1155,7 +1533,7 @@ export class AgentContext {
   }: {
     dynamicInstructions: string;
     hasSummaryBody: boolean;
-    promptCacheProvider: PromptCacheProvider | undefined;
+    promptCacheProvider: PromptCacheProvider | Providers.BEDROCK | undefined;
     shouldMoveDynamicInstructions: boolean;
   }): BaseMessage[] {
     if (promptCacheProvider == null) {
@@ -1188,6 +1566,49 @@ export class AgentContext {
         : this.getPromptCacheDynamicTailIndex(messages, promptCacheProvider);
     const stablePrefix = messages.slice(0, tailIndex);
     const trailingMessages = messages.slice(tailIndex);
+    if (this.hasBedrockPromptCache()) {
+      // The opening message is not an anchor, as for Anthropic.
+      const bedrockTtl = this.getBedrockPromptCacheTtl();
+      /** Nova rejects a cache point on a tool result or a tool call. */
+      const options = {
+        excludeToolTurns: isNovaModelId(this.getBedrockModel()),
+      };
+      /**
+       * The previous turn's moved tail sat before its question, so the prefix it cached ends
+       * where its history ended. Marking that point again reads it back exactly: Nova has no
+       * lookback, and Claude's reaches only 20 blocks behind the newer point.
+       */
+      const split = this.getPromptCacheDynamicTailIndex(
+        stablePrefix,
+        undefined
+      );
+      const anchored = split > 1 && split < stablePrefix.length;
+      const body = [...stripBedrockCacheControl(stablePrefix.slice(0, 1))];
+      const append = (messages: BaseMessage[]): void => {
+        for (const message of messages) {
+          body.push(message);
+        }
+      };
+      append(
+        addBedrockTailWithinWindow(
+          stablePrefix.slice(1, anchored ? split : undefined),
+          bedrockTtl,
+          options
+        )
+      );
+      if (anchored) {
+        append(
+          addBedrockTailCacheControl(
+            stablePrefix.slice(split),
+            bedrockTtl,
+            options
+          )
+        );
+      }
+      append(tail);
+      append(addBedrockTailCacheControl(trailingMessages, bedrockTtl, options));
+      return body;
+    }
     const ttl = this.getPromptCacheTtl(promptCacheProvider);
     const cacheablePrefix = this.addStablePromptCacheMarkers(stablePrefix, ttl);
     // Mark only the conversation suffix: marking the assembled body would strip
@@ -1198,6 +1619,88 @@ export class AgentContext {
     );
 
     return [...cacheablePrefix, ...tail, ...cacheableTrailingMessages];
+  }
+
+  /**
+   * OpenAI models behind OpenRouter read a cached prefix back only from a
+   * system, user or tool breakpoint (observed in live probes; an assistant
+   * breakpoint gives nothing to read), so their volatile context follows the
+   * latest user message, which carries the conversation breakpoint.
+   */
+  private anchorsPromptCacheOnUser(
+    promptCacheProvider: PromptCacheProvider | undefined
+  ): boolean {
+    if (promptCacheProvider !== Providers.OPENROUTER) {
+      return false;
+    }
+    const model = (this.clientOptions as { model?: string } | undefined)?.model;
+    return (
+      typeof model === 'string' && model.toLowerCase().startsWith('openai/')
+    );
+  }
+
+  private buildUserAnchoredPromptCacheBody({
+    messages,
+    dynamicInstructions,
+    hasSummaryBody,
+    ttl,
+  }: {
+    messages: BaseMessage[];
+    dynamicInstructions: string;
+    hasSummaryBody: boolean;
+    ttl?: PromptCacheTtl;
+  }): BaseMessage[] {
+    const summary = hasSummaryBody
+      ? [this.buildSummaryHumanMessage(undefined)]
+      : [];
+    const dynamic =
+      dynamicInstructions !== '' ? [new HumanMessage(dynamicInstructions)] : [];
+    const anchorIndex = findLastIndex(messages, isUserMessage);
+
+    if (anchorIndex < 0) {
+      return [
+        ...summary,
+        ...this.markPromptCacheTail(messages, ttl),
+        ...dynamic,
+      ];
+    }
+
+    const summaryFirst = this.summaryPrecedesMessages;
+    return [
+      ...(summaryFirst ? summary : []),
+      ...stripAnthropicCacheControl(messages.slice(0, anchorIndex)),
+      ...(!summaryFirst ? summary : []),
+      ...addTailCacheControl([messages[anchorIndex]], ttl),
+      ...dynamic,
+      ...this.markPromptCacheTail(messages.slice(anchorIndex + 1), ttl),
+    ];
+  }
+
+  /**
+   * Marks the last message these models can read a cached prefix back from.
+   * Assistant breakpoints give them nothing to read, so the marker passes
+   * over assistant messages, such as a predecessor agent's reply before a
+   * handoff cue, and a tail with nothing else to mark carries none.
+   */
+  private markPromptCacheTail(
+    messages: BaseMessage[],
+    ttl?: PromptCacheTtl
+  ): BaseMessage[] {
+    const stripped = stripAnthropicCacheControl(messages);
+    for (let index = stripped.length - 1; index >= 0; index--) {
+      if (stripped[index].getType() === 'ai') {
+        continue;
+      }
+      const [marked] = addTailCacheControl([stripped[index]], ttl);
+      if (hasCacheMarker(marked)) {
+        return [
+          ...stripped.slice(0, index),
+          marked,
+          ...stripped.slice(index + 1),
+        ];
+      }
+    }
+    return stripped;
   }
 
   private getPromptCacheDynamicTailIndex(
@@ -1301,76 +1804,104 @@ export class AgentContext {
       | undefined;
     return resolveBedrockPromptCacheTtl(
       bedrockOptions?.promptCacheTtl,
-      (bedrockOptions as { model?: string } | undefined)?.model
+      this.getBedrockModel()
     );
+  }
+
+  private getBedrockModel(): string | undefined {
+    return (this.clientOptions as { model?: string } | undefined)?.model;
   }
 
   private buildSystemMessage({
     stableInstructions,
+    conversationInstructions,
     dynamicInstructions,
     promptCacheProvider,
     shouldMoveDynamicInstructions,
+    markConversation,
   }: {
     stableInstructions: string;
+    conversationInstructions: string;
     dynamicInstructions: string;
     promptCacheProvider: PromptCacheProvider | undefined;
     shouldMoveDynamicInstructions: boolean;
+    markConversation: boolean;
   }): SystemMessage | undefined {
-    if (!stableInstructions && !dynamicInstructions) {
+    if (
+      !stableInstructions &&
+      !conversationInstructions &&
+      (!dynamicInstructions || shouldMoveDynamicInstructions)
+    ) {
       return undefined;
     }
 
-    if (promptCacheProvider === Providers.ANTHROPIC) {
+    const systemDynamic = shouldMoveDynamicInstructions
+      ? ''
+      : dynamicInstructions;
+
+    if (promptCacheProvider != null) {
+      const cacheControl = buildAnthropicCacheControl(
+        this.getPromptCacheTtl(promptCacheProvider)
+      );
       const content: AgentSystemContentBlock[] = [];
       if (stableInstructions) {
         content.push({
           type: 'text',
           text: stableInstructions,
-          cache_control: buildAnthropicCacheControl(
-            this.getPromptCacheTtl(promptCacheProvider)
-          ),
+          cache_control: cacheControl,
         });
       }
-      if (dynamicInstructions && !shouldMoveDynamicInstructions) {
-        content.push({ type: 'text', text: dynamicInstructions });
+      if (conversationInstructions) {
+        content.push({
+          type: 'text',
+          text: conversationInstructions,
+          ...(markConversation && { cache_control: cacheControl }),
+        });
+      }
+      if (systemDynamic) {
+        content.push({ type: 'text', text: systemDynamic });
       }
       return new SystemMessage({ content } as BaseMessageFields);
     }
 
-    if (promptCacheProvider === Providers.OPENROUTER && !stableInstructions) {
-      return new SystemMessage(dynamicInstructions);
-    }
-
-    if (promptCacheProvider === Providers.OPENROUTER) {
-      return new SystemMessage({
-        content: [
-          {
-            type: 'text',
-            text: stableInstructions,
-            cache_control: buildAnthropicCacheControl(
-              this.getPromptCacheTtl(promptCacheProvider)
-            ),
-          },
-        ],
-      } as BaseMessageFields);
-    }
-
-    if (this.hasBedrockPromptCache() && stableInstructions) {
-      const content: AgentSystemContentBlock[] = [
-        { type: 'text', text: stableInstructions },
-        { cachePoint: buildBedrockCachePoint(this.getBedrockPromptCacheTtl()) },
-      ];
-      if (dynamicInstructions) {
-        content.push({ type: 'text', text: dynamicInstructions });
+    if (
+      this.hasBedrockPromptCache() &&
+      (stableInstructions || conversationInstructions)
+    ) {
+      const ttl = this.getBedrockPromptCacheTtl();
+      const content: AgentSystemContentBlock[] = [];
+      if (stableInstructions) {
+        content.push(
+          { type: 'text', text: stableInstructions },
+          { cachePoint: buildBedrockCachePoint(ttl) }
+        );
+      }
+      if (conversationInstructions) {
+        content.push({ type: 'text', text: conversationInstructions });
+        if (markConversation) {
+          content.push({ cachePoint: buildBedrockCachePoint(ttl) });
+        }
+      }
+      if (systemDynamic) {
+        content.push({ type: 'text', text: systemDynamic });
       }
       return new SystemMessage({ content } as BaseMessageFields);
     }
 
-    return new SystemMessage(
-      [stableInstructions, dynamicInstructions]
+    const message = new SystemMessage(
+      [stableInstructions, conversationInstructions, dynamicInstructions]
         .filter((part) => part !== '')
         .join('\n\n')
     );
+    if (
+      stableInstructions &&
+      this.clientOptions &&
+      'promptCacheBreakpoint' in this.clientOptions &&
+      this.clientOptions.promptCacheBreakpoint
+    ) {
+      markStableInstructions(message, stableInstructions);
+    }
+    return message;
   }
 
   /**
@@ -1386,6 +1917,7 @@ export class AgentContext {
     this.cachedSystemRunnable = undefined;
     this.systemRunnableStale = true;
     this.lastToken = undefined;
+    this.inlineText = undefined;
     this.indexTokenCountMap = { ...this.baseIndexTokenCountMap };
     this.currentUsage = undefined;
     this.pruneMessages = undefined;
@@ -1395,6 +1927,7 @@ export class AgentContext {
     this.reasoningTransitionCount = 0;
     this.currentTokenType = ContentTypes.TEXT;
     this.discoveredToolNames.clear();
+    this.clearToolAdditions();
     this.handoffContext = undefined;
     if (options?.preserveOriginalToolContent !== true) {
       this.pendingOriginalToolContent = undefined;
@@ -1472,8 +2005,18 @@ export class AgentContext {
      */
     return resolveCallerCapabilityProjection(
       effectiveToolDefinitions,
-      (toolDef) => isToolDefinitionActive(toolDef, this.discoveredToolNames)
+      (toolDef) => this.isToolDefinitionBound(toolDef)
     ).directTools;
+  }
+
+  /**
+   * With a dispatcher, deferred tools are reached through it and never bound,
+   * even once discovered: binding them would change `tools` mid-conversation.
+   */
+  private isToolDefinitionBound(toolDef: t.LCTool): boolean {
+    return this.toolDispatch !== false
+      ? toolDef.defer_loading !== true
+      : isToolDefinitionActive(toolDef, this.discoveredToolNames);
   }
 
   /**
@@ -1490,15 +2033,123 @@ export class AgentContext {
    * accounting/binding paths from drifting apart, which was the root
    * cause of the original miscount.
    */
+  private getEffectiveToolDefinitionByName(name: string): t.LCTool | undefined {
+    const schemaDef = this.toolDefinitions?.find((def) => def.name === name);
+    const registryDef = this.toolRegistry?.get(name);
+    return resolveEffectiveToolDefinition(schemaDef, registryDef);
+  }
+
+  private getProviderOwnedToolDefs(tool: unknown): t.LCTool[] {
+    if (tool == null || typeof tool !== 'object') {
+      return [];
+    }
+    const candidate = tool as Record<string, unknown>;
+    if (typeof candidate.invoke === 'function') {
+      return [];
+    }
+    if (isProviderExecutedToolType(candidate.type)) {
+      const aliases: string[] = [];
+      if (typeof candidate.name === 'string' && candidate.name !== '') {
+        aliases.push(candidate.name);
+      }
+      aliases.push(candidate.type);
+      let schemaDef: t.LCTool | undefined;
+      let registryDef: t.LCTool | undefined;
+      for (const alias of aliases) {
+        schemaDef ??= this.toolDefinitions?.find((def) => def.name === alias);
+        registryDef ??= this.toolRegistry?.get(alias);
+      }
+      const resolved = resolveEffectiveToolDefinition(schemaDef, registryDef);
+      return resolved != null ? [resolved] : [];
+    }
+    const resolvedDefs: t.LCTool[] = [];
+    for (const key of GOOGLE_NATIVE_TOOL_KEYS) {
+      if (key in candidate && candidate[key] != null) {
+        const resolved = this.getEffectiveToolDefinitionByName(key);
+        if (resolved != null) {
+          resolvedDefs.push(resolved);
+        }
+      }
+    }
+    return resolvedDefs;
+  }
+
+  private isDisabledProviderOwnedTool(tool: unknown): boolean {
+    return this.getProviderOwnedToolDefs(tool).some(
+      (def) => def.disabled != null
+    );
+  }
+
+  private stripDisabledProviderOwnedTools(tools: t.GraphTools): t.GraphTools {
+    let changed = false;
+    const result: unknown[] = [];
+    for (const tool of tools as unknown[]) {
+      if (tool == null || typeof tool !== 'object') {
+        result.push(tool);
+        continue;
+      }
+      const candidate = tool as Record<string, unknown>;
+      if (typeof candidate.invoke === 'function') {
+        result.push(tool);
+        continue;
+      }
+      if (isProviderExecutedToolType(candidate.type)) {
+        if (this.isDisabledProviderOwnedTool(tool)) {
+          changed = true;
+          continue;
+        }
+        result.push(tool);
+        continue;
+      }
+      const disabledKeys = GOOGLE_NATIVE_TOOL_KEYS.filter(
+        (key) =>
+          key in candidate &&
+          candidate[key] != null &&
+          this.getEffectiveToolDefinitionByName(key)?.disabled != null
+      );
+      if (disabledKeys.length === 0) {
+        result.push(tool);
+        continue;
+      }
+      changed = true;
+      const remaining: Record<string, unknown> = { ...candidate };
+      for (const key of disabledKeys) {
+        delete remaining[key];
+      }
+      if (Object.keys(remaining).length > 0) {
+        result.push(remaining);
+      }
+    }
+    return changed ? (result as t.GraphTools) : tools;
+  }
+
   private getEffectiveInstanceTools(): t.GraphTools | undefined {
     if (!this.tools) {
       return undefined;
     }
     const isEventDriven = (this.toolDefinitions?.length ?? 0) > 0;
-    if (isEventDriven || !this.toolRegistry) {
-      return this.tools;
+    const hasFilterSource =
+      this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
+    if ((isEventDriven && this.toolDispatch === false) || !hasFilterSource) {
+      return hasFilterSource
+        ? this.stripDisabledProviderOwnedTools(this.tools)
+        : this.tools;
     }
     return this.filterToolsForBinding(this.tools);
+  }
+
+  private getEffectiveGraphTools(): t.GraphTools {
+    if (!this.graphTools || this.graphTools.length === 0) {
+      return [];
+    }
+    const hasFilterSource =
+      this.toolRegistry != null || (this.toolDefinitions?.length ?? 0) > 0;
+    if (this.toolDispatch === false || !hasFilterSource) {
+      return hasFilterSource
+        ? this.stripDisabledProviderOwnedTools(this.graphTools)
+        : this.graphTools;
+    }
+    return this.filterToolsForBinding(this.graphTools);
   }
 
   /**
@@ -1532,7 +2183,7 @@ export class AgentContext {
     const instanceTools: t.GraphTools = [
       ...((this.getEffectiveInstanceTools() as t.GenericTool[] | undefined) ??
         []),
-      ...((this.graphTools as t.GenericTool[] | undefined) ?? []),
+      ...(this.getEffectiveGraphTools() as t.GenericTool[]),
     ];
 
     if (instanceTools.length > 0) {
@@ -1561,7 +2212,9 @@ export class AgentContext {
       }
     }
 
-    for (const def of this.getActiveToolDefinitions()) {
+    const dispatcher =
+      this.toolDispatch === false ? [] : [createToolDispatcherDefinition()];
+    for (const def of [...this.getActiveToolDefinitions(), ...dispatcher]) {
       if (countedToolNames.has(def.name)) {
         continue;
       }
@@ -1609,7 +2262,7 @@ export class AgentContext {
     for (const name of Object.keys(rawToolTokenCounts)) {
       if (
         deferredCountedNames.has(name) ||
-        this.toolRegistry?.get(name)?.defer_loading === true
+        this.getEffectiveToolDefinitionByName(name)?.defer_loading === true
       ) {
         deferredToolNames.push(name);
       }
@@ -1670,7 +2323,8 @@ export class AgentContext {
     this.summaryText = text;
     this.summaryTokenCount = tokenCount;
     this._summaryLocation = 'user_message';
-    this.summaryPrecedesMessages = options?.precedesMessages === true;
+    this.summaryPrecedesMessages =
+      !this.summaryAsMessage && options?.precedesMessages === true;
     this._durableSummaryText = text;
     this._durableSummaryTokenCount = tokenCount;
     this.durableSummaryPrecedesMessages = this.summaryPrecedesMessages;
@@ -1796,6 +2450,22 @@ export class AgentContext {
 
   get overflowRecoveryAttempts(): number {
     return this._overflowRecoveryAttempts;
+  }
+
+  get formattingReserveTokens(): number {
+    return this._formattingReserveTokens;
+  }
+
+  /** Whether an overflow correction of this run moved the budget itself. */
+  get contextBudgetCorrected(): boolean {
+    return this.correctedContextBudgetMode != null;
+  }
+
+  /** Sets the formatting headroom the next pruner leaves; never shrinks it within a run. */
+  reserveFormattingTokens(tokens: number): void {
+    if (Number.isFinite(tokens) && tokens > this._formattingReserveTokens) {
+      this._formattingReserveTokens = Math.ceil(tokens);
+    }
   }
 
   shouldSummarizeOverflow(): boolean {
@@ -2159,6 +2829,7 @@ export class AgentContext {
     this.correctedContextBudgetMode = undefined;
     this._lastOverflowPromptTokens = undefined;
     this._overflowRecoveryAttempts = 0;
+    this._formattingReserveTokens = 0;
   }
 
   clearSummary(): void {
@@ -2338,6 +3009,11 @@ export class AgentContext {
       calibrationRatio,
     } = prune({
       messages: projected,
+      toolFiles: resolveServingToolFiles({
+        messages: projected,
+        provider: this.provider,
+        clientOptions: this.clientOptions,
+      }),
       usageMetadata: undefined,
       lastCallUsage: undefined,
       totalTokensFresh: false,
@@ -2435,17 +3111,127 @@ export class AgentContext {
       }
     }
     if (hasNewDiscoveries) {
-      this.systemRunnableStale = true;
-      /** Refresh schema token accounting so the next call's budget and
-       *  per-tool breakdown include the newly discovered tools; awaited
-       *  via tokenCalculationPromise before the next model call */
-      if (this.tokenCounter) {
-        this.tokenCalculationPromise = this.calculateInstructionTokens(
-          this.tokenCounter
-        );
-      }
+      this.refreshToolBinding();
     }
     return hasNewDiscoveries;
+  }
+
+  /**
+   * Recounts tool schemas after the bound set changed, so the next call's budget and per-tool
+   * breakdown include the new tools. The next model call awaits `tokenCalculationPromise`.
+   */
+  private refreshToolBinding(): void {
+    this.systemRunnableStale = true;
+    if (this.tokenCounter) {
+      this.tokenCalculationPromise = this.calculateInstructionTokens(
+        this.tokenCounter
+      );
+    }
+  }
+
+  /**
+   * Adds definitions a tool result returned. They take effect at this agent's next model call
+   * and last until the run ends. Only event-driven agents accept them. A name the agent
+   * already uses is skipped, so nothing it was configured with can be replaced.
+   */
+  addToolDefinitions(definitions: readonly t.LCTool[]): void {
+    const current = this.toolDefinitions;
+    if (current == null || current.length === 0 || definitions.length === 0) {
+      return;
+    }
+    const taken = this.getUsedToolNames(current);
+    const added: t.LCTool[] = [];
+    for (const definition of this.filterAllowedDefinitions([...definitions]) ??
+      []) {
+      if (taken.has(definition.name)) continue;
+      taken.add(definition.name);
+      added.push(definition);
+    }
+    if (added.length === 0) {
+      return;
+    }
+    this.configuredTools ??= {
+      toolDefinitions: current,
+      toolRegistry: this.toolRegistry,
+    };
+    for (const definition of added) {
+      this.toolAdditions.set(definition.name, definition);
+    }
+    /** Rebuilt from the host's registry, whose entries keep their caller and defer policy. */
+    const registry: t.LCToolRegistry = new Map(
+      this.configuredTools.toolRegistry
+    );
+    for (const [name, definition] of this.toolAdditions) {
+      if (!registry.has(name)) registry.set(name, definition);
+    }
+    this.toolDefinitions = [...current, ...added];
+    this.toolRegistry = registry;
+    this.refreshToolBinding();
+  }
+
+  /**
+   * Takes what a batch of tool calls adds to the run it was started in. A host may answer
+   * after that run has failed and the next one began; such a late answer adds nothing.
+   */
+  openToolAdditions(): (definitions: readonly t.LCTool[]) => void {
+    const run = this.toolAdditions;
+    return (definitions) => {
+      if (this.toolAdditions === run) this.addToolDefinitions(definitions);
+    };
+  }
+
+  /** Definitions added during this run, by name. */
+  getToolAdditions(): ReadonlyMap<string, t.LCTool> {
+    return this.toolAdditions;
+  }
+
+  private clearToolAdditions(): void {
+    this.toolAdditions = new Map();
+    if (this.configuredTools == null) return;
+    this.toolDefinitions = this.configuredTools.toolDefinitions;
+    this.toolRegistry = this.configuredTools.toolRegistry;
+    this.configuredTools = undefined;
+  }
+
+  /** Every name already bound to, or run in process for, this agent. */
+  private getUsedToolNames(definitions: readonly t.LCTool[]): Set<string> {
+    const names = new Set(definitions.map(({ name }) => name));
+    for (const tools of [this.graphTools, this.tools]) {
+      for (const name of (tools ?? []).flatMap(bindableToolNames)) {
+        names.add(name);
+      }
+    }
+    for (const name of resolveLocalImplementationNames(
+      names,
+      this.toolExecution
+    )) {
+      names.add(name);
+    }
+    if (this.toolDispatch !== false) {
+      names.add(TOOL_DISPATCHER_NAME);
+    }
+    return names;
+  }
+
+  /**
+   * Moves tools added during the run behind every other bound tool, so the list the provider
+   * has already seen stays an exact prefix of the new one.
+   */
+  orderToolAdditionsLast(
+    tools: t.GraphTools | undefined
+  ): t.GraphTools | undefined {
+    if (tools == null || this.toolAdditions.size === 0) {
+      return tools;
+    }
+    const isAddition = (tool: t.GraphTools[number]): boolean =>
+      'name' in tool &&
+      typeof tool.name === 'string' &&
+      this.toolAdditions.has(tool.name);
+    const bound: t.GraphTools[number][] = tools;
+    return [
+      ...bound.filter((tool) => !isAddition(tool)),
+      ...bound.filter(isAddition),
+    ] as t.GraphTools;
   }
 
   /**
@@ -2456,15 +3242,56 @@ export class AgentContext {
    * 2. Discovered tools (from tool search)
    * @returns Array of tools to bind to model
    */
+  private assertNoDispatcherNameCollision(): void {
+    if (this.toolDispatch === false) {
+      return;
+    }
+    const collides =
+      (this.toolDefinitions?.some((def) => def.name === TOOL_DISPATCHER_NAME) ??
+        false) ||
+      [...(this.tools ?? []), ...(this.graphTools ?? [])].some((tool) =>
+        bindableToolNames(tool).includes(TOOL_DISPATCHER_NAME)
+      );
+    if (collides) {
+      throw new Error(
+        `Tool "${TOOL_DISPATCHER_NAME}" is reserved when toolDispatch is enabled.`
+      );
+    }
+    for (const tool of [...(this.tools ?? []), ...(this.graphTools ?? [])]) {
+      for (const toolDef of this.getProviderOwnedToolDefs(tool)) {
+        if (toolDef.disabled == null && toolDef.defer_loading === true) {
+          throw new Error(
+            `Provider-owned tool "${toolDef.name}" cannot use defer_loading when toolDispatch is enabled.`
+          );
+        }
+      }
+    }
+  }
+
   getToolsForBinding(): t.GraphTools | undefined {
+    this.assertNoDispatcherNameCollision();
+    const tools = this.getToolsWithoutDispatcher();
+    if (this.toolDispatch === false) {
+      return tools;
+    }
+    return [
+      ...(tools ?? []),
+      ...(createSchemaOnlyTools([
+        createToolDispatcherDefinition(),
+      ]) as t.GraphTools),
+    ];
+  }
+
+  private getToolsWithoutDispatcher(): t.GraphTools | undefined {
     if (this.toolDefinitions && this.toolDefinitions.length > 0) {
       return this.getEventDrivenToolsForBinding();
     }
 
     const filtered = this.getEffectiveInstanceTools();
+    const graphTools = this.getEffectiveGraphTools();
 
-    if (this.graphTools && this.graphTools.length > 0) {
-      return [...(filtered ?? []), ...this.graphTools];
+    if (graphTools.length > 0) {
+      return [...(filtered ?? []), ...graphTools];
     }
 
     return filtered;
@@ -2472,8 +3299,9 @@ export class AgentContext {
 
   /** Creates schema-only tools from toolDefinitions for event-driven mode, merged with native tools */
   private getEventDrivenToolsForBinding(): t.GraphTools {
+    const graphTools = this.getEffectiveGraphTools();
     if (!this.toolDefinitions) {
-      return this.graphTools ?? [];
+      return graphTools;
     }
 
     const schemaTools = createSchemaOnlyTools(
@@ -2482,8 +3310,8 @@ export class AgentContext {
 
     const allTools = [...schemaTools];
 
-    if (this.graphTools && this.graphTools.length > 0) {
-      allTools.push(...this.graphTools);
+    if (graphTools.length > 0) {
+      allTools.push(...graphTools);
     }
 
     const instanceTools = this.getEffectiveInstanceTools();
@@ -2494,21 +3322,22 @@ export class AgentContext {
     return allTools;
   }
 
-  /** Filters tool instances for binding based on registry config */
+  /** Filters tool instances and provider-native tool shapes for binding based on registry config */
   private filterToolsForBinding(tools: t.GraphTools): t.GraphTools {
-    return tools.filter((tool) => {
-      if (!('name' in tool)) {
+    const activeTools = this.stripDisabledProviderOwnedTools(tools);
+    return filterBindableTools(activeTools, (name) => {
+      if (name == null) {
         return true;
       }
 
-      const toolDef = this.toolRegistry?.get(tool.name);
+      const toolDef = this.getEffectiveToolDefinitionByName(name);
       if (!toolDef) {
         return true;
       }
 
       return (
         allowsToolCaller(toolDef, 'direct') &&
-        isToolDefinitionActive(toolDef, this.discoveredToolNames)
+        this.isToolDefinitionBound(toolDef)
       );
     });
   }

@@ -9,11 +9,13 @@
  * parsed."
  */
 import { concat } from '@langchain/core/utils/stream';
-import { convertMessagesToResponsesInput } from '@langchain/openai';
 import { HumanMessage } from '@langchain/core/messages';
-import type { OpenAIClient } from '@langchain/openai';
+import { convertMessagesToResponsesInput } from '@langchain/openai';
 import type { AIMessageChunk } from '@langchain/core/messages';
+import type { OpenAIClient } from '@langchain/openai';
+import { getChunkContent } from '@/stream';
 import { ChatOpenAI } from '@/llm/openai';
+import { Providers } from '@/common';
 
 type StreamingResponsesDelegate = {
   completionWithRetry: (
@@ -26,6 +28,8 @@ type StreamingResponsesDelegate = {
 type ReasoningItemFixture = {
   id: string;
   encryptedContent?: string;
+  summaries?: string[];
+  delta?: { summary_index: number; delta: string };
 };
 
 const ENCRYPTED_CONTENT_BY_ID = new Map([
@@ -48,9 +52,19 @@ function* interruptedReasoningEvents(
         id: item.id,
         type: 'reasoning',
         status: 'in_progress',
-        summary: [],
+        summary:
+          item.summaries?.map((text) => ({ type: 'summary_text', text })) ?? [],
       },
     } as OpenAIClient.Responses.ResponseStreamEvent;
+    if (item.delta != null) {
+      yield {
+        type: 'response.reasoning_summary_text.delta',
+        item_id: item.id,
+        output_index: outputIndex,
+        sequence_number: sequence++,
+        ...item.delta,
+      };
+    }
     if (item.encryptedContent == null) {
       outputIndex++;
       continue;
@@ -83,7 +97,7 @@ function* interruptedReasoningEvents(
   } as OpenAIClient.Responses.ResponseStreamEvent;
   yield {
     type: 'response.output_text.delta',
-    sequence_number: sequence++,
+    sequence_number: sequence,
     output_index: outputIndex,
     content_index: 0,
     item_id: 'msg_interrupted',
@@ -94,7 +108,8 @@ function* interruptedReasoningEvents(
 }
 
 async function streamInterruptedTurn(
-  items: readonly ReasoningItemFixture[]
+  items: readonly ReasoningItemFixture[],
+  display?: string[]
 ): Promise<AIMessageChunk> {
   const model = new ChatOpenAI({
     model: 'gpt-5.6',
@@ -113,6 +128,14 @@ async function streamInterruptedTurn(
   for await (const chunk of await model.stream([
     new HumanMessage('tell me a long story'),
   ])) {
+    if (display != null) {
+      const content = getChunkContent({
+        chunk,
+        provider: Providers.OPENAI,
+        reasoningKey: 'reasoning',
+      });
+      if (typeof content === 'string') display.push(content);
+    }
     aggregate = aggregate == null ? chunk : concat(aggregate, chunk);
   }
   if (aggregate == null) {
@@ -186,12 +209,32 @@ describe('interrupted Responses reasoning replay', () => {
     }
   );
 
-  it('keeps the replayed status a single provider-legal value', async () => {
-    const message = await streamInterruptedTurn([
-      { id: 'rs_first', encryptedContent: 'ENCRYPTED_FIRST' },
-      { id: 'rs_second', encryptedContent: 'ENCRYPTED_SECOND' },
-      { id: 'rs_third', encryptedContent: 'ENCRYPTED_THIRD' },
-    ]);
+  it('separates displayed summaries and keeps the replayed status provider-legal', async () => {
+    const display: string[] = [];
+    const message = await streamInterruptedTurn(
+      [
+        {
+          id: 'rs_first',
+          encryptedContent: 'ENCRYPTED_FIRST',
+          summaries: ['First.', 'Sec'],
+          delta: { summary_index: 1, delta: 'ond.' },
+        },
+        {
+          id: 'rs_second',
+          encryptedContent: 'ENCRYPTED_SECOND',
+          summaries: ['Third.'],
+        },
+        {
+          id: 'rs_third',
+          encryptedContent: 'ENCRYPTED_THIRD',
+          summaries: ['Last.'],
+        },
+      ],
+      display
+    );
+
+    expect(display.join('')).toBe('First.\n\nSecond.\n\nThird.\n\nLast.');
+    expect(message.text).toBe('Partial answer.');
 
     for (const item of replayedReasoningItems(message)) {
       if (item.status == null) {

@@ -1,6 +1,6 @@
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
-import { mkdtemp, rm } from 'fs/promises';
+import { mkdtemp, rm, symlink } from 'fs/promises';
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import type {
   HookCallback,
@@ -232,6 +232,16 @@ describe('createWorkspacePolicyHook', () => {
       );
       expect(out.decision).toBe('deny');
       expect(out.reason).toContain('escape');
+    });
+
+    it('applies the outside-write policy to a dangling symlink', async () => {
+      await symlink(join(extra, 'new.txt'), join(workspace, 'escape'));
+      const hook = createWorkspacePolicyHook({
+        root: workspace,
+        outsideWrite: 'deny',
+      });
+      const out = await call(hook, makeInput('write_file', { path: 'escape' }));
+      expect(out.decision).toBe('deny');
     });
 
     it('still allows a lexically-outside path that realpaths back inside (alternate mount via symlink)', async () => {

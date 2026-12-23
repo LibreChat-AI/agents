@@ -7,8 +7,12 @@ import { mkdir, realpath, rm, writeFile } from 'fs/promises';
 import type { ChildProcess } from 'child_process';
 import type { WorkspaceFS } from './workspaceFS';
 import type * as t from '@/types';
+import { nodeWorkspaceFS, realpathOfPathOrAncestor } from './workspaceFS';
+import {
+  runWithReferenceFiles,
+  stripReferenceFiles,
+} from '@/tools/shellReferences';
 import { runBashAstChecks, bashAstFindingsToErrors } from './bashAst';
-import { nodeWorkspaceFS } from './workspaceFS';
 
 const DEFAULT_TIMEOUT_MS = 60000;
 const DEFAULT_MAX_OUTPUT_CHARS = 200000;
@@ -1025,12 +1029,39 @@ export async function executeLocalBash(
   command: string,
   config: t.LocalExecutionConfig = {}
 ): Promise<SpawnResult> {
-  const validation = await validateBashCommand(command, config);
+  const validation = await validateBashCommand(
+    stripReferenceFiles(command),
+    config
+  );
   if (!validation.valid) {
     throw new Error(validation.errors.join('\n'));
   }
   const shell = config.shell ?? DEFAULT_SHELL;
-  return spawnLocalProcess(shell, ['-lc', command], config);
+  return runWithReferenceFiles(
+    { script: command },
+    (script) => spawnLocalProcess(shell, ['-lc', script], config),
+    getReferenceCleanUp(config)
+  );
+}
+
+/**
+ * How to remove reference files where Node cannot reach the shell's `/tmp`: on
+ * Windows, or with a configured launcher (SSH, a container). Undefined when
+ * Node can write and remove the files itself.
+ */
+function getReferenceCleanUp(
+  config: t.LocalExecutionConfig
+): ((command: string) => Promise<unknown>) | undefined {
+  const isHostShell =
+    shouldUseLocalSandbox(config) ||
+    getSpawn(config) === nodeExecutionWorld.spawn;
+  if (process.platform !== 'win32' && isHostShell) {
+    return undefined;
+  }
+  return (command) =>
+    spawnLocalProcess(config.shell ?? DEFAULT_SHELL, ['-lc', command], config, {
+      internal: true,
+    });
 }
 
 /**
@@ -1071,7 +1102,8 @@ export async function executeLocalBashWithArgs(
   args: readonly string[],
   config: t.LocalExecutionConfig = {}
 ): Promise<SpawnResult> {
-  const validation = await validateBashCommand(command, config);
+  const userScript = stripReferenceFiles(command);
+  const validation = await validateBashCommand(userScript, config);
   if (!validation.valid) {
     throw new Error(validation.errors.join('\n'));
   }
@@ -1085,7 +1117,7 @@ export async function executeLocalBashWithArgs(
   if (
     args.length > 0 &&
     config.allowDangerousCommands !== true &&
-    DESTRUCTIVE_OP_IN_COMMAND_RE.test(command)
+    DESTRUCTIVE_OP_IN_COMMAND_RE.test(userScript)
   ) {
     const offending = args.find((a) => PROTECTED_TARGET_ARG_RE.test(a));
     if (offending !== undefined) {
@@ -1095,7 +1127,12 @@ export async function executeLocalBashWithArgs(
     }
   }
   const shell = config.shell ?? DEFAULT_SHELL;
-  return spawnLocalProcess(shell, ['-lc', command, '--', ...args], config);
+  return runWithReferenceFiles(
+    { script: command, args },
+    (script, scriptArgs) =>
+      spawnLocalProcess(shell, ['-lc', script, '--', ...scriptArgs], config),
+    getReferenceCleanUp(config)
+  );
 }
 
 export async function executeLocalCode(
@@ -1392,41 +1429,6 @@ async function realpathOrSelf(
 }
 
 /**
- * Resolves the realpath of `absolutePath`, falling back to the nearest
- * existing ancestor when the target itself does not yet exist (so the
- * containment check still works for `write_file` to a brand-new path).
- *
- * Codex P2 #38: takes the realpath impl as a parameter so callers
- * can route through `WorkspaceFS.realpath` when a custom engine is
- * configured. Pre-fix, host `fs/promises.realpath` would fail on a
- * remote/in-memory FS path and silently fall back to lexical
- * containment, leaving the symlink-escape clamp ineffective on
- * non-default engines.
- */
-async function realpathOfPathOrAncestor(
-  absolutePath: string,
-  realpathImpl: RealpathFn = realpath
-): Promise<string> {
-  let current = absolutePath;
-  let suffix = '';
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-  while (true) {
-    try {
-      const real = await realpathImpl(current);
-      return suffix === '' ? real : resolve(real, suffix);
-    } catch {
-      const parent = resolve(current, '..');
-      if (parent === current) {
-        return absolutePath;
-      }
-      const base = current.slice(parent.length + 1);
-      suffix = suffix === '' ? base : `${base}/${suffix}`;
-      current = parent;
-    }
-  }
-}
-
-/**
  * Resolves a workspace path AND follows any symlinks before checking
  * containment, so a symlink inside the workspace pointing outside is
  * rejected even though the lexical path looks safe. Handles paths that
@@ -1449,12 +1451,13 @@ export async function resolveWorkspacePathSafe(
   // the host-fs path gets. Codex P2 #38: pre-fix the host realpath
   // would fail on a non-default FS path and silently fall back to
   // lexical containment, leaving the clamp ineffective.
-  const fsRealpath: RealpathFn = (p) => getWorkspaceFS(config).realpath(p);
+  const fs = getWorkspaceFS(config);
+  const fsRealpath: RealpathFn = (p) => fs.realpath(p);
   const realRoots = await Promise.all(
     roots.map((r) => realpathOrSelf(r, fsRealpath))
   );
-  const realPath = await realpathOfPathOrAncestor(lexical, fsRealpath);
-  if (isInsideAnyRoot(realPath, realRoots)) {
+  const realPath = await realpathOfPathOrAncestor(lexical, fs);
+  if (realPath != null && isInsideAnyRoot(realPath, realRoots)) {
     return lexical;
   }
   throw new Error(

@@ -18,11 +18,14 @@ import type {
   UsageMetadata,
 } from '@langchain/core/messages';
 import type {
+  LangfuseGeneration,
+  PropagateAttributesParams,
+} from '@langfuse/tracing';
+import type {
   ChatGeneration,
   Generation,
   LLMResult,
 } from '@langchain/core/outputs';
-import type { PropagateAttributesParams } from '@langfuse/tracing';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { Context, SpanContext } from '@opentelemetry/api';
 import type { ToolCall } from '@langchain/core/messages/tool';
@@ -51,12 +54,16 @@ import {
   LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT,
 } from '@/langfuseToolOutputTracing';
 import {
+  getDroppedThinkingMetadata,
+  markDroppedThinkingMetadata,
+} from '@/llm/droppedThinking';
+import {
   readPreemptRestartedRun,
   PREEMPT_RESTART_CONTROL_FLOW,
 } from '@/llm/preempt';
 import { filterCallbacks, findCallback } from '@/utils/callbacks';
+import { AGENT_MODEL_CALL_RUN_NAME, Constants } from '@/common';
 import { isPresent, parseBooleanEnv } from '@/utils/misc';
-import { Constants } from '@/common';
 
 export {
   hasLangfuseConfigCredentials,
@@ -667,6 +674,21 @@ class ScopedLangfuseCallbackHandler extends CallbackHandler {
     if (runId === this.deferredRootRunId && parentRunId == null) {
       this.deferredRootStarted = true;
     }
+    const [, input, , , , metadata, , name] = args;
+    const node = metadata?.langgraph_node;
+    if (
+      name === AGENT_MODEL_CALL_RUN_NAME &&
+      parentRunId != null &&
+      typeof node === 'string' &&
+      node.startsWith('agent=') &&
+      Object.keys(input).length === 1 &&
+      Array.isArray(input.input)
+    ) {
+      // This wrapper adds the system prompt before invoking the model. Keep
+      // the complete effective prompt on the child generation, not a second
+      // copy of its pre-transform history on the wrapper observation.
+      args[1] = { prompt: 'See child generation for the full model input' };
+    }
     return this.withRuntimeContext(
       () => super.handleChainStart(...args),
       this.startsDetachedRun(args[2], args[3]),
@@ -722,6 +744,24 @@ class ScopedLangfuseCallbackHandler extends CallbackHandler {
     }
     args[0] = this.maskOutputs(output);
     return super.handleChainEnd(...args);
+  }
+
+  /** Written before the base handler ends the span, and from the unmasked message. */
+  private recordDroppedThinking(output: LLMResult, runId: string): void {
+    const generation = output.generations.at(-1)?.at(-1) as
+      | Partial<ChatGeneration>
+      | undefined;
+    const metadata = getDroppedThinkingMetadata(generation?.message);
+    if (metadata != null) {
+      const observation = this['runMap'].get(runId) as
+        | LangfuseGeneration
+        | undefined;
+      if (observation == null) {
+        return;
+      }
+      markDroppedThinkingMetadata(observation.otelSpan, metadata);
+      observation.update({ metadata });
+    }
   }
 
   /** Keeps usage and response metadata so cost tracking survives the mask. */
@@ -838,6 +878,7 @@ class ScopedLangfuseCallbackHandler extends CallbackHandler {
     runId: string,
     parentRunId?: string
   ): Promise<void> {
+    this.recordDroppedThinking(output, runId);
     return super.handleLLMEnd(
       this.maskGenerations(normalizeBedrockUsageForLangfuse(output)),
       runId,
@@ -936,7 +977,9 @@ class ScopedLangfuseCallbackHandler extends CallbackHandler {
 
 function hasLangfuseTracingConfig(langfuse?: t.LangfuseConfig): boolean {
   return (
-    langfuse?.toolNodeTracing != null || langfuse?.toolOutputTracing != null
+    langfuse?.toolNodeTracing != null ||
+    langfuse?.toolOutputTracing != null ||
+    langfuse?.privacy != null
   );
 }
 

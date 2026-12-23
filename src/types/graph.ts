@@ -20,12 +20,14 @@ import type {
   RunStepDeltaEvent,
   RunStepResumeState,
   RunStepClosedEvent,
+  ProviderOutputItemsEvent,
   ToolCallsDispatchedEvent,
   MessageDeltaEvent,
   ReasoningDeltaEvent,
 } from '@/types/stream';
 import type {
   SummarizationNodeInput,
+  ClaimQueuedCompaction,
   SummarizeCompleteEvent,
   CompactionSemanticIndex,
   SummarizationConfig,
@@ -38,6 +40,7 @@ import type {
   ToolEndEvent,
   GenericTool,
   LCTool,
+  ToolDispatchOptions,
   ToolExecutionConfig,
   ToolExecuteBatchRequest,
 } from '@/types/tools';
@@ -135,6 +138,15 @@ export type BaseGraphState = {
 
 export type AgentSubgraphState = BaseGraphState & {
   summarizationRequest?: SummarizationNodeInput;
+  queuedCompactionApplied?: boolean;
+  queuedCompactionSummary?: {
+    text: string;
+    tokenCount: number;
+    precedesMessages: boolean;
+    /** Absent on older checkpoints. */
+    retainedMessageCount?: number;
+  };
+  queuedCompactionDeferredCount?: number | null;
 };
 
 export type SubagentGraphResult = {
@@ -224,6 +236,7 @@ export interface EventHandler {
       | AgentLogEvent
       | ContextUsageEvent
       | ToolExecuteBatchRequest
+      | ProviderOutputItemsEvent
       | { result: ToolEndEvent },
     metadata?: Record<string, unknown>,
     graph?: StandardGraph | MultiAgentGraph
@@ -469,6 +482,7 @@ export type StandardGraphInput = {
    * provider-safe sealing path without targeting the top-level conversation.
    */
   preemption?: StreamPreemption;
+  claimQueuedCompaction?: ClaimQueuedCompaction;
   /**
    * Stream circuit breakers, forwarded from `RunConfig.streamLimits` and
    * resolved once at graph construction. Enforced by the stream handler on
@@ -855,6 +869,12 @@ export interface SubagentUpdateEvent {
   timestamp: string;
 }
 
+/** The raw usage part of a model message's `response_metadata`. */
+export interface SubagentUsageResponseMetadata {
+  usage?: Record<string, unknown>;
+  metadata?: { usage: Record<string, unknown> };
+}
+
 /**
  * Token usage for a single model call made inside a subagent child run.
  * Emitted through {@link SubagentUsageSink} as each call completes, so
@@ -865,6 +885,14 @@ export interface SubagentUpdateEvent {
 export interface SubagentUsageEvent {
   /** Usage metadata reported by the child's model call. */
   usage: UsageMetadata;
+  /**
+   * The provider's own usage numbers, in the places the model message has
+   * them (`response_metadata.usage`, or `response_metadata.metadata.usage` for
+   * streamed Bedrock calls). They can hold details `usage` leaves out, such as
+   * cache writes by lifetime. Holds nothing else from the message; absent when
+   * the provider reported no such numbers.
+   */
+  responseMetadata?: SubagentUsageResponseMetadata;
   /**
    * Model that produced this usage. Per-call `ls_model_name` from the
    * model's callback metadata when available (covers child-side
@@ -963,6 +991,41 @@ export type LangfuseToolNodeTracingConfig = {
   enabled?: boolean;
 };
 
+/** Rewrites one text value from a trace and returns the text to export. */
+export type LangfuseTextMask = (text: string) => string | Promise<string>;
+
+export type LangfusePrivacyConfig = {
+  /**
+   * `metricsOnly` replaces every exported trace and observation input,
+   * output, and metadata value with `redactionText` and disables media
+   * upload, while trace structure, timing, model, usage, and status stay
+   * intact. The default `full` mode exports content unchanged; any other
+   * value is treated as `metricsOnly`.
+   *
+   * `masked` exports content after `mask` has rewritten it: every key,
+   * string and number in input, output, metadata, model parameters and names
+   * goes through it. Failure text, media and encoded bytes are replaced with
+   * `redactionText`, media upload is off, and an attribute the SDK does not
+   * classify is removed. Without `mask` the mode is `metricsOnly`.
+   *
+   * The policy masks what runs produce. Run-correlation identity (message,
+   * parent message, agent id and name) is configuration identity and stays
+   * under `metricsOnly`, and host-owned configuration (`tags`, `userId`,
+   * `librechatTraceAttributes`) is exported as configured under every mode,
+   * so a host keeps content out of it.
+   */
+  mode?: 'full' | 'metricsOnly' | 'masked';
+  /** Replacement text used for suppressed content. */
+  redactionText?: string;
+  /**
+   * Called once for each span exported under `masked`. The function it
+   * returns receives that span's text values one at a time, in order, so a
+   * host can bound the work per span. A value it throws on, or a result that
+   * is not a string, is replaced with `redactionText`.
+   */
+  mask?: () => LangfuseTextMask;
+};
+
 export interface LangfuseConfig {
   enabled?: boolean;
   publicKey?: string;
@@ -1013,6 +1076,26 @@ export interface LangfuseConfig {
   toolNodeTracing?: LangfuseToolNodeTracingConfig;
   toolOutputTracing?: LangfuseToolOutputTracingConfig;
   /**
+   * Content privacy policy applied to trace data before it leaves the
+   * process. Applies to every export destination the run resolves to.
+   *
+   * Run-level only: shared observations (the root trace, conversation
+   * payloads, activity-phase traces, parent generations embedding subagent
+   * results) carry every agent's content, so a policy only some spans enforce
+   * would leak the rest. An agent overlay setting `metricsOnly` while the run
+   * does not fails closed: export is disabled for those spans instead of
+   * sending content the host asked to suppress.
+   */
+  privacy?: LangfusePrivacyConfig;
+  /**
+   * Records this run's Langfuse observations when the host has suppressed
+   * OpenTelemetry tracing on the run's context (`suppressTracing`). Only the
+   * Langfuse tracer reads it: the context stays suppressed, so every other
+   * tracer still records nothing. Run-level only, like `privacy`: an agent
+   * overlay cannot lift a suppression the host set.
+   */
+  ignoreSuppression?: boolean;
+  /**
    * When true, derive the run's root Langfuse trace id deterministically from
    * its `runId` (`sha256(runId)` → 32 hex chars, matching `@langfuse/tracing`
    * `createTraceId`) instead of a random id. This lets external systems attach
@@ -1051,9 +1134,33 @@ interface AgentInputFields {
   maxContextTokens?: number;
   /** Per-agent Langfuse tracing configuration. */
   langfuse?: LangfuseConfig;
-  /** Dynamic system tail appended after stable instructions without provider cache markers. */
+  /**
+   * Per-turn volatile context appended after the other instructions without
+   * provider cache markers. With Anthropic or OpenRouter prompt caching it
+   * travels as a user message ahead of the newest human message, so a change
+   * every turn leaves the cached history intact.
+   */
   additional_instructions?: string;
+  /**
+   * Per-conversation context that stays the same for a whole conversation
+   * (for example its start time, memory, attached file lists). Kept in the
+   * system message right after `instructions`, never moved, with its own
+   * prompt-cache breakpoint where the provider supports one, so each request
+   * of the conversation extends the previous one while `instructions` stays
+   * shared across conversations. The compaction summary follows it.
+   */
+  conversation_instructions?: string;
   reasoningKey?: 'reasoning_content' | 'reasoning';
+  /**
+   * Opt-in persistence of signed provider reasoning (Anthropic `thinking` /
+   * `redacted_thinking`, Bedrock `reasoningContent`). When set, streamed
+   * `think` parts carry `provider_replay` with the blocks and the identity of
+   * the model that served the call, and Anthropic requests ask the API to
+   * drop thinking blocks that no longer match the conversation prefix instead
+   * of rejecting the request. Pair it with the `replayProviderReasoning`
+   * option of `formatAgentMessages`.
+   */
+  providerReasoningReplay?: boolean;
   /** Format content blocks as strings (for legacy compatibility i.e. Ollama/Azure Serverless) */
   useLegacyContent?: boolean;
   /**
@@ -1076,6 +1183,14 @@ interface AgentInputFields {
    * ON_TOOL_EXECUTE events instead of invoking tools directly.
    */
   toolDefinitions?: LCTool[];
+  /**
+   * Binds a fixed `call_tool` dispatcher from the first turn. Deferred tools
+   * (`defer_loading: true`) are called through it with `{ name, arguments }`
+   * and the SDK unwraps the call before hooks, approval, and execution, so a
+   * host can make a tool available mid-conversation without changing the
+   * provider's `tools` parameter (and its prompt cache).
+   */
+  toolDispatch?: boolean | ToolDispatchOptions;
   /**
    * Tool names discovered from previous conversation history.
    * These tools will be pre-marked as discovered so they're included
@@ -1106,7 +1221,9 @@ interface AgentInputFields {
    */
   compactionSemanticIndex?: CompactionSemanticIndex;
   /** Cross-run summary from a previous run, forwarded from formatAgentMessages.
-   *  Injected into the dynamic system tail via AgentContext. */
+   *  With `conversation_instructions` set it is sent as its own user message
+   *  right after the system message, where the run that created it placed it;
+   *  without it, it is injected into the dynamic system tail. */
   initialSummary?: { text: string; tokenCount: number };
   contextPruningConfig?: ContextPruningConfig;
   maxToolResultChars?: number;

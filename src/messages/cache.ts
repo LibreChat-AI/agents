@@ -233,6 +233,23 @@ export function cloneMessage<T extends MessageWithContent>(
 }
 
 /**
+ * Whether a message is a plain object that carries LangChain serialization
+ * fields (`lc_kwargs`, `lc_serializable`, `lc_namespace`), such as a spread
+ * message. {@link cloneMessage} drops those fields from plain objects, so the
+ * Bedrock cache passes clone such a message even when its content is unchanged.
+ * A `BaseMessage` instance keeps its fields through a clone, so it is only
+ * cloned when its content changes.
+ */
+function hasPlainSerializationProps(message: object): boolean {
+  return (
+    !(message instanceof BaseMessage) &&
+    ('lc_kwargs' in message ||
+      'lc_serializable' in message ||
+      'lc_namespace' in message)
+  );
+}
+
+/**
  * Sanitize a Bedrock system message: strip Anthropic `cache_control` (Bedrock
  * conversion can't use it) and normalize any existing `cachePoint` to the
  * resolved TTL. The normalization matters because Bedrock requires longer-TTL
@@ -244,16 +261,18 @@ export function cloneMessage<T extends MessageWithContent>(
 function sanitizeBedrockSystemMessage<T extends MessageWithContent>(
   message: T,
   ttl?: PromptCacheTtl
-): T {
+): { message: T; cachePoints: number } {
   const content = message.content;
   if (!Array.isArray(content)) {
-    return message;
+    return { message, cachePoints: 0 };
   }
 
   const sanitized: MessageContentComplex[] = [];
   let modified = false;
+  let cachePoints = 0;
   for (const block of content) {
     if (isCachePoint(block)) {
+      cachePoints++;
       const descriptor = Object.getOwnPropertyDescriptor(block, 'cachePoint');
       const existing =
         descriptor != null && 'value' in descriptor
@@ -279,10 +298,10 @@ function sanitizeBedrockSystemMessage<T extends MessageWithContent>(
   }
 
   if (!modified) {
-    return message;
+    return { message, cachePoints };
   }
 
-  return cloneMessage(message, sanitized);
+  return { message: cloneMessage(message, sanitized), cachePoints };
 }
 
 /**
@@ -398,6 +417,36 @@ function isCachePoint(block: unknown): boolean {
   }
 }
 
+/** Whether a block has `cache_control` as an own enumerable key, the one a spread would copy. */
+function hasOwnCacheControl(block: unknown): boolean {
+  return (
+    typeof block === 'object' &&
+    block != null &&
+    Object.prototype.propertyIsEnumerable.call(block, 'cache_control')
+  );
+}
+
+/** A copy of `block` without its `cache_control` key. */
+function withoutCacheControl(
+  block: MessageContentComplex
+): MessageContentComplex {
+  const copy = { ...block } as Record<string, unknown>;
+  delete copy.cache_control;
+  return copy as MessageContentComplex;
+}
+
+const NON_WHITESPACE = /\S/;
+
+/** Whether a block is text with a non-whitespace character, tested without copying the text. */
+function isNonEmptyTextBlock(block: MessageContentComplex): boolean {
+  const type = (block as { type?: unknown }).type;
+  if (type !== ContentTypes.TEXT && type !== 'text') {
+    return false;
+  }
+  const text = (block as { text?: unknown }).text;
+  return typeof text === 'string' && NON_WHITESPACE.test(text);
+}
+
 /**
  * Block types that must never anchor the tail cache breakpoint, because the
  * marker would not survive to the model call:
@@ -494,13 +543,14 @@ export function addTailCacheControl<T extends AnthropicMessage | BaseMessage>(
     const originalMessage = updatedMessages[i];
     const content = originalMessage.content;
     const hasArrayContent = Array.isArray(content);
-    const isComputerOutput =
-      originalMessage instanceof BaseMessage &&
-      hasComputerCallOutputMarker(originalMessage);
+    /** The anchor checks run only until the marker is placed. */
     const canPlaceMarker =
       !markerPlaced &&
       !isSyntheticMetaMessage(originalMessage) &&
-      !isComputerOutput;
+      !(
+        originalMessage instanceof BaseMessage &&
+        hasComputerCallOutputMarker(originalMessage)
+      );
 
     // Earlier string-content messages carry no markers to strip.
     if (!canPlaceMarker && !hasArrayContent) {
@@ -508,46 +558,46 @@ export function addTailCacheControl<T extends AnthropicMessage | BaseMessage>(
     }
 
     let workingContent: MessageContentComplex[];
-    let modified = false;
 
     if (hasArrayContent) {
       const src = content as MessageContentComplex[];
-      workingContent = [];
+      /** Built at the first block that changes; until then the output is `src`, index for index. */
+      let changed: MessageContentComplex[] | undefined;
       let tailIndex = -1;
       for (let j = 0; j < src.length; j++) {
         const block = src[j];
         if (isCachePoint(block)) {
-          modified = true;
+          changed ??= src.slice(0, j);
           continue;
         }
-        const cloned = { ...block };
-        if ('cache_control' in cloned) {
-          delete (cloned as Record<string, unknown>).cache_control;
-          modified = true;
+        let next = block;
+        if (hasOwnCacheControl(block)) {
+          next = withoutCacheControl(block);
+          changed ??= src.slice(0, j);
         }
-        if (
-          canPlaceMarker &&
-          isTailCacheableBlock(cloned as MessageContentComplex)
-        ) {
-          tailIndex = workingContent.length;
+        if (canPlaceMarker && isTailCacheableBlock(next)) {
+          tailIndex = changed?.length ?? j;
         }
-        workingContent.push(cloned as MessageContentComplex);
+        changed?.push(next);
       }
 
       if (canPlaceMarker && tailIndex >= 0) {
-        (workingContent[tailIndex] as Anthropic.TextBlockParam).cache_control =
-          buildAnthropicCacheControl(ttl);
+        changed ??= src.slice();
+        changed[tailIndex] = {
+          ...changed[tailIndex],
+          cache_control: buildAnthropicCacheControl(ttl),
+        } as MessageContentComplex;
         markerPlaced = true;
-        modified = true;
       }
 
-      if (!modified) {
+      if (changed == null) {
         continue;
       }
+      workingContent = changed;
     } else if (
       typeof content === 'string' &&
       canPlaceMarker &&
-      content.trim() !== ''
+      NON_WHITESPACE.test(content)
     ) {
       workingContent = [
         {
@@ -590,7 +640,7 @@ const SKILL_MESSAGE_SOURCE = 'skill';
  * them; only the *adding* of new markers is suppressed. Detected via
  * `additional_kwargs.isMeta === true` or `additional_kwargs.source === 'skill'`.
  */
-function isSyntheticMetaMessage(message: MessageWithContent): boolean {
+export function isSyntheticMetaMessage(message: MessageWithContent): boolean {
   const { additional_kwargs: kwargs } = message as {
     additional_kwargs?: { isMeta?: unknown; source?: unknown };
   };
@@ -870,17 +920,17 @@ export function addBedrockCacheControl<
     const isSystemMessage =
       messageType === 'system' || messageRole === 'system';
     if (isSystemMessage) {
-      updatedMessages[i] = sanitizeBedrockSystemMessage(originalMessage, ttl);
+      updatedMessages[i] = sanitizeBedrockSystemMessage(
+        originalMessage,
+        ttl
+      ).message;
       continue;
     }
 
     const isToolMessage = messageType === 'tool' || messageRole === 'tool';
     const isUserMessage = messageType === 'human' || messageRole === 'user';
     const content = originalMessage.content;
-    const hasSerializationProps =
-      'lc_kwargs' in originalMessage ||
-      'lc_serializable' in originalMessage ||
-      'lc_namespace' in originalMessage;
+    const stripsSerialization = hasPlainSerializationProps(originalMessage);
     const hasArrayContent = Array.isArray(content);
     const isEmptyString = typeof content === 'string' && content === '';
     const needsCacheAdd =
@@ -891,12 +941,12 @@ export function addBedrockCacheControl<
       !isSyntheticMetaMessage(originalMessage) &&
       (typeof content === 'string' || hasArrayContent);
 
-    if (!needsCacheAdd && !hasArrayContent && !hasSerializationProps) {
+    if (!needsCacheAdd && !hasArrayContent && !stripsSerialization) {
       continue;
     }
 
     let workingContent: string | MessageContentComplex[];
-    let modified = hasSerializationProps;
+    let modified = stripsSerialization;
 
     if (hasArrayContent) {
       // Single pass: clone blocks, strip cache markers, find last
@@ -925,10 +975,6 @@ export function addBedrockCacheControl<
         workingContent.push(cloned as MessageContentComplex);
       }
 
-      if (!modified && !needsCacheAdd) {
-        continue;
-      }
-
       // Insert cache point after the last non-empty text block.
       // Skip if no cacheable text content exists (whitespace-only messages).
       if (needsCacheAdd && lastNonEmptyTextIndex >= 0) {
@@ -936,6 +982,11 @@ export function addBedrockCacheControl<
           cachePoint: buildBedrockCachePoint(ttl),
         } as MessageContentComplex);
         cachePointsAdded++;
+        modified = true;
+      }
+
+      if (!modified) {
+        continue;
       }
     } else if (typeof content === 'string' && needsCacheAdd) {
       workingContent = [
@@ -943,7 +994,7 @@ export function addBedrockCacheControl<
         { cachePoint: buildBedrockCachePoint(ttl) } as MessageContentComplex,
       ];
       cachePointsAdded++;
-    } else if (typeof content === 'string' && hasSerializationProps) {
+    } else if (typeof content === 'string' && stripsSerialization) {
       workingContent = content;
     } else {
       continue;
@@ -954,6 +1005,51 @@ export function addBedrockCacheControl<
 
   return updatedMessages;
 }
+
+/** Bedrock accepts at most this many cachePoints per request across tools, system and messages. */
+const BEDROCK_MAX_CACHE_POINTS = 4;
+
+/**
+ * Whether a Bedrock model id names Amazon Nova (including regional and ARN inference profiles).
+ * Nova rejects a cache point in a message that holds a `toolResult` or `toolUse` block.
+ */
+export function isNovaModelId(modelId: string | undefined): boolean {
+  return modelId?.toLowerCase().includes('amazon.nova') === true;
+}
+
+/** Whether a message is a tool result or carries tool calls, judged without reading its content. */
+function isBedrockToolMessage(
+  message: MessageWithContent,
+  messageType: string | undefined,
+  messageRole: string | undefined
+): boolean {
+  if (messageType === 'tool' || messageRole === 'tool') {
+    return true;
+  }
+  const toolCalls = (message as { tool_calls?: unknown }).tool_calls;
+  return Array.isArray(toolCalls) && toolCalls.length > 0;
+}
+
+/** Whether a content block is a tool call or tool result, in Anthropic or Converse form. */
+function isBedrockToolBlock(block: object): boolean {
+  const type = (block as { type?: unknown }).type;
+  return (
+    type === 'tool_use' ||
+    type === 'tool_result' ||
+    'toolUse' in block ||
+    'toolResult' in block
+  );
+}
+
+export type BedrockTailCacheOptions = {
+  /** Skip tool results and tool calls as anchors (Amazon Nova rejects a cache point there). */
+  excludeToolTurns?: boolean;
+  /**
+   * 2 also anchors the latest real human message before the tail, while the system messages'
+   * checkpoints and one reserved for the tool list leave room for it.
+   */
+  maxCachePoints?: number;
+};
 
 /**
  * Bedrock Converse API: single tail cache breakpoint (default strategy).
@@ -970,17 +1066,34 @@ export function addBedrockCacheControl<
  * anchored. Synthetic skill/meta messages are skipped as anchors so their
  * volatile content cannot pin the cache.
  *
+ * With `maxCachePoints` of 2, the same pass also anchors the latest real human
+ * message before the tail, unless the system messages' checkpoints, counted in
+ * the same pass, and one reserved for the tool list leave no room for it. Bedrock only looks back about 20 positions from a
+ * cachePoint (a run of tool calls or of tool results counts as one), so after
+ * many sequential tool rounds the previous turn's cached prefix is out of reach
+ * of the tail alone; the human message that opened it still ends exactly where
+ * an earlier tail cached it.
+ *
  * Returns a new array - only clones messages that require modification.
  */
 export function addBedrockTailCacheControl<
   T extends MessageWithContent & { getType?: () => string; role?: string },
->(messages: T[], ttl?: PromptCacheTtl): T[] {
+>(
+  messages: T[],
+  ttl?: PromptCacheTtl,
+  options: BedrockTailCacheOptions = {}
+): T[] {
+  const maxCachePoints = options.maxCachePoints ?? 1;
   if (!Array.isArray(messages) || messages.length === 0) {
     return messages;
   }
 
   const updatedMessages: T[] = [...messages];
-  let cachePointPlaced = false;
+  let cachePointsPlaced = 0;
+  let systemCachePoints = 0;
+  let secondIndex = -1;
+  /** Whether placing the second point was the only change to its message. */
+  let secondUntouched = false;
 
   for (let i = updatedMessages.length - 1; i >= 0; i--) {
     const originalMessage = updatedMessages[i];
@@ -997,83 +1110,118 @@ export function addBedrockTailCacheControl<
     const isSystemMessage =
       messageType === 'system' || messageRole === 'system';
     if (isSystemMessage) {
-      updatedMessages[i] = sanitizeBedrockSystemMessage(originalMessage, ttl);
+      const sanitized = sanitizeBedrockSystemMessage(originalMessage, ttl);
+      updatedMessages[i] = sanitized.message;
+      systemCachePoints += sanitized.cachePoints;
       continue;
     }
 
     const content = originalMessage.content;
-    const hasSerializationProps =
-      'lc_kwargs' in originalMessage ||
-      'lc_serializable' in originalMessage ||
-      'lc_namespace' in originalMessage;
+    const stripsSerialization = hasPlainSerializationProps(originalMessage);
     const hasArrayContent = Array.isArray(content);
-    const isEmptyString = typeof content === 'string' && content === '';
-    const isComputerOutput =
-      originalMessage instanceof BaseMessage &&
-      hasComputerCallOutputMarker(originalMessage);
-    const canPlaceCachePoint =
-      !cachePointPlaced &&
-      !isEmptyString &&
+    /** Some models (Amazon Nova) reject a cache point in a message holding a tool result or
+     *  tool call, so the tail moves back to the last turn without one. Only asked while another
+     *  cache point can still be placed; tool blocks are caught by the block loop below. */
+    const isHumanMessage = messageType === 'human' || messageRole === 'user';
+    const hasOpenSlot =
+      cachePointsPlaced === 0 ||
+      (cachePointsPlaced < maxCachePoints && isHumanMessage);
+    const excludeToolBlocks = options.excludeToolTurns === true && hasOpenSlot;
+    /** The anchor checks run only while a slot is open, so the walk past it reads content alone. */
+    let canPlaceCachePoint =
+      hasOpenSlot &&
+      (hasArrayContent || (typeof content === 'string' && content !== '')) &&
       !isSyntheticMetaMessage(originalMessage) &&
-      !isComputerOutput &&
-      (typeof content === 'string' || hasArrayContent);
+      !(
+        originalMessage instanceof BaseMessage &&
+        hasComputerCallOutputMarker(originalMessage)
+      ) &&
+      !(
+        excludeToolBlocks &&
+        isBedrockToolMessage(originalMessage, messageType, messageRole)
+      );
 
-    if (!canPlaceCachePoint && !hasArrayContent && !hasSerializationProps) {
+    if (!canPlaceCachePoint && !hasArrayContent && !stripsSerialization) {
       continue;
     }
 
     let workingContent: string | MessageContentComplex[];
-    let modified = hasSerializationProps;
+    let placed = false;
 
     if (hasArrayContent) {
       const src = content as MessageContentComplex[];
-      workingContent = [];
+      /** Built at the first block that changes; until then the output is `src`, index for index. */
+      let changed: MessageContentComplex[] | undefined;
       let lastNonEmptyTextIndex = -1;
       for (let j = 0; j < src.length; j++) {
         const block = src[j];
         if (isCachePoint(block)) {
-          modified = true;
+          changed ??= src.slice(0, j);
           continue;
         }
-        const cloned = { ...block };
-        if ('cache_control' in cloned) {
-          delete (cloned as Record<string, unknown>).cache_control;
-          modified = true;
+        if (
+          canPlaceCachePoint &&
+          excludeToolBlocks &&
+          isBedrockToolBlock(block)
+        ) {
+          canPlaceCachePoint = false;
         }
-        const type = (cloned as { type?: string }).type;
-        if (type === ContentTypes.TEXT || type === 'text') {
-          const text = (cloned as { text?: string }).text;
-          if (text != null && text.trim() !== '') {
-            lastNonEmptyTextIndex = workingContent.length;
-          }
+        let next = block;
+        if (hasOwnCacheControl(block)) {
+          next = withoutCacheControl(block);
+          changed ??= src.slice(0, j);
         }
-        workingContent.push(cloned as MessageContentComplex);
+        if (canPlaceCachePoint && isNonEmptyTextBlock(next)) {
+          lastNonEmptyTextIndex = changed?.length ?? j;
+        }
+        changed?.push(next);
       }
 
-      if (!modified && !canPlaceCachePoint) {
+      placed = canPlaceCachePoint && lastNonEmptyTextIndex >= 0;
+      if (!placed && changed == null && !stripsSerialization) {
         continue;
       }
-
-      if (canPlaceCachePoint && lastNonEmptyTextIndex >= 0) {
+      if (placed) {
+        secondUntouched =
+          cachePointsPlaced === 1 && changed == null && !stripsSerialization;
+      }
+      workingContent = changed ?? src.slice();
+      if (placed) {
         workingContent.splice(lastNonEmptyTextIndex + 1, 0, {
           cachePoint: buildBedrockCachePoint(ttl),
         } as MessageContentComplex);
-        cachePointPlaced = true;
-        modified = true;
       }
     } else if (typeof content === 'string' && canPlaceCachePoint) {
       workingContent = [
         { type: ContentTypes.TEXT, text: content },
         { cachePoint: buildBedrockCachePoint(ttl) } as MessageContentComplex,
       ];
-      cachePointPlaced = true;
-    } else if (typeof content === 'string' && hasSerializationProps) {
+      placed = true;
+      secondUntouched = cachePointsPlaced === 1 && !stripsSerialization;
+    } else if (typeof content === 'string' && stripsSerialization) {
       workingContent = content;
     } else {
       continue;
     }
 
+    if (placed) {
+      cachePointsPlaced++;
+      secondIndex = cachePointsPlaced === 2 ? i : secondIndex;
+    }
     updatedMessages[i] = cloneMessage(originalMessage, workingContent);
+  }
+
+  /**
+   * System messages sit at the start, so the pass meets their checkpoints last. A message the
+   * second point was the only change to goes back to the caller's own object.
+   */
+  if (
+    secondIndex >= 0 &&
+    BEDROCK_MAX_CACHE_POINTS - 1 - systemCachePoints < cachePointsPlaced
+  ) {
+    updatedMessages[secondIndex] = secondUntouched
+      ? messages[secondIndex]
+      : stripBedrockCacheControl([updatedMessages[secondIndex]])[0];
   }
 
   return updatedMessages;

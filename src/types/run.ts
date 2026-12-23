@@ -348,6 +348,8 @@ export type RunConfig = {
   toolResultProtection?: g.StandardGraphInput['toolResultProtection'];
   /** Resolves attachments that messages carry by reference, for every graph of the run. */
   resolveAttachment?: g.StandardGraphInput['resolveAttachment'];
+  /** Optional host queue for a top-level standard graph; never inherited by child graphs. */
+  claimQueuedCompaction?: g.StandardGraphInput['claimQueuedCompaction'];
   streamLimits?: StreamLimits;
   returnContent?: boolean;
   tokenCounter?: TokenCounter;

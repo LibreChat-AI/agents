@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { tool } from '@langchain/core/tools';
-import { HumanMessage } from '@langchain/core/messages';
+import { RunnableLambda } from '@langchain/core/runnables';
+import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { LangfuseOtelSpanAttributes } from '@langfuse/tracing';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
 import { CallbackManager } from '@langchain/core/callbacks/manager';
@@ -23,6 +24,7 @@ import {
   GraphEvents,
   Providers,
   TitleMethod,
+  AGENT_MODEL_CALL_RUN_NAME,
 } from '@/common';
 import { LANGFUSE_OBSERVATION_METADATA_ARTIFACT_KEY } from '@/langfuseToolOutputTracing';
 import { createLangfuseHandler, traceHostToolResults } from '@/langfuse';
@@ -172,9 +174,10 @@ jest.mock('@langfuse/otel', () => ({
         traceId: spanContext.traceId,
         spanId: spanContext.spanId,
         ...(parentSpanId != null ? { parentSpanId } : {}),
-        skillsAvailable: getPropagatedAttributesFromContext(parentContext)[
-          LangfuseOtelSpanAttributes.OBSERVATION_SKILLS_AVAILABLE
-        ],
+        skillsAvailable:
+          getPropagatedAttributesFromContext(parentContext)[
+            LangfuseOtelSpanAttributes.OBSERVATION_SKILLS_AVAILABLE
+          ],
       });
     }),
     shutdown: jest.fn(),
@@ -588,6 +591,59 @@ describe('Langfuse per-run routing integration', () => {
     getChatModelClassSpy.mockRestore();
   });
 
+  it('does not serialize a second growing prompt on the model wrapper', async () => {
+    const langfuse = tenantLangfuse('model-history-bytes');
+    initializeLangfuseTracing(langfuse);
+    const handler = createLangfuseHandler({ langfuse });
+    const callbacks = new CallbackManager();
+    callbacks.addHandler(handler!);
+    const root = await callbacks.handleChainStart(
+      { lc: 1, type: 'not_implemented', id: ['agent-root'] },
+      {},
+      'wrapper-test-root'
+    );
+    const wrapper = RunnableLambda.from((messages: HumanMessage[]) => [
+      new SystemMessage('effective system prompt'),
+      ...messages,
+    ])
+      .pipe(new FakeListChatModel({ responses: ['ok'] }))
+      .withConfig({ runName: AGENT_MODEL_CALL_RUN_NAME });
+    const history: HumanMessage[] = [];
+    let duplicateBytes = 0;
+    for (let step = 0; step < 24; step++) {
+      history.push(new HumanMessage(`${step}:` + 'a'.repeat(64 * 1024)));
+      duplicateBytes += Buffer.byteLength(
+        JSON.stringify(
+          history.map(({ content }) => ({ content, role: 'user' }))
+        )
+      );
+      await wrapper.invoke([...history], {
+        callbacks: root.getChild(),
+        metadata: { langgraph_node: 'agent=test' },
+      });
+    }
+    await root.handleChainEnd({});
+    const input = LangfuseOtelSpanAttributes.OBSERVATION_INPUT;
+    const modelWrappers = endedSpans.filter(
+      (span) => span.name === AGENT_MODEL_CALL_RUN_NAME
+    );
+    const generations = endedSpans.filter((span) => span.name === 'llm');
+    expect(modelWrappers).toHaveLength(24);
+    expect(generations).toHaveLength(24);
+    expect(duplicateBytes).toBeGreaterThan(18 * 1024 * 1024);
+    expect(
+      modelWrappers.reduce(
+        (bytes, span) =>
+          bytes + Buffer.byteLength(String(span.attributes[input])),
+        0
+      )
+    ).toBeLessThan(2048);
+    expect(JSON.parse(String(generations.at(-1)?.attributes[input]))).toEqual([
+      { role: 'system', content: 'effective system prompt' },
+      ...history.map(({ content }) => ({ role: 'user', content })),
+    ]);
+  });
+
   it('keeps tool observations attached to the exported dispatch parent', async () => {
     await runTenantFlow('tenant-hierarchy');
 
@@ -970,7 +1026,9 @@ describe('Langfuse per-run routing integration', () => {
         'langfuse.observation.metadata.precedence': JSON.stringify('request'),
       });
       expect(
-        JSON.parse(String(span.attributes['langfuse.observation.metadata.tags']))
+        JSON.parse(
+          String(span.attributes['langfuse.observation.metadata.tags'])
+        )
       ).toEqual(expect.arrayContaining(['inherited-tag', 'local-tag']));
       expect(JSON.stringify(span.attributes)).not.toContain('private');
     }
@@ -983,7 +1041,10 @@ describe('Langfuse per-run routing integration', () => {
     expect(
       tools[1].attributes[LangfuseOtelSpanAttributes.OBSERVATION_LEVEL]
     ).toBe('ERROR');
-    expect(child.metadata).toEqual({ inherited: 'parent', precedence: 'parent' });
+    expect(child.metadata).toEqual({
+      inherited: 'parent',
+      precedence: 'parent',
+    });
     expect(child.tags).toEqual(['inherited-tag']);
   });
 
@@ -996,7 +1057,11 @@ describe('Langfuse per-run routing integration', () => {
     await traceHostToolResults(
       {
         toolCalls: [
-          { id: 'host-only', name: 'consume', args: { command: 'private rows' } },
+          {
+            id: 'host-only',
+            name: 'consume',
+            args: { command: 'private rows' },
+          },
         ],
         resolve: jest.fn(),
         reject: jest.fn(),

@@ -16,6 +16,11 @@ const REASONING_CONTENT_BLOCK_TYPES: ReadonlySet<string> = new Set([
   'reasoning_content',
 ]);
 
+/** Presentation text for a single streamed Responses summary chunk, excluded from replay serialization. */
+export const responsesSummaryText = Symbol.for(
+  '@librechat/agents:responsesSummaryText'
+);
+
 /** Identifies every persisted or streamed reasoning content-block shape. */
 export function isReasoningContentBlock(block: { type?: unknown }): boolean {
   return (

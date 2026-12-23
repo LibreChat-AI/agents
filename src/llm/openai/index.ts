@@ -39,6 +39,7 @@ import type * as t from '@langchain/openai';
 import type { SmoothItem, SmoothPiece } from '@/llm/stream/smoother';
 import type { ResponsesReplayPosition } from '@/messages/core';
 import type { SeenScalarMetadata } from './streamMetadata';
+import type { ManagedRequestOptions } from '@/types/llm';
 import type { HeaderValue, HeadersLike } from './types';
 import type { PromptCacheTtl } from '@/messages/cache';
 import {
@@ -58,10 +59,19 @@ import {
   OPENAI_CHAT_SEQUENTIAL_STREAMED_TOOL_CALL_ADAPTER,
 } from '@/tools/streamedToolCallSeals';
 import {
+  getResponsesReplayOrigin,
+  createResponsesOutputGate,
+  OPENAI_RESPONSES_ORIGIN_KEY,
+} from '@/messages/responsesToolRounds';
+import {
   hasReasoningKwargs,
   hasToolCallChunks,
   getReasoningKwargsText,
 } from '@/llm/stream/chunkAdapters';
+import {
+  projectStableInstructions,
+  supportsStableBreakpoint,
+} from '@/messages/stableInstructions';
 import {
   splitTypedDeltaContent,
   flattenTypedMessageContent,
@@ -71,6 +81,7 @@ import { createResponsesToolArgumentConverter } from './responseToolArguments';
 import { isReasoningModel, _convertMessagesToOpenAIParams } from './utils';
 import { smoothStream, resolveStreamDelay } from '@/llm/stream/smoother';
 import { INTENT_ARG, isIntentLabelProperty } from '@/tools/intentArg';
+import { responsesSummaryText } from '@/messages/reasoningTypes';
 import { dropRepeatedScalarMetadata } from './streamMetadata';
 
 // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
@@ -125,24 +136,20 @@ type OpenAICompletionParam =
 type OpenAIClientConfig = NonNullable<
   ConstructorParameters<typeof OpenAIClient>[0]
 >;
-type LibreChatOpenAIFields = t.ChatOpenAIFields & {
-  _lc_stream_delay?: number;
-  firstPartyEndpoint?: boolean;
-  includeReasoningContent?: boolean;
-  includeReasoningDetails?: boolean;
-  convertReasoningDetailsToContent?: boolean;
-  preserveToolCacheControl?: boolean;
-  responsesPromptCache?: boolean;
-  responsesPromptCacheTtl?: PromptCacheTtl;
-  promptCacheExplicit?: boolean;
-  safety_identifier?: string;
-};
-type LibreChatAzureOpenAIFields = t.AzureOpenAIInput & {
-  _lc_stream_delay?: number;
-  firstPartyEndpoint?: boolean;
-  promptCacheExplicit?: boolean;
-  safety_identifier?: string;
-};
+type LibreChatOpenAIFields = t.ChatOpenAIFields &
+  ManagedRequestOptions & {
+    _lc_stream_delay?: number;
+    includeReasoningContent?: boolean;
+    includeReasoningDetails?: boolean;
+    convertReasoningDetailsToContent?: boolean;
+    preserveToolCacheControl?: boolean;
+    responsesPromptCache?: boolean;
+    responsesPromptCacheTtl?: PromptCacheTtl;
+  };
+type LibreChatAzureOpenAIFields = t.AzureOpenAIInput &
+  ManagedRequestOptions & {
+    _lc_stream_delay?: number;
+  };
 type ReasoningCallOptions = {
   reasoning?: OpenAIClient.Reasoning;
   reasoningEffort?: OpenAIClient.Reasoning['effort'];
@@ -225,14 +232,45 @@ function stripResponsesToolCacheControl<T>(tools: T): T {
   }) as T;
 }
 
+type ResponsesReplayTarget = {
+  stableBreakpoint?: boolean;
+  replayOrigin: string;
+  zdrEnabled?: boolean;
+};
+
 function projectOpenAIResponsesProviderMessages(
-  messages: BaseMessage[]
+  messages: BaseMessage[],
+  target: ResponsesReplayTarget
 ): BaseMessage[] {
+  if (target.stableBreakpoint === true) {
+    messages = projectStableInstructions(messages);
+  }
   return projectOpenAIResponsesToolMessageContent(
     stripAnthropicCacheControl(
       stripBedrockCacheControl(projectToolStreamContentForProvider(messages))
+    ),
+    undefined,
+    createResponsesOutputGate(
+      target.replayOrigin,
+      target.zdrEnabled === true,
+      Math.floor(Date.now() / 1000)
     )
   );
+}
+
+/**
+ * Marks a finished response's output with the origin that produced it. The
+ * origin is a digest, so it is read only for the chunk that carries output.
+ */
+function stampResponsesReplayOrigin(
+  message: BaseMessage,
+  target: ResponsesStreamTarget
+): void {
+  const metadata = (message as AIMessage).response_metadata;
+  if (!Array.isArray(metadata.output)) {
+    return;
+  }
+  metadata[OPENAI_RESPONSES_ORIGIN_KEY] = target.replayOrigin;
 }
 
 type ResponsesRequest =
@@ -245,6 +283,7 @@ type ResponsesStreamChunkOptions = {
   promptIndex?: number;
   signal?: AbortSignal;
 };
+type ResponsesStreamTarget = { replayOrigin: string };
 type CacheableChatPart = {
   type: 'text' | 'image_url' | 'input_audio' | 'file' | 'refusal';
   prompt_cache_breakpoint?: { mode: 'explicit' };
@@ -312,6 +351,48 @@ function applyManagedRequestParams<T extends object>(
       safety_identifier: fields.safetyIdentifier,
     }),
   };
+}
+
+/** LangChain 1.5.8 drops scalar choices and only accepts nested function choices. */
+function preserveResponsesToolChoice(
+  params: ReturnType<OriginalChatOpenAIResponses['invocationParams']>,
+  choice: OriginalChatOpenAIResponses['ParsedCallOptions']['tool_choice']
+): ReturnType<OriginalChatOpenAIResponses['invocationParams']> {
+  if (params.tool_choice != null) return params;
+  if (choice === 'any') return { ...params, tool_choice: 'required' };
+  if (choice === 'none' || choice === 'auto' || choice === 'required') {
+    return { ...params, tool_choice: choice };
+  }
+  return params;
+}
+
+function normalizeResponsesToolChoice<
+  T extends { tool_choice?: object | string },
+>(options: T | undefined): T | undefined {
+  const choice = options?.tool_choice;
+  if (
+    options == null ||
+    choice == null ||
+    typeof choice !== 'object' ||
+    !('type' in choice) ||
+    choice.type !== 'function'
+  )
+    return options;
+  const nested = 'function' in choice ? choice.function : undefined;
+  const nestedName =
+    nested != null && typeof nested === 'object' && 'name' in nested
+      ? nested.name
+      : undefined;
+  const name =
+    'name' in choice && typeof choice.name === 'string'
+      ? choice.name
+      : nestedName;
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new Error(
+      'Invalid tool_choice: function name must be a non-empty string.'
+    );
+  }
+  return { ...options, tool_choice: { type: 'function', function: { name } } };
 }
 
 /** Deployment aliases must not determine the logical model's token parameter. */
@@ -555,9 +636,11 @@ export function addResponseCacheBreakpoints(
 }
 
 /**
- * GPT-6 Astra, matched on the model id rather than a `gpt-6` family cutoff.
+ * GPT-6, 6.2 and 6.3 Astra, matched on the model id rather than a `gpt-6`
+ * family cutoff.
  *
- * OpenAI documents these constraints for Astra specifically, and every gate
+ * OpenAI documents these constraints for each of these releases (6.3 by way of
+ * its migration guide, which keeps the 6.2 API settings), and every gate
  * keyed off this helper *removes* capability — it forces the Responses API,
  * drops sampling parameters, and lowers reasoning effort. A false positive
  * therefore silently degrades a sibling model that never needed it, so the
@@ -571,10 +654,11 @@ export function addResponseCacheBreakpoints(
  * `low` there would silently turn reasoning off into reasoning on, and forcing
  * the Responses API would change the endpoint shape a proxy may not serve. Bare
  * ids reach the first-party OpenAI and Azure surfaces these rules describe.
- * @see https://developers.openai.com/api/docs/models/gpt-6-astra
- * @see https://developers.openai.com/api/docs/guides/latest-model
+ * @see https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra
+ * @see https://developers.openai.com/api/docs/guides/latest-model/gpt-6.2-astra
+ * @see https://developers.openai.com/api/docs/guides/latest-model/gpt-6.3-astra
  */
-const GPT_6_ASTRA_PATTERN = /^gpt-6-astra(?:-|$)/i;
+const GPT_6_ASTRA_PATTERN = /^gpt-6(?:\.[23])?-astra(?:-|$)/i;
 
 /** @internal */
 export function isGpt6AstraModel(model?: string): boolean {
@@ -682,7 +766,7 @@ export function shouldIncludeEncryptedReasoning(
       | undefined
   )?.context;
   return (
-    (/^gpt-5\.6(?:-|$)/i.test(model) || astraRulesApply) &&
+    (/(?:^|[./:])gpt-5\.6(?:-|$)/i.test(model) || astraRulesApply) &&
     (params.store === false || reasoningContext !== 'current_turn')
   );
 }
@@ -814,6 +898,7 @@ function isResponsesReplayOutputItem(item: unknown): boolean {
 }
 
 type ResponsesReasoningSlot = {
+  summary?: t.ChatOpenAIReasoningSummary['summary'];
   encrypted_content?: string;
   id?: string;
   status?: string;
@@ -1203,11 +1288,14 @@ function getResponsesStreamError(
 async function* convertLibreChatResponsesStream(
   stream: AsyncIterable<OpenAIClient.Responses.ResponseStreamEvent>,
   options: ResponsesStreamChunkOptions,
+  target: ResponsesStreamTarget,
   runManager?: CallbackManagerForLLMRun
 ): AsyncGenerator<ChatGenerationChunk> {
   const seenReplayPositions = new Set<string>();
   const responsesTextBlockIndices = new Map<string, number>();
   const convertResponseEvent = createResponsesToolArgumentConverter();
+  let previousItem: string | undefined;
+  let previousIndex: number | undefined;
   try {
     for await (const event of stream) {
       options.signal?.throwIfAborted();
@@ -1223,9 +1311,35 @@ async function* convertLibreChatResponsesStream(
         continue;
       }
       const chunk = makeResponsesReplayAggregationSafe(convertedChunk);
+      const reasoning = getResponsesReasoningSlot(
+        chunk.message.additional_kwargs.reasoning
+      );
+      const item =
+        reasoning?.id ?? ('item_id' in event ? event.item_id : undefined);
+      if (item != null && reasoning?.summary != null) {
+        let text = '';
+        for (const part of reasoning.summary) {
+          if (typeof part.text !== 'string' || part.text === '') continue;
+          const newItem = previousItem != null && item !== previousItem;
+          const newIndex =
+            previousIndex != null &&
+            part.index != null &&
+            previousIndex !== part.index;
+          if (newItem || newIndex) text += '\n\n';
+          if (newItem || part.index != null) previousIndex = part.index;
+          previousItem = item;
+          text += part.text;
+        }
+        if (text !== '') {
+          Object.defineProperty(chunk.message, responsesSummaryText, {
+            value: text,
+          });
+        }
+      }
       remapResponsesTextBlockIndex(chunk, event, responsesTextBlockIndices);
       attachResponsesReplayPosition(chunk, event, seenReplayPositions);
       attachCacheWriteUsage(chunk.message);
+      stampResponsesReplayOrigin(chunk.message, target);
       await runManager?.handleLLMNewToken(
         chunk.text || '',
         {
@@ -2433,6 +2547,14 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
 
 class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
   protected firstPartyEndpoint?: boolean;
+  readonly stableBreakpoint: boolean;
+
+  get replayOrigin(): string {
+    return getResponsesReplayOrigin(
+      this.model,
+      this.clientConfig.baseURL ?? ''
+    );
+  }
 
   /** @see {@link astraRulesApply} */
   protected get astraRulesApply(): boolean {
@@ -2446,6 +2568,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
 
   constructor(fields?: LibreChatOpenAIFields) {
     super(fields);
+    this.stableBreakpoint = supportsStableBreakpoint(fields);
     this.promptCacheExplicit = fields?.promptCacheExplicit;
     this.firstPartyEndpoint = fields?.firstPartyEndpoint;
     this.responsesPromptCache = fields?.responsesPromptCache;
@@ -2472,7 +2595,10 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
         )
         : undefined;
     const baseParams = applyManagedRequestParams(
-      super.invocationParams(options),
+      preserveResponsesToolChoice(
+        super.invocationParams(normalizeResponsesToolChoice(options)),
+        options?.tool_choice
+      ),
       {
         promptCacheExplicit: this.promptCacheExplicit,
         safetyIdentifier: this.safetyIdentifier,
@@ -2536,12 +2662,13 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
     runManager?: CallbackManagerForLLMRun
   ): Promise<ChatResult> {
     const result = await super._generate(
-      projectOpenAIResponsesProviderMessages(messages),
+      projectOpenAIResponsesProviderMessages(messages, this),
       options,
       runManager
     );
     for (const generation of result.generations) {
       attachCacheWriteUsage(generation.message);
+      stampResponsesReplayOrigin(generation.message, this);
     }
     return result;
   }
@@ -2551,7 +2678,10 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
     options: this['ParsedCallOptions'],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    const projectedMessages = projectOpenAIResponsesProviderMessages(messages);
+    const projectedMessages = projectOpenAIResponsesProviderMessages(
+      messages,
+      this
+    );
     const stream = await this.completionWithRetry(
       {
         ...this.invocationParams(options),
@@ -2564,7 +2694,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
       },
       options
     );
-    yield* convertLibreChatResponsesStream(stream, options, runManager);
+    yield* convertLibreChatResponsesStream(stream, options, this, runManager);
   }
 
   async *_streamChatModelEvents(
@@ -2573,7 +2703,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatModelStreamEvent> {
     yield* super._streamChatModelEvents(
-      projectOpenAIResponsesProviderMessages(messages),
+      projectOpenAIResponsesProviderMessages(messages, this),
       options,
       runManager
     );
@@ -2756,6 +2886,21 @@ class LibreChatAzureOpenAICompletions extends OriginalAzureChatOpenAICompletions
 
 class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
   protected firstPartyEndpoint?: boolean;
+  readonly stableBreakpoint: boolean;
+
+  get replayOrigin(): string {
+    return getResponsesReplayOrigin(
+      this.model,
+      [
+        this.azureOpenAIEndpoint,
+        this.azureOpenAIBasePath,
+        this.azureOpenAIApiInstanceName,
+        this.azureOpenAIApiDeploymentName,
+        /** Selects the backend when no Azure key or token provider is set. */
+        this.clientConfig.baseURL,
+      ].join('|')
+    );
+  }
 
   /** @see {@link astraRulesApply} */
   protected get astraRulesApply(): boolean {
@@ -2767,6 +2912,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
 
   constructor(fields?: LibreChatAzureOpenAIFields) {
     super(fields);
+    this.stableBreakpoint = supportsStableBreakpoint(fields);
     this.promptCacheExplicit = fields?.promptCacheExplicit;
     this.firstPartyEndpoint = fields?.firstPartyEndpoint;
     this.safetyIdentifier = fields?.safety_identifier;
@@ -2775,10 +2921,16 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
   invocationParams(
     options?: this['ParsedCallOptions']
   ): ReturnType<OriginalAzureChatOpenAIResponses['invocationParams']> {
-    const params = applyManagedRequestParams(super.invocationParams(options), {
-      promptCacheExplicit: this.promptCacheExplicit,
-      safetyIdentifier: this.safetyIdentifier,
-    });
+    const params = applyManagedRequestParams(
+      preserveResponsesToolChoice(
+        super.invocationParams(normalizeResponsesToolChoice(options)),
+        options?.tool_choice
+      ),
+      {
+        promptCacheExplicit: this.promptCacheExplicit,
+        safetyIdentifier: this.safetyIdentifier,
+      }
+    );
     if (
       shouldIncludeEncryptedReasoning(this.model, params, this.astraRulesApply)
     ) {
@@ -2828,12 +2980,13 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
     runManager?: CallbackManagerForLLMRun
   ): Promise<ChatResult> {
     const result = await super._generate(
-      projectOpenAIResponsesProviderMessages(messages),
+      projectOpenAIResponsesProviderMessages(messages, this),
       options,
       runManager
     );
     for (const generation of result.generations) {
       attachCacheWriteUsage(generation.message);
+      stampResponsesReplayOrigin(generation.message, this);
     }
     return result;
   }
@@ -2843,7 +2996,10 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
     options: this['ParsedCallOptions'],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    const projectedMessages = projectOpenAIResponsesProviderMessages(messages);
+    const projectedMessages = projectOpenAIResponsesProviderMessages(
+      messages,
+      this
+    );
     const stream = await this.completionWithRetry(
       {
         ...this.invocationParams(options),
@@ -2856,7 +3012,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
       },
       options
     );
-    yield* convertLibreChatResponsesStream(stream, options, runManager);
+    yield* convertLibreChatResponsesStream(stream, options, this, runManager);
   }
 
   async *_streamChatModelEvents(
@@ -2865,7 +3021,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatModelStreamEvent> {
     yield* super._streamChatModelEvents(
-      projectOpenAIResponsesProviderMessages(messages),
+      projectOpenAIResponsesProviderMessages(messages, this),
       options,
       runManager
     );

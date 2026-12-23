@@ -25,6 +25,23 @@ import { Run } from '@/run';
 const provider = Providers.ANTHROPIC;
 const describeIf = hasEnv('ANTHROPIC_API_KEY') ? describe : describe.skip;
 
+function expectTextReply(parts: t.MessageContentComplex[] | undefined): void {
+  expect(parts).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        type: ContentTypes.TEXT,
+        text: expect.stringMatching(/\S/),
+      }),
+    ])
+  );
+  expect(
+    parts?.every(
+      (part) =>
+        part.type === ContentTypes.TEXT || part.type === ContentTypes.THINK
+    )
+  ).toBe(true);
+}
+
 describeIf(`${capitalizeFirstLetter(provider)} Streaming Tests`, () => {
   jest.setTimeout(90000);
   let run: Run<t.IState>;
@@ -145,11 +162,7 @@ describeIf(`${capitalizeFirstLetter(provider)} Streaming Tests`, () => {
     };
 
     const finalContentParts = await run.processStream(inputs, config);
-    expect(finalContentParts).toBeDefined();
-    const allTextParts = finalContentParts?.every(
-      (part) => part.type === ContentTypes.TEXT
-    );
-    expect(allTextParts).toBe(true);
+    expectTextReply(finalContentParts);
     expect(collectedUsage.length).toBeGreaterThan(0);
     expect(collectedUsage[0].input_tokens).toBeGreaterThan(0);
     expect(collectedUsage[0].output_tokens).toBeGreaterThan(0);
@@ -286,11 +299,7 @@ describeIf(`${capitalizeFirstLetter(provider)} Streaming Tests`, () => {
     };
 
     const finalContentParts = await run.processStream(inputs, config);
-    expect(finalContentParts).toBeDefined();
-    const allTextParts = finalContentParts?.every(
-      (part) => part.type === ContentTypes.TEXT
-    );
-    expect(allTextParts).toBe(true);
+    expectTextReply(finalContentParts);
     expect(collectedUsage.length).toBeGreaterThan(0);
     expect(collectedUsage[0].input_tokens).toBeGreaterThan(0);
     expect(collectedUsage[0].output_tokens).toBeGreaterThan(0);

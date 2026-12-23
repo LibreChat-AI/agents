@@ -57,6 +57,8 @@ function createGraph(overrides: Partial<StandardGraph> = {}): StandardGraph {
     toolOutputReferences: undefined,
     sessions: new Map(),
     toolCallStepIds: new Map(),
+    hasToolCallStep: (toolCallId: string): boolean =>
+      graph.toolCallStepIds.has(toolCallId),
     stepKeyIds: new Map(),
     messageIdsByStepKey: new Map(),
     messageStepHasToolCalls: new Map(),
@@ -2161,6 +2163,140 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
     expect(messageDeltas[0]?.delta).toEqual({ content: [toolCallPart] });
   });
 
+  describe('provider reasoning capture', () => {
+    const capture = async (
+      agentContext: Partial<AgentContext>,
+      content: t.MessageContentComplex[],
+      metadata: Record<string, unknown> = {}
+    ): Promise<t.ProviderReasoningReplay | undefined> => {
+      const dispatchReasoningDelta = jest.fn<
+        StandardGraph['dispatchReasoningDelta']
+      >(async () => undefined);
+      const graph = createGraph({
+        dispatchReasoningDelta,
+        getAgentContext: jest.fn(
+          (): Partial<AgentContext> => ({
+            provider: Providers.ANTHROPIC,
+            reasoningKey: 'reasoning',
+            currentTokenType: ContentTypes.THINK,
+            toolDefinitions: [],
+            graphTools: [],
+            agentId: 'agent_1',
+            ...agentContext,
+          })
+        ) as unknown as StandardGraph['getAgentContext'],
+      });
+      await new ChatModelStreamHandler().handle(
+        GraphEvents.CHAT_MODEL_STREAM,
+        { chunk: { content } as unknown as t.StreamChunk },
+        { langgraph_node: 'agent', ...metadata },
+        graph
+      );
+      const delta = dispatchReasoningDelta.mock.calls[0]?.[1] as
+        | { content: Array<{ provider_replay?: t.ProviderReasoningReplay }> }
+        | undefined;
+      return delta?.content[0]?.provider_replay;
+    };
+    const optedIn = {
+      providerReasoningReplay: true,
+      clientOptions: { model: 'claude-primary' },
+    };
+    const signed = [
+      { type: ContentTypes.THINKING, thinking: 'thought', signature: 'sig' },
+    ] satisfies t.MessageContentComplex[];
+
+    it('captures nothing unless the agent opted in', async () => {
+      expect(
+        await capture({ clientOptions: { model: 'claude-primary' } }, signed)
+      ).toBeUndefined();
+    });
+
+    it('captures Anthropic thinking, signature-only and redacted parts', async () => {
+      const blocksOf = async (part: t.MessageContentComplex) =>
+        (await capture(optedIn, [part]))?.anthropic;
+
+      expect(
+        await blocksOf({ type: ContentTypes.THINKING, thinking: 'thought' })
+      ).toEqual({
+        model: 'claude-primary',
+        blocks: [{ type: ContentTypes.THINKING, thinking: 'thought' }],
+      });
+      expect(
+        (await blocksOf({ type: ContentTypes.THINKING, signature: 'sig' }))
+          ?.blocks
+      ).toEqual([{ type: ContentTypes.THINKING, signature: 'sig' }]);
+      expect(
+        (await blocksOf({ type: 'redacted_thinking', data: 'opaque' }))?.blocks
+      ).toEqual([{ type: 'redacted_thinking', data: 'opaque' }]);
+    });
+
+    it('captures signed reasoning normalized by inherited stream events', async () => {
+      const replay = await capture(optedIn, [
+        {
+          type: ContentTypes.REASONING,
+          reasoning: 'thought',
+          signature: 'sig',
+        },
+      ]);
+      expect(replay?.anthropic?.blocks).toEqual([
+        { type: ContentTypes.THINKING, thinking: 'thought', signature: 'sig' },
+      ]);
+    });
+
+    it('captures Bedrock signed and redacted reasoning', async () => {
+      const bedrock = {
+        providerReasoningReplay: true,
+        provider: Providers.BEDROCK,
+      };
+      const model = 'anthropic.claude-sonnet-5-v1:0';
+      expect(
+        (
+          await capture({ ...bedrock, clientOptions: { model } }, [
+            {
+              type: ContentTypes.REASONING_CONTENT,
+              reasoningText: { text: 'thought', signature: 'sig' },
+            },
+          ])
+        )?.bedrock
+      ).toEqual({
+        model,
+        blocks: [
+          {
+            type: ContentTypes.REASONING_CONTENT,
+            reasoningText: { text: 'thought', signature: 'sig' },
+          },
+        ],
+      });
+      expect(
+        (
+          await capture({ ...bedrock, clientOptions: { model } }, [
+            { type: ContentTypes.REASONING_CONTENT, redactedContent: 'opaque' },
+          ])
+        )?.bedrock?.blocks
+      ).toEqual([
+        { type: ContentTypes.REASONING_CONTENT, redactedContent: 'opaque' },
+      ]);
+    });
+
+    it('reads the model from the modelName alias', async () => {
+      const replay = await capture(
+        {
+          providerReasoningReplay: true,
+          clientOptions: { modelName: 'claude-alias' } as t.ClientOptions,
+        },
+        signed
+      );
+      expect(replay?.anthropic?.model).toBe('claude-alias');
+    });
+
+    it('attributes the blocks to the fallback that served the call', async () => {
+      const replay = await capture(optedIn, signed, {
+        [Constants.INVOKED_MODEL]: 'claude-fallback',
+      });
+      expect(replay?.anthropic?.model).toBe('claude-fallback');
+    });
+  });
+
   it('dispatches Gemini server-side tool context when reasoning is present', async () => {
     const dispatchMessageDelta = jest.fn<StandardGraph['dispatchMessageDelta']>(
       async () => undefined
@@ -2942,6 +3078,55 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
     const output = completedEvents[0]?.result.tool_call?.output;
     expect(output).toContain('STOP what you are doing');
     expect(output).not.toContain('Please fix your mistakes');
+  });
+
+  it('emits an eager environment failure without blaming the call', async () => {
+    const graph = createGraph();
+    const completedEvents: Array<{ result: t.ToolEndEvent }> = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completedEvents.push(data as { result: t.ToolEndEvent });
+          return;
+        }
+        if (event !== GraphEvents.ON_TOOL_EXECUTE) {
+          return;
+        }
+        (data as t.ToolExecuteBatchRequest).resolve([
+          {
+            toolCallId: 'call_weather',
+            status: 'error',
+            content: '',
+            errorMessage: 'The code environment is offline.',
+            errorKind: 'environment',
+          },
+        ]);
+      });
+
+    const handler = new ChatModelStreamHandler();
+    const metadata = { langgraph_node: 'agent' };
+    for (const [index, chunk] of [
+      { id: 'call_weather', name: 'weather', args: '{"city":"NYC"}' },
+      { id: 'call_stock', name: 'stock', args: '{"ticker":"C' },
+    ].entries()) {
+      await handler.handle(
+        GraphEvents.CHAT_MODEL_STREAM,
+        {
+          chunk: {
+            content: '',
+            tool_call_chunks: [{ ...chunk, index }],
+          } as unknown as t.StreamChunk,
+        },
+        metadata,
+        graph
+      );
+    }
+    await graph.eagerEventToolExecutions.get('call_weather')?.promise;
+
+    expect(completedEvents[0]?.result.tool_call?.output).toBe(
+      'Error: The code environment is offline.'
+    );
   });
 
   it('serializes bigint output before eager completion dispatch', async () => {
@@ -5541,6 +5726,121 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
     expect(graph.eagerEventToolExecutions.has('call_cf2')).toBe(false);
   });
 
+  it('does not prestart dispatcher calls', async () => {
+    const graph = createGraph({
+      eagerEventToolExecution: { enabled: true },
+      getAgentContext: jest.fn(() => ({
+        provider: Providers.ANTHROPIC,
+        reasoningKey: 'reasoning',
+        toolDefinitions: [{ name: 'call_tool' }],
+        toolDispatch: true,
+        agentId: 'agent_1',
+      })) as unknown as StandardGraph['getAgentContext'],
+    });
+    const toolExecute = jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockResolvedValue(undefined);
+
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: {
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_dispatch',
+              name: 'call_tool',
+              args: { name: 'late_tool', arguments: '{"query":"x"}' },
+            },
+          ],
+          response_metadata: finalToolCallResponseMetadata,
+        } as unknown as t.StreamChunk,
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+
+    expect(
+      toolExecute.mock.calls.some(
+        ([event]) => event === GraphEvents.ON_TOOL_EXECUTE
+      )
+    ).toBe(false);
+    expect(graph.eagerEventToolExecutions.size).toBe(0);
+  });
+
+  it('reads a tool from the run definitions before the registry, as ToolNode does', async () => {
+    const graph = createGraph({
+      eagerEventToolExecution: { enabled: true },
+      getAgentContext: jest.fn(() => ({
+        provider: Providers.ANTHROPIC,
+        reasoningKey: 'reasoning',
+        toolDefinitions: [{ name: 'off_tool', disabled: { reason: 'off' } }],
+        toolRegistry: new Map([['off_tool', { name: 'off_tool' }]]),
+        agentId: 'agent_1',
+      })) as unknown as StandardGraph['getAgentContext'],
+    });
+    const toolExecute = jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockResolvedValue(undefined);
+
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: {
+          content: '',
+          tool_calls: [{ id: 'call_off', name: 'off_tool', args: {} }],
+          response_metadata: finalToolCallResponseMetadata,
+        } as unknown as t.StreamChunk,
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+
+    expect(
+      toolExecute.mock.calls.some(
+        ([event]) => event === GraphEvents.ON_TOOL_EXECUTE
+      )
+    ).toBe(false);
+    expect(graph.eagerEventToolExecutions.size).toBe(0);
+  });
+
+  it('looks the definitions up by name once per batch, not per prestarted call', async () => {
+    const toolDefinitions = ['a_tool', 'b_tool', 'c_tool'].map((name) => ({
+      name,
+    }));
+    const find = jest.spyOn(toolDefinitions, 'find');
+    const graph = createGraph({
+      eagerEventToolExecution: { enabled: true },
+      getAgentContext: jest.fn(() => ({
+        provider: Providers.ANTHROPIC,
+        reasoningKey: 'reasoning',
+        toolDefinitions,
+        agentId: 'agent_1',
+      })) as unknown as StandardGraph['getAgentContext'],
+    });
+    jest.spyOn(events, 'safeDispatchCustomEvent').mockResolvedValue(undefined);
+
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: {
+          content: '',
+          tool_calls: toolDefinitions.map(({ name }) => ({
+            id: `call_${name}`,
+            name,
+            args: {},
+          })),
+          response_metadata: finalToolCallResponseMetadata,
+        } as unknown as t.StreamChunk,
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+
+    expect(graph.eagerEventToolExecutions.size).toBe(3);
+    expect(find).not.toHaveBeenCalled();
+  });
+
   it('keeps the direct-tool batch guard when an excluded tool is also direct', async () => {
     // edit_file is both a direct graph tool AND excluded from eager. A mixed
     // batch with a direct tool must suppress eager for the whole batch, so the
@@ -5662,5 +5962,114 @@ describe('client delegation batch barrier', () => {
       graph
     );
     expect(requests).toHaveLength(0);
+  });
+});
+
+describe('effective disabled policy during stream prestart', () => {
+  it('honors own disabled overrides for eager execution and subagent prestart', async () => {
+    const prestartSubagent = jest.fn();
+    const toolRegistry: t.LCToolRegistry = new Map([
+      ['weather', { name: 'weather', disabled: undefined }],
+      [Constants.SUBAGENT, { name: Constants.SUBAGENT }],
+    ]);
+    const graph = createGraph({
+      canPrestartSubagents: jest.fn(() => true),
+      prestartSubagent,
+      preparedSubagents: {
+        isOpen: () => true,
+        getConfig: () => ({ configurable: { run_id: 'run_1' } }),
+      } as unknown as StandardGraph['preparedSubagents'],
+      getAgentContext: jest.fn(
+        (): Partial<AgentContext> => ({
+          provider: Providers.ANTHROPIC,
+          reasoningKey: 'reasoning',
+          toolDefinitions: [
+            { name: 'weather', disabled: {} },
+            { name: Constants.SUBAGENT, disabled: {} },
+          ],
+          toolRegistry,
+          graphTools: [],
+          agentId: 'agent_1',
+          getCallerCapabilityProjectionSnapshot: jest.fn(() => ({
+            version: 1 as const,
+            directToolNames: ['weather'],
+            codeExecutionToolNames: [],
+            directOnlyToolNames: ['weather'],
+            codeExecutionOnlyToolNames: [],
+          })),
+        })
+      ) as unknown as StandardGraph['getAgentContext'],
+    });
+    const requests: t.ToolExecuteBatchRequest[] = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event !== GraphEvents.ON_TOOL_EXECUTE) return;
+        const request = data as t.ToolExecuteBatchRequest;
+        requests.push(request);
+        request.resolve(
+          request.toolCalls.map((tc) => ({
+            toolCallId: tc.id,
+            status: 'success' as const,
+            content: 'ok',
+          }))
+        );
+      });
+
+    const sealedMetadata = {
+      ...finalToolCallResponseMetadata,
+      [STREAMED_TOOL_CALL_ADAPTER_METADATA_KEY]:
+        GOOGLE_STREAMED_TOOL_CALL_ADAPTER,
+      [STREAMED_TOOL_CALL_SEAL_METADATA_KEY]: { kind: 'all' },
+    };
+
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: new AIMessageChunk({
+          content: '',
+          tool_calls: [
+            { id: 'call_weather', name: 'weather', args: { city: 'NYC' } },
+            {
+              id: 'call_sub_disabled',
+              name: Constants.SUBAGENT,
+              args: { prompt: 'hello' },
+            },
+          ],
+          response_metadata: sealedMetadata,
+        }),
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+
+    expect(requests.flatMap((r) => r.toolCalls.map((c) => c.name))).toEqual([
+      'weather',
+    ]);
+    expect(prestartSubagent).not.toHaveBeenCalled();
+
+    toolRegistry.set(Constants.SUBAGENT, {
+      name: Constants.SUBAGENT,
+      disabled: undefined,
+    });
+    await new ChatModelStreamHandler().handle(
+      GraphEvents.CHAT_MODEL_STREAM,
+      {
+        chunk: new AIMessageChunk({
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_sub_cleared',
+              name: Constants.SUBAGENT,
+              args: { prompt: 'hello' },
+            },
+          ],
+          response_metadata: sealedMetadata,
+        }),
+      },
+      { langgraph_node: 'agent' },
+      graph
+    );
+    expect(prestartSubagent).toHaveBeenCalledTimes(1);
   });
 });

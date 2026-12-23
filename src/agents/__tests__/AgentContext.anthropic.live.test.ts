@@ -38,7 +38,7 @@ const shouldRunLive =
 const describeIfLive = shouldRunLive ? describe : describe.skip;
 
 const modelName =
-  process.env.ANTHROPIC_PROMPT_CACHE_MODEL ?? 'claude-sonnet-4-5';
+  process.env.ANTHROPIC_PROMPT_CACHE_MODEL ?? 'claude-sonnet-4-6';
 const providerLabel = 'Anthropic';
 
 function createClientOptions(): t.AnthropicClientOptions {

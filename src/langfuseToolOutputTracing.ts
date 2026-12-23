@@ -15,14 +15,29 @@ import {
   normalizeToolName,
   resolveLangfuseConfig,
   resolveToolOutputTracingConfig,
+  resolveLangfuseContentRedactionText,
+  resolveLangfusePrivacyConfig,
+  suppressesLangfuseContent,
+  resolveLangfuseMask,
 } from '@/langfuseConfig';
 import {
   getObservationMetadataAttribute,
   shapeLangfuseSpan,
   shouldDropLangfuseSpan,
 } from '@/langfuseTraceShaping';
-import { resolveToolOutputTracingConfigForSpan } from '@/langfuseRuntimeScope';
+import {
+  DISPATCHED_TOOL_NAME_KEY,
+  TOOL_DISPATCHER_NAME,
+  extractDispatchedToolName,
+} from '@/tools/toolDispatch';
+import {
+  resolveToolOutputTracingConfigForSpan,
+  resolveLangfuseConfigForSpan,
+} from '@/langfuseRuntimeScope';
+import { LANGFUSE_OPERATION_METADATA_KEY } from '@/langfuseOperation';
+import { isDroppedThinkingMetadata } from '@/llm/droppedThinking';
 import { DECISION_PROMPT_PREFIX } from '@/decisions/traceMarker';
+import { maskLangfuseSpan } from '@/langfuseMask';
 
 export { LANGFUSE_TOOL_OUTPUT_REDACTION_TEXT, resolveLangfuseConfig };
 
@@ -53,7 +68,7 @@ type RedactionResult = {
 type RedactionContext = {
   generatedImageData: Set<string>;
   generatedImageIds: Set<string>;
-  toolNamesByCallId: Map<string, string>;
+  toolNamesByCallId: Map<string, Set<string>>;
 };
 
 const TOOL_OUTPUT_FIELD_KEYS = ['content', 'artifact'];
@@ -166,6 +181,16 @@ export function shouldRedactTool(
   return config.enabled === false || toolNameMatches(toolName, config);
 }
 
+function shouldRedactAnyTool(
+  toolNames: readonly string[],
+  config: ResolvedLangfuseToolOutputTracingConfig
+): boolean {
+  if (config.enabled === false) {
+    return true;
+  }
+  return toolNames.some((name) => toolNameMatches(name, config));
+}
+
 function getStringField(
   value: Record<string, unknown>,
   key: string
@@ -200,10 +225,46 @@ function getSerializedToolCallId(
   );
 }
 
-function getSerializedToolName(
+function getDispatchedToolNameFromValue(
+  value: Record<string, unknown>
+): string | undefined {
+  const fromKwargs =
+    getNestedStringField(
+      value,
+      'additional_kwargs',
+      DISPATCHED_TOOL_NAME_KEY
+    ) ??
+    getNestedStringField(value, 'kwargs', DISPATCHED_TOOL_NAME_KEY) ??
+    (isRecord(value.kwargs)
+      ? getNestedStringField(
+        value.kwargs,
+        'additional_kwargs',
+        DISPATCHED_TOOL_NAME_KEY
+      )
+      : undefined) ??
+    (isRecord(value.data)
+      ? getNestedStringField(
+        value.data,
+        'additional_kwargs',
+        DISPATCHED_TOOL_NAME_KEY
+      )
+      : undefined);
+  if (fromKwargs != null) {
+    return fromKwargs;
+  }
+  const fn = isRecord(value.function) ? value.function : undefined;
+  return (
+    extractDispatchedToolName(value.args) ??
+    extractDispatchedToolName(value.input) ??
+    extractDispatchedToolName(value.arguments) ??
+    extractDispatchedToolName(fn?.arguments)
+  );
+}
+
+function getSerializedToolNames(
   value: Record<string, unknown>,
   redactionContext?: RedactionContext
-): string | undefined {
+): string[] {
   const role = getStringField(value, 'role');
   const explicitName =
     getStringField(value, 'name') ??
@@ -214,14 +275,40 @@ function getSerializedToolName(
     getNestedStringField(value, 'data', 'name') ??
     (role != null && role.toLowerCase() !== 'tool' ? role : undefined);
 
+  const names = new Set<string>();
   if (explicitName != null) {
-    return explicitName;
+    names.add(explicitName);
   }
 
-  const toolCallId = getSerializedToolCallId(value);
-  return toolCallId != null
-    ? redactionContext?.toolNamesByCallId.get(toolCallId)
-    : undefined;
+  if (explicitName === TOOL_DISPATCHER_NAME) {
+    const dispatchedTarget = getDispatchedToolNameFromValue(value);
+    if (dispatchedTarget != null) {
+      names.add(dispatchedTarget);
+    }
+    const toolCallId = getSerializedToolCallId(value);
+    const mapped =
+      toolCallId != null
+        ? redactionContext?.toolNamesByCallId.get(toolCallId)
+        : undefined;
+    if (mapped != null) {
+      for (const name of mapped) {
+        names.add(name);
+      }
+    }
+  } else if (explicitName == null) {
+    const toolCallId = getSerializedToolCallId(value);
+    const mapped =
+      toolCallId != null
+        ? redactionContext?.toolNamesByCallId.get(toolCallId)
+        : undefined;
+    if (mapped != null) {
+      for (const name of mapped) {
+        names.add(name);
+      }
+    }
+  }
+
+  return Array.from(names);
 }
 
 function hasToolMessageIdentity(value: Record<string, unknown>): boolean {
@@ -341,13 +428,15 @@ function redactResponsesReplayOutput(
   if (!hasDirectOutput && !hasNestedOutput) {
     return undefined;
   }
-  let toolName = descriptor.toolName;
+  let toolNames: string[] =
+    descriptor.toolName != null ? [descriptor.toolName] : [];
   if (descriptor.resolveToolNameFromCallId === true) {
-    toolName = getSerializedToolName(value, redactionContext);
+    toolNames = getSerializedToolNames(value, redactionContext);
   } else if (type === 'mcp_call') {
-    toolName = getStringField(value, 'name') ?? descriptor.toolName;
+    const mcpName = getStringField(value, 'name') ?? descriptor.toolName;
+    toolNames = mcpName != null ? [mcpName] : [];
   }
-  if (!shouldRedactTool(toolName, config)) {
+  if (!shouldRedactAnyTool(toolNames, config)) {
     return undefined;
   }
   const redacted = { ...value };
@@ -388,10 +477,12 @@ function redactStandardServerToolResult(
   ) {
     return undefined;
   }
-  const toolName =
-    getNestedStringField(value, 'extras', 'name') ??
-    getSerializedToolName(value, redactionContext);
-  if (!shouldRedactTool(toolName, config)) {
+  const extraName = getNestedStringField(value, 'extras', 'name');
+  const toolNames =
+    extraName != null
+      ? [extraName]
+      : getSerializedToolNames(value, redactionContext);
+  if (!shouldRedactAnyTool(toolNames, config)) {
     return undefined;
   }
   return {
@@ -560,9 +651,16 @@ function collectRedactionContext(
   }
 
   const toolCallId = getSerializedToolCallId(value);
-  const toolName = getSerializedToolName(value);
-  if (toolCallId != null && toolName != null) {
-    redactionContext.toolNamesByCallId.set(toolCallId, toolName);
+  const toolNames = getSerializedToolNames(value);
+  if (toolCallId != null && toolNames.length > 0) {
+    let existing = redactionContext.toolNamesByCallId.get(toolCallId);
+    if (existing == null) {
+      existing = new Set<string>();
+      redactionContext.toolNamesByCallId.set(toolCallId, existing);
+    }
+    for (const name of toolNames) {
+      existing.add(name);
+    }
   }
 
   if (getStringField(value, 'type') === 'image_generation_call') {
@@ -650,8 +748,8 @@ function redactValue(
     return generatedImageBlock;
   }
 
-  const toolName = getSerializedToolName(value, redactionContext);
-  if (hasToolMessageIdentity(value) && shouldRedactTool(toolName, config)) {
+  const toolNames = getSerializedToolNames(value, redactionContext);
+  if (hasToolMessageIdentity(value) && shouldRedactAnyTool(toolNames, config)) {
     return {
       value: redactToolContentFields(value, config),
       changed: true,
@@ -790,6 +888,8 @@ export function getToolObservationMetadata(
 ): Record<string, string | number | boolean> {
   // This reserved artifact field is for trusted host adapters. Never copy
   // arbitrary tool or model output into it without an explicit allowlist.
+  // Run-correlation identity is written by the SDK alone and survives
+  // `metricsOnly` by key name, so an adapter cannot write those keys.
   const metadata = isRecord(artifact)
     ? artifact[LANGFUSE_OBSERVATION_METADATA_ARTIFACT_KEY]
     : undefined;
@@ -802,6 +902,7 @@ export function getToolObservationMetadata(
   for (const [key, value] of Object.entries(metadata)) {
     if (
       promoted >= MAX_OBSERVATION_METADATA_FIELDS ||
+      PRESERVED_TRACE_IDENTITY_KEY_SET.has(key) ||
       !OBSERVATION_METADATA_KEY_PATTERN.test(key) ||
       !(
         typeof value === 'number' ||
@@ -821,12 +922,49 @@ export function getToolObservationMetadata(
   return result;
 }
 
+function shouldRedactToolObservation(
+  span: ReadableSpan,
+  attributes: Record<string, unknown>,
+  config: ResolvedLangfuseToolOutputTracingConfig
+): boolean {
+  if (!isToolObservation(attributes)) {
+    return false;
+  }
+  if (shouldRedactTool(span.name, config)) {
+    return true;
+  }
+  if (span.name !== TOOL_DISPATCHER_NAME) {
+    return false;
+  }
+  const inputTarget = extractDispatchedToolName(
+    attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]
+  );
+  if (inputTarget != null && shouldRedactTool(inputTarget, config)) {
+    return true;
+  }
+  const rawOutput = attributes[LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT];
+  let parsedOutput: unknown;
+  if (typeof rawOutput === 'string') {
+    try {
+      parsedOutput = JSON.parse(rawOutput);
+    } catch {
+      parsedOutput = undefined;
+    }
+  } else if (isRecord(rawOutput)) {
+    parsedOutput = rawOutput;
+  }
+  const outputTarget = isRecord(parsedOutput)
+    ? getDispatchedToolNameFromValue(parsedOutput)
+    : undefined;
+  return outputTarget != null && shouldRedactTool(outputTarget, config);
+}
+
 function promoteToolObservationMetadata(
   span: ReadableSpan,
   attributes: Record<string, unknown>,
   config: ResolvedLangfuseToolOutputTracingConfig
 ): void {
-  if (!isToolObservation(attributes) || !shouldRedactTool(span.name, config)) {
+  if (!shouldRedactToolObservation(span, attributes, config)) {
     return;
   }
   const metadata = getToolObservationMetadata(
@@ -849,8 +987,7 @@ function redactToolObservationOutput(
 ): void {
   if (
     !(
-      isToolObservation(attributes) &&
-      shouldRedactTool(span.name, config) &&
+      shouldRedactToolObservation(span, attributes, config) &&
       LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT in attributes
     )
   ) {
@@ -883,31 +1020,249 @@ export function redactLangfuseSpanToolOutputs(
   }
 }
 
+/**
+ * Run-correlation identity preserved from masked metadata values. These keys
+ * are SDK-written identifiers (never user content) that Langfuse consumers
+ * need to link observations back to LibreChat runs, so `metricsOnly` keeps
+ * them while every other metadata entry is dropped.
+ */
+const PRESERVED_TRACE_IDENTITY_KEYS = [
+  'messageId',
+  'parentMessageId',
+  'agentId',
+  'agentName',
+  'sourceRunId',
+  'responseId',
+  LANGFUSE_OPERATION_METADATA_KEY,
+] as const;
+
+/** Identifiers are scalars; a nested value under an identity key is content. */
+function isTraceIdentityValue(
+  value: unknown
+): value is string | number | boolean {
+  return (
+    typeof value === 'string' ||
+    typeof value === 'boolean' ||
+    (typeof value === 'number' && Number.isFinite(value))
+  );
+}
+
+function preserveTraceIdentity(value: unknown, redactionText: string): string {
+  if (typeof value !== 'string') {
+    return redactionText;
+  }
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{')) {
+    return redactionText;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return redactionText;
+  }
+  if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return redactionText;
+  }
+  const source = parsed as Record<string, unknown>;
+  const preserved: Record<string, unknown> = {};
+  for (const key of PRESERVED_TRACE_IDENTITY_KEYS) {
+    if (isTraceIdentityValue(source[key])) {
+      preserved[key] = source[key];
+    }
+  }
+  return Object.keys(preserved).length > 0
+    ? JSON.stringify(preserved)
+    : redactionText;
+}
+
+/** Metadata also rides flattened, one attribute per entry. */
+const PRESERVED_TRACE_IDENTITY_KEY_SET = new Set<string>(
+  PRESERVED_TRACE_IDENTITY_KEYS
+);
+
+/**
+ * A flattened entry holds an identifier only when it decodes to a scalar. A
+ * value that is not JSON at all, such as a raw string from an older writer,
+ * is an identifier unless it opens like an object or array.
+ */
+function isFlattenedTraceIdentity(value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return isTraceIdentityValue(value);
+  }
+  const trimmed = value.trim();
+  try {
+    return isTraceIdentityValue(JSON.parse(trimmed));
+  } catch {
+    return !/^[{[]/.test(trimmed);
+  }
+}
+
+function redactFlattenedMetadata(
+  span: ReadableSpan,
+  attributes: Record<string, unknown>
+): void {
+  const prefixes = [
+    `${LangfuseOtelSpanAttributes.OBSERVATION_METADATA}.`,
+    `${LangfuseOtelSpanAttributes.TRACE_METADATA}.`,
+  ];
+  for (const key of Object.keys(attributes)) {
+    const prefix = prefixes.find((candidate) => key.startsWith(candidate));
+    if (prefix == null) {
+      continue;
+    }
+    const name = key.slice(prefix.length);
+    if (
+      (prefix === prefixes[0] &&
+        isDroppedThinkingMetadata(span, name, attributes[key])) ||
+      (PRESERVED_TRACE_IDENTITY_KEY_SET.has(name) &&
+        isFlattenedTraceIdentity(attributes[key]))
+    ) {
+      continue;
+    }
+    delete attributes[key];
+  }
+}
+
+/**
+ * Applies the `metricsOnly` policy to a span's content-bearing attributes
+ * before export.
+ *
+ * Redaction happens here rather than through the Langfuse span processor's
+ * `mask` callback because the callback cannot tell which attribute it is
+ * handling: preserving run-correlation identity in metadata would also
+ * preserve same-named keys in user content (a tool returning
+ * `{"messageId": "..."}`), and a blanket replacement would strip the
+ * identity Langfuse consumers need. Per-attribute, input and output values
+ * are replaced wholesale while metadata keeps only SDK-written identifiers;
+ * flattened metadata entries are dropped unless they carry that identity.
+ *
+ * Model parameters are redacted too: they can embed content-bearing values
+ * (caller-supplied stop strings, user identifiers, tool schemas and
+ * descriptions). The model name, usage, and cost attributes stay.
+ *
+ * Fail closed: if any step throws, every masked family is replaced with the
+ * redaction text instead of exporting the value verbatim.
+ */
+function redactLangfuseSpanContent(
+  span: ReadableSpan,
+  privacy?: t.LangfusePrivacyConfig
+): void {
+  const redactionText = resolveLangfuseContentRedactionText(privacy);
+  const attributes = span.attributes;
+  const contentKeys = [
+    LangfuseOtelSpanAttributes.OBSERVATION_INPUT,
+    LangfuseOtelSpanAttributes.TRACE_INPUT,
+    LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT,
+    LangfuseOtelSpanAttributes.TRACE_OUTPUT,
+    LangfuseOtelSpanAttributes.OBSERVATION_MODEL_PARAMETERS,
+  ];
+  const metadataKeys = [
+    LangfuseOtelSpanAttributes.OBSERVATION_METADATA,
+    LangfuseOtelSpanAttributes.TRACE_METADATA,
+  ];
+  try {
+    for (const key of contentKeys) {
+      if (key in attributes) {
+        attributes[key] = redactionText;
+      }
+    }
+    for (const key of metadataKeys) {
+      if (key in attributes) {
+        attributes[key] = preserveTraceIdentity(attributes[key], redactionText);
+      }
+    }
+    redactFlattenedMetadata(span, attributes);
+    redactLangfuseSpanStatusContent(span, redactionText);
+  } catch {
+    for (const key of [...contentKeys, ...metadataKeys]) {
+      if (key in attributes) {
+        attributes[key] = redactionText;
+      }
+    }
+    try {
+      redactFlattenedMetadata(span, attributes);
+      redactLangfuseSpanStatusContent(span, redactionText);
+    } catch {
+      // Status redaction is best-effort; content attributes above are the
+      // values that must never export verbatim.
+    }
+  }
+}
+
+/**
+ * Redacts content that rides outside the masked attribute families: the
+ * OTel status message and exception events. Error strings routinely embed
+ * request data (a tool reporting an invalid user value, an upstream
+ * response body). The status code stays: error vs. ok is operational data.
+ */
+function redactLangfuseSpanStatusContent(
+  span: ReadableSpan,
+  redactionText: string
+): void {
+  if (isPresent(span.status.message)) {
+    span.status.message = redactionText;
+  }
+  const statusMessageKey =
+    LangfuseOtelSpanAttributes.OBSERVATION_STATUS_MESSAGE;
+  if (statusMessageKey in span.attributes) {
+    span.attributes[statusMessageKey] = redactionText;
+  }
+  for (const event of span.events) {
+    if (event.name !== 'exception') {
+      continue;
+    }
+    for (const key of ['exception.message', 'exception.stacktrace']) {
+      if (event.attributes != null && key in event.attributes) {
+        event.attributes[key] = redactionText;
+      }
+    }
+  }
+}
+
 export function prepareLangfuseSpanForExport(
   span: ReadableSpan,
-  config?: ResolvedLangfuseToolOutputTracingConfig
+  config?: ResolvedLangfuseToolOutputTracingConfig,
+  privacy?: t.LangfusePrivacyConfig
 ): void {
   classifyLangfuseToolNodeSpan(span);
   if (config != null) {
     redactLangfuseSpanToolOutputs(span, config);
   }
   shapeLangfuseSpan(span);
+  if (suppressesLangfuseContent(privacy)) {
+    redactLangfuseSpanContent(span, privacy);
+  }
 }
+
+/** What a span is masked with: the policy of the run that started it. */
+type Masking = {
+  /** Absent when the run supplied none: the span then exports no content. */
+  mask?: () => t.LangfuseTextMask;
+  kept: ReadonlySet<string>;
+};
+
+const NO_MASK: Masking = { kept: new Set() };
 
 class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
   private readonly processor: LangfuseSpanProcessor;
   private readonly fallbackConfig?: ResolvedLangfuseToolOutputTracingConfig;
+  private readonly privacy?: t.LangfusePrivacyConfig;
   private readonly spanConfigs = new WeakMap<
     object,
     ResolvedLangfuseToolOutputTracingConfig
   >();
+  private readonly masks = new WeakMap<object, Masking>();
+  private readonly masking = new Set<Promise<void>>();
 
   constructor(
     params?: LangfuseSpanProcessorParams,
-    fallbackConfig?: ResolvedLangfuseToolOutputTracingConfig
+    fallbackConfig?: ResolvedLangfuseToolOutputTracingConfig,
+    privacy?: t.LangfusePrivacyConfig
   ) {
     this.processor = new LangfuseSpanProcessor(params);
     this.fallbackConfig = fallbackConfig;
+    this.privacy = privacy;
   }
 
   onStart(span: Span, parentContext: Context): void {
@@ -920,7 +1275,24 @@ class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
     if (config != null) {
       this.spanConfigs.set(span, config);
     }
+    this.rememberMask(span, parentContext);
     this.processor.onStart(span, parentContext);
+  }
+
+  /**
+   * One processor serves every run that shares its destination and mode, and
+   * each run brings its own patterns, so the mask is the span's, not the
+   * processor's. A span whose run supplies none exports no content.
+   */
+  private rememberMask(span: Span, parentContext: Context): void {
+    if (this.privacy?.mode !== 'masked') {
+      return;
+    }
+    const langfuse = resolveLangfuseConfigForSpan(parentContext);
+    this.masks.set(span, {
+      mask: resolveLangfuseMask(langfuse?.privacy),
+      kept: new Set(Object.keys(langfuse?.librechatTraceAttributes ?? {})),
+    });
   }
 
   onEnd(span: ReadableSpan): void {
@@ -928,16 +1300,49 @@ class ToolOutputRedactingLangfuseSpanProcessor implements SpanProcessor {
       return;
     }
     const config = this.spanConfigs.get(span) ?? this.fallbackConfig;
+    if (this.privacy?.mode !== 'masked') {
+      prepareLangfuseSpanForExport(span, config, this.privacy);
+      this.processor.onEnd(span);
+      return;
+    }
     prepareLangfuseSpanForExport(span, config);
+    const task = this.exportMasked(span, this.masks.get(span) ?? NO_MASK)
+      .catch(() => undefined)
+      .finally(() => this.masking.delete(task));
+    this.masking.add(task);
+  }
+
+  /**
+   * The span reaches the Langfuse processor only once it has been masked. One
+   * that could not be is not exported at all.
+   */
+  private async exportMasked(
+    span: ReadableSpan,
+    masking: Masking
+  ): Promise<void> {
+    await maskLangfuseSpan(
+      span,
+      masking.mask,
+      resolveLangfuseContentRedactionText(this.privacy),
+      masking.kept
+    );
     this.processor.onEnd(span);
   }
 
-  forceFlush(): Promise<void> {
-    return this.processor.forceFlush();
+  private async settle(): Promise<void> {
+    while (this.masking.size > 0) {
+      await Promise.all(this.masking);
+    }
   }
 
-  shutdown(): Promise<void> {
-    return this.processor.shutdown();
+  async forceFlush(): Promise<void> {
+    await this.settle();
+    await this.processor.forceFlush();
+  }
+
+  async shutdown(): Promise<void> {
+    await this.settle();
+    await this.processor.shutdown();
   }
 }
 
@@ -949,7 +1354,11 @@ export function createLangfuseSpanProcessor(
   const fallbackConfig = hasToolOutputTracingConfig(runLangfuse, agentLangfuse)
     ? resolveToolOutputTracingConfig(runLangfuse, agentLangfuse)
     : undefined;
-  return new ToolOutputRedactingLangfuseSpanProcessor(params, fallbackConfig);
+  return new ToolOutputRedactingLangfuseSpanProcessor(
+    params,
+    fallbackConfig,
+    resolveLangfusePrivacyConfig(runLangfuse)
+  );
 }
 
 function hasLangfuseEnvKeys(): boolean {

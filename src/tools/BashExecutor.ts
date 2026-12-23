@@ -123,11 +123,11 @@ Usage:
 export const BashToolOutputReferencesGuide = `
 Referencing previous tool outputs:
 - Every successful tool result is tagged with a reference key of the form \`tool<idx>turn<turn>\` (e.g., \`tool0turn0\`). The key appears either as a \`[ref: tool0turn0]\` prefix line or, when the output is a JSON object, as a \`_ref\` field on the object.
-- To pipe a previous tool output into this tool, embed the placeholder \`{{tool<idx>turn<turn>}}\` literally anywhere in the \`command\` string (or any string arg). It will be substituted with the stored output verbatim before the command runs.
-- The substituted value is the original output string (no \`[ref: …]\` prefix, no \`_ref\` key), so it is safe to pipe directly into \`jq\`, \`grep\`, \`awk\`, etc.
-- Example (simple ASCII output): \`echo '{{tool0turn0}}' | jq '.foo'\` takes the full output of the first tool from the first turn and pipes it into jq.
-- For payloads that may contain quotes, parentheses, backticks, or arbitrary bytes (random/binary data, JSON with embedded quotes, multi-line strings), prefer a quoted-delimiter heredoc over \`echo '…'\`. The heredoc body is not interpreted by the shell, so substituted payloads pass through unchanged.
-- Heredoc example: \`wc -c << 'EOF'\\n{{tool0turn0}}\\nEOF\` (the quotes around \`'EOF'\` disable interpolation inside the body).
+- To use a previous tool output here, write the placeholder \`{{tool<idx>turn<turn>}}\` in the \`command\` string (or any string arg). It is replaced by the path of a file that holds the complete output, exactly as the tool returned it (no \`[ref: …]\` prefix, no \`_ref\` key).
+- Read it like any other file: \`jq '.foo' {{tool0turn0}}\`, \`grep -c error {{tool0turn0}}\`, \`wc -c < {{tool0turn0}}\`. Use \`cat {{tool0turn0}}\` for commands that only read standard input. \`echo '{{tool0turn0}}'\` prints the path, not the output.
+- Do not paste a previous output into the command yourself. If you must include other multi-line text, use a quoted heredoc with an end marker that you make up for that call and that does not occur in the text.
+- The file exists only while the command runs; copy it if you need it later.
+- The same applies to \`execute_code\` with \`lang: bash\`. In other languages and other tools, the placeholder is replaced by the output itself.
 - A call that uses an unknown reference key is rejected before anything runs. The error names the unknown keys and lists the most recent available ones; correct the key or fetch the output again.
 - To pass a placeholder as literal text, prefix it with a backslash: \`\\{{tool0turn0}}\` reaches the tool as \`{{tool0turn0}}\` with no substitution. For a real backslash directly before a reference (for example a Windows path), double it: \`C:\\out\\\\{{tool0turn0}}\`.
 `.trim();

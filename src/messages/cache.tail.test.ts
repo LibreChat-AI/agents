@@ -9,6 +9,7 @@ import type {
   BaseMessage,
   MessageContentComplex,
 } from '@langchain/core/messages';
+import type { ContentBlock } from '@aws-sdk/client-bedrock-runtime';
 import type Anthropic from '@anthropic-ai/sdk';
 import type { AnthropicMessages } from '@/types/messages';
 import {
@@ -18,7 +19,12 @@ import {
   projectOpenRouterToolMessageContent,
   projectComputerCallOutputsToText,
 } from './core';
-import { addTailCacheControl, addBedrockTailCacheControl } from './cache';
+import {
+  addTailCacheControl,
+  addBedrockCacheControl,
+  addBedrockTailCacheControl,
+  isNovaModelId,
+} from './cache';
 import { convertToConverseMessages } from '@/llm/bedrock/utils';
 import { toLangChainContent } from './langchain';
 
@@ -387,6 +393,91 @@ function countCachePoints(
   return count;
 }
 
+describe('addBedrockTailCacheControl for Amazon Nova (excludeToolTurns)', () => {
+  const toolTurn = (): BaseMessage[] => [
+    new HumanMessage('Run the tool'),
+    new AIMessage({
+      content: 'Calling it',
+      tool_calls: [{ id: 't1', name: 'search', args: {} }],
+    }),
+    new ToolMessage({ tool_call_id: 't1', content: 'result body' }),
+  ];
+
+  test('moves the cachePoint back to the last turn without a tool block', () => {
+    const result = addBedrockTailCacheControl(toolTurn(), undefined, {
+      excludeToolTurns: true,
+    });
+
+    expect(countCachePoints(result)).toBe(1);
+    expect(blocksOf(result[0])).toEqual([
+      { type: 'text', text: 'Run the tool' },
+      { cachePoint: { type: 'default' } },
+    ]);
+    expect(countCachePoints([result[1], result[2]])).toBe(0);
+  });
+
+  test('skips turns whose only tool marker is a content block, wherever it sits', () => {
+    const messages = [
+      { role: 'user', content: [{ type: 'text', text: 'Run the tool' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Calling it' },
+          { type: 'tool_use', id: 't1', name: 'search', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 't1', content: 'result body' },
+          { type: 'text', text: 'Here is the result' },
+        ],
+      },
+    ];
+
+    const result = addBedrockTailCacheControl(messages, undefined, {
+      excludeToolTurns: true,
+    });
+
+    expect(countCachePoints(result)).toBe(1);
+    expect(result[0].content).toEqual([
+      { type: 'text', text: 'Run the tool' },
+      { cachePoint: { type: 'default' } },
+    ]);
+  });
+
+  test('never puts a cachePoint next to toolResult or toolUse in the Converse payload', () => {
+    const cached = addBedrockTailCacheControl(toolTurn(), undefined, {
+      excludeToolTurns: true,
+    });
+    const converse = convertToConverseMessages(cached).converseMessages;
+
+    for (const message of converse) {
+      const content = (message.content ?? []) as unknown as Array<
+        Record<string, unknown>
+      >;
+      const hasToolBlock = content.some(
+        (block) => 'toolResult' in block || 'toolUse' in block
+      );
+      const hasCachePoint = content.some((block) => 'cachePoint' in block);
+      expect(hasToolBlock && hasCachePoint).toBe(false);
+    }
+  });
+
+  test.each([
+    ['amazon.nova-lite-v1:0', true],
+    ['us.amazon.nova-pro-v1:0', true],
+    [
+      'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-micro-v1:0',
+      true,
+    ],
+    ['anthropic.claude-sonnet-4-5-20250929-v1:0', false],
+    [undefined, false],
+  ])('isNovaModelId(%s) is %s', (modelId, expected) => {
+    expect(isNovaModelId(modelId)).toBe(expected);
+  });
+});
+
 describe('addBedrockTailCacheControl (single tail cachePoint)', () => {
   test('inserts exactly one cachePoint after the last text block of the tail', () => {
     const messages: BaseMessage[] = [
@@ -529,5 +620,612 @@ describe('addBedrockTailCacheControl (single tail cachePoint)', () => {
     );
     expect(JSON.stringify(converse).match(/"cachePoint"/g)).toHaveLength(1);
     expect(computerOutput.content).toBe('data:image/png;base64,AA==');
+  });
+});
+
+function toolRound(id: string): BaseMessage[] {
+  return [
+    new AIMessage({
+      content: `Calling ${id}`,
+      tool_calls: [{ id, name: 'search', args: { q: id } }],
+    }),
+    new ToolMessage({ tool_call_id: id, content: `result ${id}` }),
+  ];
+}
+
+function toolRounds(prefix: string, count: number): BaseMessage[] {
+  return Array.from({ length: count }, (_, i) =>
+    toolRound(`${prefix}${i}`)
+  ).flat();
+}
+
+function cachePointIndexes(message: { content: unknown }): number[] {
+  if (!Array.isArray(message.content)) {
+    return [];
+  }
+  return (message.content as CacheControlBlock[]).flatMap((block, index) =>
+    'cachePoint' in block ? [index] : []
+  );
+}
+
+describe('addBedrockTailCacheControl with a second message cachePoint', () => {
+  test('anchors the tail and the latest human message before it', () => {
+    const messages: BaseMessage[] = [
+      new HumanMessage('Turn one'),
+      ...toolRounds('a', 3),
+      new AIMessage('Turn one answer'),
+      new HumanMessage('Turn two'),
+    ];
+
+    const result = addBedrockTailCacheControl(messages, undefined, { maxCachePoints: 2 });
+
+    expect(countCachePoints(result)).toBe(2);
+    expect(blocksOf(result[0])).toEqual([
+      { type: 'text', text: 'Turn one' },
+      { cachePoint: { type: 'default' } },
+    ]);
+    expect(blocksOf(result[result.length - 1])).toEqual([
+      { type: 'text', text: 'Turn two' },
+      { cachePoint: { type: 'default' } },
+    ]);
+  });
+
+  test('anchors the opening human message during a tool loop', () => {
+    const messages: BaseMessage[] = [
+      new HumanMessage('Run the tools'),
+      ...toolRounds('a', 2),
+    ];
+
+    const result = addBedrockTailCacheControl(messages, undefined, { maxCachePoints: 2 });
+
+    expect(countCachePoints(result)).toBe(2);
+    expect(cachePointIndexes(result[0])).toEqual([1]);
+    expect(cachePointIndexes(result[result.length - 1])).toEqual([1]);
+  });
+
+  test('keeps a single tail cachePoint by default', () => {
+    const result = addBedrockTailCacheControl([
+      new HumanMessage('Turn one'),
+      new AIMessage('answer'),
+      new HumanMessage('Turn two'),
+    ]);
+
+    expect(countCachePoints(result)).toBe(1);
+    expect(cachePointIndexes(result[0])).toEqual([]);
+    expect(cachePointIndexes(result[2])).toEqual([1]);
+  });
+
+  test('places only the tail when no earlier human message exists', () => {
+    const result = addBedrockTailCacheControl(
+      [new HumanMessage('Only question')],
+      undefined,
+      { maxCachePoints: 2 }
+    );
+
+    expect(countCachePoints(result)).toBe(1);
+  });
+
+  test('never anchors the second cachePoint on tool results, assistant turns or synthetic messages', () => {
+    const meta = new HumanMessage({ content: 'reinjected skill body' });
+    (
+      meta as unknown as { additional_kwargs: Record<string, unknown> }
+    ).additional_kwargs = { source: 'skill' };
+    const messages: BaseMessage[] = [
+      new HumanMessage('Real question'),
+      meta,
+      ...toolRounds('a', 2),
+    ];
+
+    const result = addBedrockTailCacheControl(messages, undefined, { maxCachePoints: 2 });
+
+    expect(countCachePoints(result)).toBe(2);
+    expect(cachePointIndexes(result[0])).toEqual([1]);
+    expect(cachePointIndexes(result[1])).toEqual([]);
+    expect(cachePointIndexes(result[2])).toEqual([]);
+    expect(cachePointIndexes(result[3])).toEqual([]);
+    expect(cachePointIndexes(result[4])).toEqual([]);
+    expect(cachePointIndexes(result[5])).toEqual([1]);
+  });
+
+  test('strips stale cachePoints on older messages while placing two', () => {
+    const stale = new HumanMessage({
+      content: toLangChainContent([
+        { type: 'text', text: 'oldest' },
+        { cachePoint: { type: 'default' } },
+      ] as MessageContentComplex[]),
+    });
+
+    const result = addBedrockTailCacheControl(
+      [
+        stale,
+        new AIMessage('reply'),
+        new HumanMessage('middle'),
+        new AIMessage('reply'),
+        new HumanMessage('newest'),
+      ],
+      undefined,
+      { maxCachePoints: 2 }
+    );
+
+    expect(countCachePoints(result)).toBe(2);
+    expect(cachePointIndexes(result[0])).toEqual([]);
+    expect(cachePointIndexes(result[2])).toEqual([1]);
+    expect(cachePointIndexes(result[4])).toEqual([1]);
+  });
+
+  test('applies the configured TTL to both cachePoints', () => {
+    const result = addBedrockTailCacheControl(
+      [new HumanMessage('one'), new AIMessage('a'), new HumanMessage('two')],
+      '1h',
+      { maxCachePoints: 2 }
+    );
+
+    expect(blocksOf(result[0])[1]).toEqual({
+      cachePoint: { type: 'default', ttl: '1h' },
+    });
+    expect(blocksOf(result[2])[1]).toEqual({
+      cachePoint: { type: 'default', ttl: '1h' },
+    });
+  });
+});
+
+describe('second Bedrock message cachePoint beside system checkpoints', () => {
+  const systemWith = (cachePoints: number): SystemMessage =>
+    new SystemMessage({
+      content: toLangChainContent([
+        { type: 'text', text: 'stable' },
+        ...Array.from({ length: cachePoints }, () => ({
+          cachePoint: { type: 'default' },
+        })),
+        { type: 'text', text: 'dynamic' },
+      ] as MessageContentComplex[]),
+    });
+  const messagePoints = (messages: BaseMessage[]): number =>
+    countCachePoints(messages.filter((message) => message.getType() !== 'system'));
+  const place = (messages: BaseMessage[]): BaseMessage[] =>
+    addBedrockTailCacheControl(messages, undefined, { maxCachePoints: 2 });
+
+  test.each([
+    [0, 2],
+    [1, 2],
+    [2, 1],
+    [3, 1],
+  ])(
+    'with %i system cachePoints places %i message cachePoints',
+    (system, expected) => {
+      const result = place([
+        systemWith(system),
+        new HumanMessage('one'),
+        new AIMessage('a'),
+        new HumanMessage('two'),
+      ]);
+      expect(messagePoints(result)).toBe(expected);
+      expect(cachePointIndexes(result[3])).toEqual([1]);
+    }
+  );
+
+  test('places two without a system message or with a string system message', () => {
+    const turns = (): BaseMessage[] => [
+      new HumanMessage('one'),
+      new AIMessage('a'),
+      new HumanMessage('two'),
+    ];
+    expect(countCachePoints(place(turns()))).toBe(2);
+    expect(
+      countCachePoints(place([new SystemMessage('rules'), ...turns()]))
+    ).toBe(2);
+  });
+
+  test('counts the checkpoints of every system message', () => {
+    const result = place([
+      systemWith(1),
+      new HumanMessage('one'),
+      systemWith(1),
+      new AIMessage('a'),
+      new HumanMessage('two'),
+    ]);
+    expect(messagePoints(result)).toBe(1);
+    expect(cachePointIndexes(result[4])).toEqual([1]);
+  });
+
+  test('never exceeds four cachePoints with the system and a tool checkpoint', () => {
+    for (const systemPoints of [0, 1, 2]) {
+      const cached = place([
+        systemWith(systemPoints),
+        new HumanMessage('one'),
+        ...toolRounds('a', 2),
+        new HumanMessage('two'),
+      ]);
+      const toolCheckpoint = 1;
+      expect(countCachePoints(cached) + toolCheckpoint).toBeLessThanOrEqual(4);
+    }
+  });
+});
+
+describe('Bedrock lookback from the message cachePoints (Converse payload)', () => {
+  /**
+   * Bedrock finds an earlier entry at most this many positions back (21 hits, 22 misses).
+   * A run of tool calls or of tool results counts as one position; in these sequential
+   * fixtures every block is its own run, so positions equal blocks.
+   */
+  const MAX_BLOCKS_ADDED = 21;
+
+  type Flat = { blocks: ContentBlock[]; points: number[] };
+
+  function flattenConverse(messages: BaseMessage[]): Flat {
+    const { converseMessages } = convertToConverseMessages(messages);
+    const blocks: ContentBlock[] = [];
+    const points: number[] = [];
+    for (const message of converseMessages) {
+      for (const block of (message.content ?? []) as ContentBlock[]) {
+        if ('cachePoint' in block) {
+          points.push(blocks.length);
+          continue;
+        }
+        blocks.push(block);
+      }
+    }
+    return { blocks, points };
+  }
+
+  /** Assistant step of a tool round; `live` adds a block that a rebuilt history drops (e.g. unreplayed reasoning). */
+  function assistantStep(id: string, live: boolean): AIMessage {
+    const text = { type: 'text', text: `Calling ${id}` };
+    const extra = { type: 'text', text: `notes for ${id}` };
+    return new AIMessage({
+      content: toLangChainContent(
+        (live ? [extra, text] : [text]) as MessageContentComplex[]
+      ),
+      tool_calls: [{ id, name: 'search', args: { q: id } }],
+    });
+  }
+
+  function turnOne(rounds: number, live: boolean): BaseMessage[] {
+    const conv: BaseMessage[] = [new HumanMessage('Turn one question')];
+    for (let i = 0; i < rounds; i++) {
+      conv.push(assistantStep(`a${i}`, live));
+      conv.push(
+        new ToolMessage({ tool_call_id: `a${i}`, content: `result a${i}` })
+      );
+    }
+    return conv;
+  }
+
+  /** Prefixes written by every call of turn one (each call caches up to its cachePoints). */
+  function cachedEntries(
+    rounds: number,
+    maxCachePoints: number
+  ): ContentBlock[][] {
+    const live = turnOne(rounds, true);
+    const entries: ContentBlock[][] = [];
+    for (let end = 1; end <= live.length; end += 2) {
+      const flat = flattenConverse(
+        addBedrockTailCacheControl(
+          live.slice(0, end),
+          undefined,
+          { maxCachePoints }
+        )
+      );
+      for (const point of flat.points) {
+        entries.push(flat.blocks.slice(0, point));
+      }
+    }
+    return entries;
+  }
+
+  /** Whether any cachePoint in `request` reaches an identical earlier entry within the lookback. */
+  function readsCachedPrefix(
+    request: Flat,
+    entries: ContentBlock[][]
+  ): boolean {
+    return request.points.some((point) =>
+      entries.some(
+        (entry) =>
+          entry.length <= point &&
+          point - entry.length <= MAX_BLOCKS_ADDED &&
+          JSON.stringify(entry) ===
+            JSON.stringify(request.blocks.slice(0, entry.length))
+      )
+    );
+  }
+
+  function turnTwo(rounds: number, live: boolean): BaseMessage[] {
+    return [
+      ...turnOne(rounds, live),
+      new AIMessage('Turn one answer'),
+      new HumanMessage('Turn two question'),
+    ];
+  }
+
+  test('a rebuilt history reaches the previous turn only through the second cachePoint', () => {
+    const rounds = 12;
+    const rebuilt = turnTwo(rounds, false);
+
+    const tailOnly = flattenConverse(addBedrockTailCacheControl(rebuilt));
+    const withSecond = flattenConverse(
+      addBedrockTailCacheControl(rebuilt, undefined, { maxCachePoints: 2 })
+    );
+
+    expect(readsCachedPrefix(tailOnly, cachedEntries(rounds, 1))).toBe(false);
+    expect(readsCachedPrefix(withSecond, cachedEntries(rounds, 2))).toBe(true);
+  });
+
+  test('with an unchanged history the tail alone already reaches the previous turn', () => {
+    const rounds = 12;
+    const unchanged = flattenConverse(
+      addBedrockTailCacheControl(turnTwo(rounds, true))
+    );
+
+    expect(readsCachedPrefix(unchanged, cachedEntries(rounds, 1))).toBe(true);
+  });
+
+  test('a short rebuilt turn stays within reach of the tail', () => {
+    const rounds = 3;
+    const tailOnly = flattenConverse(
+      addBedrockTailCacheControl(turnTwo(rounds, false))
+    );
+
+    expect(readsCachedPrefix(tailOnly, cachedEntries(rounds, 1))).toBe(true);
+  });
+});
+
+describe('cache passes return unchanged messages as they are', () => {
+  /** A tool-loop history with array and string content and no stale markers. */
+  const history = (): BaseMessage[] => [
+    new HumanMessage({
+      content: toLangChainContent([{ type: 'text', text: 'Question' }]),
+    }),
+    new AIMessage({
+      content: toLangChainContent([{ type: 'text', text: 'Checking.' }]),
+      tool_calls: [{ id: 't1', name: 'lookup', args: { q: 1 } }],
+    }),
+    new ToolMessage({
+      tool_call_id: 't1',
+      content: toLangChainContent([{ type: 'text', text: 'Result' }]),
+    }),
+    new AIMessage('Answer'),
+    new HumanMessage({
+      content: toLangChainContent([{ type: 'text', text: 'Follow-up' }]),
+    }),
+  ];
+
+  function expectSameExcept(
+    result: BaseMessage[],
+    messages: BaseMessage[],
+    changed: number[]
+  ): void {
+    expect(result).toHaveLength(messages.length);
+    for (let i = 0; i < messages.length; i++) {
+      if (changed.includes(i)) {
+        expect(result[i]).not.toBe(messages[i]);
+      } else {
+        expect(result[i]).toBe(messages[i]);
+      }
+    }
+  }
+
+  test('Bedrock tail clones only the anchor message', () => {
+    const messages = history();
+    const result = addBedrockTailCacheControl(messages);
+
+    expectSameExcept(result, messages, [4]);
+    expect(result[4]).toBeInstanceOf(HumanMessage);
+    expect(blocksOf(result[4])).toEqual([
+      { type: 'text', text: 'Follow-up' },
+      { cachePoint: { type: 'default' } },
+    ]);
+    expect(result[4].lc_kwargs.content).toEqual(result[4].content);
+    expect(blocksOf(messages[4])).toHaveLength(1);
+  });
+
+  test('Bedrock tail for Nova clones only the anchor behind the tool turns', () => {
+    const messages = history().slice(0, 3);
+    const result = addBedrockTailCacheControl(messages, undefined, {
+      excludeToolTurns: true,
+    });
+
+    expectSameExcept(result, messages, [0]);
+    expect(countCachePoints(result)).toBe(1);
+  });
+
+  test('Bedrock tail keeps a tail message with no text block that it walks past', () => {
+    const messages: BaseMessage[] = [
+      new HumanMessage('Run the tool'),
+      new AIMessage({
+        content: toLangChainContent([
+          { type: 'tool_use', id: 't1', name: 'lookup', input: {} },
+        ] as MessageContentComplex[]),
+        tool_calls: [{ id: 't1', name: 'lookup', args: {} }],
+      }),
+    ];
+    const result = addBedrockTailCacheControl(messages);
+
+    expectSameExcept(result, messages, [0]);
+    expect(blocksOf(result[0])[1]).toEqual({ cachePoint: { type: 'default' } });
+  });
+
+  test('Bedrock tail clones a message only to strip its stale marker', () => {
+    const messages = history();
+    messages[1] = new AIMessage({
+      content: toLangChainContent([
+        { type: 'text', text: 'Checking.' },
+        { cachePoint: { type: 'default' } },
+      ] as MessageContentComplex[]),
+      tool_calls: [{ id: 't1', name: 'lookup', args: { q: 1 } }],
+    });
+    const result = addBedrockTailCacheControl(messages);
+
+    expectSameExcept(result, messages, [1, 4]);
+    expect(blocksOf(result[1])).toEqual([{ type: 'text', text: 'Checking.' }]);
+    expect(result[1]).toBeInstanceOf(AIMessage);
+    expect(countCachePoints(result)).toBe(1);
+  });
+
+  test('Bedrock tail still drops serialization fields from plain message objects', () => {
+    type PlainMessage = {
+      role: string;
+      content: MessageContentComplex[] | string;
+      lc_kwargs?: Record<string, unknown>;
+      lc_serializable?: boolean;
+    };
+    const plain: PlainMessage[] = [
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Earlier reply' }],
+        lc_kwargs: { content: [{ type: 'text', text: 'Earlier reply' }] },
+      },
+      { role: 'assistant', content: 'Plain reply', lc_serializable: true },
+      { role: 'user', content: 'Latest' },
+    ];
+    const result = addBedrockTailCacheControl(plain);
+
+    expect(result[0]).not.toBe(plain[0]);
+    expect(result[0].lc_kwargs).toBeUndefined();
+    expect(result[0].content).toEqual([
+      { type: 'text', text: 'Earlier reply' },
+    ]);
+    expect(result[1]).not.toBe(plain[1]);
+    expect(result[1].lc_serializable).toBeUndefined();
+    expect(result[1].content).toBe('Plain reply');
+    expect(plain[0].lc_kwargs).toBeDefined();
+  });
+
+  test('legacy Bedrock cache points clone only the user messages they mark', () => {
+    const messages = history();
+    const result = addBedrockCacheControl(messages);
+
+    expectSameExcept(result, messages, [0, 4]);
+    expect(countCachePoints(result)).toBe(2);
+  });
+
+  test('Bedrock tail with two points keeps text-less human messages it walks past', () => {
+    const imageOnly = new HumanMessage({
+      content: toLangChainContent([
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } },
+      ] as MessageContentComplex[]),
+    });
+    const messages: BaseMessage[] = [
+      new HumanMessage('Opening question'),
+      new AIMessage('Answer'),
+      imageOnly,
+      new HumanMessage('Latest question'),
+    ];
+    const result = addBedrockTailCacheControl(messages, undefined, {
+      maxCachePoints: 2,
+    });
+
+    expectSameExcept(result, messages, [0, 3]);
+    expect(countCachePoints(result)).toBe(2);
+  });
+
+  test('Bedrock tail returns the original message when it drops the second point', () => {
+    const system = new SystemMessage({
+      content: toLangChainContent([
+        { type: 'text', text: 'Instructions' },
+        { cachePoint: { type: 'default' } },
+        { type: 'text', text: 'Context' },
+        { cachePoint: { type: 'default' } },
+      ] as MessageContentComplex[]),
+    });
+    const messages: BaseMessage[] = [
+      system,
+      new HumanMessage('Opening question'),
+      new AIMessage('Answer'),
+      new HumanMessage('Latest question'),
+    ];
+    const result = addBedrockTailCacheControl(messages, undefined, {
+      maxCachePoints: 2,
+    });
+
+    expectSameExcept(result, messages, [3]);
+    expect(countCachePoints(result.slice(1))).toBe(1);
+  });
+
+  test('Bedrock tail strips a dropped second point from a message it also cleaned', () => {
+    const system = new SystemMessage({
+      content: toLangChainContent([
+        { type: 'text', text: 'Instructions' },
+        { cachePoint: { type: 'default' } },
+        { type: 'text', text: 'Context' },
+        { cachePoint: { type: 'default' } },
+      ] as MessageContentComplex[]),
+    });
+    const marked = new HumanMessage({
+      content: toLangChainContent([
+        {
+          type: 'text',
+          text: 'Opening question',
+          cache_control: { type: 'ephemeral' },
+        },
+      ] as MessageContentComplex[]),
+    });
+    const result = addBedrockTailCacheControl(
+      [system, marked, new AIMessage('Answer'), new HumanMessage('Latest')],
+      undefined,
+      { maxCachePoints: 2 }
+    );
+
+    expect(result[1]).not.toBe(marked);
+    expect(blocksOf(result[1])).toEqual([
+      { type: 'text', text: 'Opening question' },
+    ]);
+    expect(blocksOf(marked)[0].cache_control).toEqual({ type: 'ephemeral' });
+  });
+
+  test('Bedrock tail does not anchor on text made only of Unicode whitespace', () => {
+    const messages: BaseMessage[] = [
+      new HumanMessage('Real question'),
+      new AIMessage({
+        content: toLangChainContent([
+          { type: 'text', text: '\u00a0\u2003\ufeff\n' },
+        ] as MessageContentComplex[]),
+      }),
+    ];
+    const result = addBedrockTailCacheControl(messages);
+
+    expectSameExcept(result, messages, [0]);
+    expect(blocksOf(result[0])[1]).toEqual({ cachePoint: { type: 'default' } });
+  });
+
+  test('Anthropic tail copies only the blocks it changes', () => {
+    const image = {
+      type: 'image_url',
+      image_url: { url: 'data:image/png;base64,AA==' },
+    };
+    const stale = {
+      type: 'text',
+      text: 'Earlier',
+      cache_control: { type: 'ephemeral' },
+    };
+    const tail = { type: 'text', text: 'Latest' };
+    const messages: BaseMessage[] = [
+      new HumanMessage({
+        content: toLangChainContent([image, stale] as MessageContentComplex[]),
+      }),
+      new AIMessage('Answer'),
+      new HumanMessage({
+        content: toLangChainContent([image, tail] as MessageContentComplex[]),
+      }),
+    ];
+    const result = addTailCacheControl(messages);
+
+    expectSameExcept(result, messages, [0, 2]);
+    expect(blocksOf(result[0])[0]).toBe(image);
+    expect(blocksOf(result[0])[1]).toEqual({ type: 'text', text: 'Earlier' });
+    expect(blocksOf(result[2])[0]).toBe(image);
+    expect(blocksOf(result[2])[1]).toEqual({
+      type: 'text',
+      text: 'Latest',
+      cache_control: { type: 'ephemeral' },
+    });
+    expect(tail).toEqual({ type: 'text', text: 'Latest' });
+    expect(stale.cache_control).toEqual({ type: 'ephemeral' });
+  });
+
+  test('Anthropic tail clones only the anchor message', () => {
+    const messages = history();
+    const result = addTailCacheControl(messages);
+
+    expectSameExcept(result, messages, [4]);
   });
 });

@@ -268,6 +268,21 @@ export function createRunHandlers(params: {
         });
       },
     },
+    [GraphEvents.ON_PROVIDER_OUTPUT_ITEMS]: {
+      handle: async (event, data, metadata, graph): Promise<void> => {
+        aggregateContent({
+          event: GraphEvents.ON_PROVIDER_OUTPUT_ITEMS,
+          data: data as t.ProviderOutputItemsEvent,
+        });
+        await callUserHandler({
+          userHandlers: params.userHandlers,
+          event,
+          data,
+          metadata,
+          graph,
+        });
+      },
+    },
     [GraphEvents.ON_SUMMARIZE_DELTA]: {
       handle: async (event, data, metadata, graph): Promise<void> => {
         aggregateContent({

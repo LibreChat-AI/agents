@@ -11,6 +11,7 @@ type SandboxRequestBody = {
   files?: t.CodeEnvFile[];
   runtime_session_hint?: string;
   continuation_token?: string;
+  tool_results?: t.PTCToolResult[];
 };
 
 type CapturedRequest = { url: string; body: SandboxRequestBody };
@@ -37,12 +38,31 @@ jest.mock('node-fetch', () => ({
       : {};
 
     if (url.endsWith('/exec/programmatic')) {
-      if (!Array.isArray(body.tools) || body.tools.length === 0) {
+      if (
+        !body.continuation_token &&
+        (!Array.isArray(body.tools) || body.tools.length === 0)
+      ) {
         return {
           ok: false,
           status: 400,
           text: async () =>
             '{"error":"Missing required field: tools (must be a non-empty array)"}',
+        };
+      }
+      if (body.code?.includes('exercise_inner_approval')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'tool_call_required',
+            continuation_token: 'inner-approval',
+            tool_calls: [
+              {
+                id: 'weather',
+                name: 'get_weather',
+                input: { location: 'Paris' },
+              },
+            ],
+          }),
         };
       }
       return {
@@ -77,6 +97,7 @@ import {
   normalizeToPythonIdentifier,
 } from '../ProgrammaticToolCalling';
 import { createBashProgrammaticToolCallingTool } from '../BashProgrammaticToolCalling';
+import { HookRegistry } from '@/hooks';
 import { assertUnambiguousIdentifiers } from '../ProgrammaticCallerPolicy';
 import {
   createProgrammaticToolRegistry,
@@ -107,6 +128,7 @@ type InjectedContext = {
   session_id?: string;
   _injected_files?: t.CodeEnvFile[];
   _runtime_session_hint?: string;
+  hookContext?: t.ProgrammaticHookContext;
 };
 
 type ToolResult = {
@@ -413,4 +435,47 @@ describe('ambiguous runtime identifiers', () => {
 
     expect(requests[0].url).toBe(`${BASE_URL}/exec`);
   });
+});
+
+describe.each([
+  ['Bash', invokeBash],
+  ['Python', invokePython],
+] as const)('%s remote programmatic approval', (_language, invokeRemote) => {
+  it.each(['ask', 'deny'] as const)(
+    'blocks inner calls subject to %s',
+    async (decision) => {
+      requests.length = 0;
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        pattern: '^get_weather$',
+        hooks: [async () => ({ decision, reason: 'Protected weather tool' })],
+      });
+      const weather = createGetWeatherTool();
+      const invokeWeather = jest.spyOn(weather, 'invoke');
+
+      await invokeRemote(
+        { code: '# exercise_inner_approval', tool_manifest: ['get_weather'] },
+        {
+          toolDefs: allToolDefs,
+          toolMap: new Map([['get_weather', weather]]),
+          hookContext: { registry, runId: 'remote-approval' },
+        }
+      );
+
+      expect(invokeWeather).not.toHaveBeenCalled();
+      expect(
+        requests.find(
+          ({ body }) => body.continuation_token === 'inner-approval'
+        )?.body
+      ).toMatchObject({
+        tool_results: [
+          {
+            call_id: 'weather',
+            is_error: true,
+            error_message: 'Protected weather tool',
+          },
+        ],
+      });
+    }
+  );
 });

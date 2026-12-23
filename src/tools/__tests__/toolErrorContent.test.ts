@@ -1,10 +1,11 @@
 import { describe, it, expect } from '@jest/globals';
-import { PreparedSubagentError } from '@/tools/preparedSubagents';
-import { StreamLimitExceededError } from '@/llm/streamLimits';
 import {
+  getToolErrorKind,
   STOPPED_RUN_TOOL_ERROR,
   formatToolErrorContent,
 } from '@/tools/toolErrorContent';
+import { PreparedSubagentError } from '@/tools/preparedSubagents';
+import { StreamLimitExceededError } from '@/llm/streamLimits';
 
 const maxChars = 1000;
 
@@ -35,9 +36,9 @@ describe('formatToolErrorContent', () => {
     expect(
       formatToolErrorContent('Permission denied', maxChars, controller.signal)
     ).toBe('Error: Permission denied\n Please fix your mistakes.');
-    expect(
-      formatToolErrorContent('AbortError: remote timeout', maxChars)
-    ).toBe('Error: AbortError: remote timeout\n Please fix your mistakes.');
+    expect(formatToolErrorContent('AbortError: remote timeout', maxChars)).toBe(
+      'Error: AbortError: remote timeout\n Please fix your mistakes.'
+    );
   });
 
   it('recognizes direct-tool abort errors and the owning signal reason', () => {
@@ -66,14 +67,59 @@ describe('formatToolErrorContent', () => {
         toolName: 'db_query',
       })
     );
-    expect(
-      formatToolErrorContent('AbortError', maxChars, breaker.signal)
-    ).toBe('Error: AbortError\n Please fix your mistakes.');
+    expect(formatToolErrorContent('AbortError', maxChars, breaker.signal)).toBe(
+      'Error: AbortError\n Please fix your mistakes.'
+    );
 
     const preparation = new AbortController();
     preparation.abort(new PreparedSubagentError('child run failed'));
     expect(
       formatToolErrorContent('AbortError', maxChars, preparation.signal)
     ).toBe('Error: AbortError\n Please fix your mistakes.');
+  });
+
+  it('does not blame the call for an environment failure', () => {
+    const message =
+      'Workspace capacity was unavailable before the queue deadline. The operation was not started.';
+    expect(
+      formatToolErrorContent(
+        message,
+        maxChars,
+        undefined,
+        undefined,
+        'environment'
+      )
+    ).toBe(`Error: ${message}`);
+    expect(formatToolErrorContent(message, maxChars)).toBe(
+      `Error: ${message}\n Please fix your mistakes.`
+    );
+  });
+
+  it('still tells the model to stop when an environment failure races a stop', () => {
+    const controller = new AbortController();
+    controller.abort();
+    expect(
+      formatToolErrorContent(
+        'This operation was aborted',
+        maxChars,
+        controller.signal,
+        undefined,
+        'environment'
+      )
+    ).toBe(STOPPED_RUN_TOOL_ERROR);
+  });
+
+  it('reads the kind a thrown error declares', () => {
+    const environment = Object.assign(new Error('worker offline'), {
+      errorKind: 'environment',
+    });
+    expect(getToolErrorKind(environment)).toBe('environment');
+    expect(getToolErrorKind(new Error('bad input'))).toBeUndefined();
+    expect(
+      getToolErrorKind(
+        Object.assign(new Error('other'), { errorKind: 'something-else' })
+      )
+    ).toBeUndefined();
+    expect(getToolErrorKind({ errorKind: 'environment' })).toBeUndefined();
   });
 });

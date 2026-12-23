@@ -58,7 +58,7 @@ import { Providers, StepTypes } from '@/common';
 import { createAgentSession } from '@/session';
 
 const PROVIDER = Providers.ANTHROPIC;
-const MODEL = 'claude-sonnet-4-5';
+const MODEL = 'claude-sonnet-5-5';
 const PI_BIN =
   process.env.PI_BIN ??
   resolve(homedir(), 'Projects/pi-mono/packages/coding-agent/dist/cli.js');

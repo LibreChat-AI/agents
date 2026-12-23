@@ -334,7 +334,7 @@ function makeProvider(args: Args): {
     };
   }
 
-  const model = args.model ?? 'claude-sonnet-4-5';
+  const model = args.model ?? 'claude-sonnet-4-6';
   const llm = new CustomAnthropic({
     model,
     apiKey: process.env.ANTHROPIC_API_KEY,

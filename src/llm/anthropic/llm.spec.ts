@@ -66,9 +66,9 @@ import type {
 } from '@/types';
 import {
   _convertMessagesToAnthropicPayload,
-  modelDisallowsAssistantPrefill,
   stripUnsupportedAssistantPrefill,
 } from './utils/message_inputs';
+import { modelDisallowsAssistantPrefill } from './utils/versions';
 import {
   _makeMessageChunkFromAnthropicEvent,
   getAnthropicUsageMetadata,
@@ -99,11 +99,12 @@ async function invoke(
   return chat.invoke(input);
 }
 
-// use this for tests involving "extended thinking"
-const extendedThinkingModelName = 'claude-sonnet-4-5-20250929';
+// use this for tests involving "extended thinking" (`thinking.type: 'enabled'`
+// with `budget_tokens`); Haiku 4.5 is the current model that still takes it
+const extendedThinkingModelName = 'claude-haiku-4-5-20251001';
 
 // use this for tests involving citations
-const citationsModelName = 'claude-sonnet-4-5-20250929';
+const citationsModelName = 'claude-sonnet-5-5';
 
 // use this for tests involving PDF documents
 const pdfModelName = 'claude-haiku-4-5-20251001';
@@ -2165,8 +2166,9 @@ describe('Citations', () => {
     expect(response.tool_calls?.length).toBeGreaterThan(0);
     expect(response.tool_calls?.[0].name).toBe('search_knowledge_base');
 
-    const toolResponse = await ragTool.invoke(response.tool_calls![0]);
-    messages.push(toolResponse);
+    for (const toolCall of response.tool_calls ?? []) {
+      messages.push(await ragTool.invoke(toolCall));
+    }
 
     const response2 = await citationsModel.invoke(messages);
 
@@ -2213,6 +2215,43 @@ describe('invocationParams thinking gating', () => {
       type: 'enabled',
       budget_tokens: 1000,
     });
+  });
+});
+
+describe('invocationParams thinking block binding', () => {
+  const binding = 'thinking-binding-controls-2026-08-01';
+  const paramsFor = (fields: Record<string, unknown>) =>
+    new ChatAnthropic({
+      model: 'claude-haiku-4-5-20251001',
+      apiKey: 'testing',
+      ...fields,
+    }).invocationParams({}) as { thinking?: unknown; betas?: string[] };
+
+  test('sends drop_block with its beta when enabled thinking is replayed', () => {
+    const params = paramsFor({
+      thinking: { type: 'adaptive' },
+      dropMismatchedThinkingBlocks: true,
+    });
+
+    expect(params.thinking).toEqual({
+      type: 'adaptive',
+      block_binding: { prefix_mismatch_behavior: 'drop_block' },
+    });
+    expect(params.betas).toContain(binding);
+  });
+
+  test('sends neither without the option, without thinking, or with thinking disabled', () => {
+    for (const fields of [
+      { thinking: { type: 'adaptive' } },
+      { dropMismatchedThinkingBlocks: true },
+      { thinking: { type: 'disabled' }, dropMismatchedThinkingBlocks: true },
+    ]) {
+      const params = paramsFor(fields);
+      expect(JSON.stringify(params.thinking ?? null)).not.toContain(
+        'block_binding'
+      );
+      expect(params.betas ?? []).not.toContain(binding);
+    }
   });
 });
 
@@ -2301,9 +2340,9 @@ describe('Opus 4.7', () => {
     expect(params.max_tokens).toBe(16384);
   });
 
-  test('does not apply Opus 4.7 rules to longer prefix matches', () => {
+  test('does not apply Opus 4.7 rules to earlier releases', () => {
     const model = new ChatAnthropic({
-      model: 'claude-opus-4-70',
+      model: 'claude-opus-4-6',
       apiKey: 'testing',
       topK: 40,
     });
@@ -2638,7 +2677,7 @@ test('Can convert redacted thinking stream blocks', () => {
 
 test('Can handle google function calling blocks in content', async () => {
   const chat = new ChatAnthropic({
-    modelName: 'claude-sonnet-4-5-20250929',
+    modelName,
     maxRetries: 0,
   });
   const toolCallId = 'tool_call_id';
@@ -2679,10 +2718,10 @@ test('Can handle google function calling blocks in content', async () => {
   expect(res.content.length).toBeGreaterThan(1);
 });
 
-describe('Opus 4.1', () => {
+describe('Opus 5.5', () => {
   test('works without passing any args', async () => {
     const model = new ChatAnthropic({
-      model: 'claude-opus-4-1',
+      model: 'claude-opus-5-5',
     });
 
     const response = await model.invoke(
@@ -2694,11 +2733,8 @@ describe('Opus 4.1', () => {
 
   test('works with streaming and thinking', async () => {
     const model = new ChatAnthropic({
-      model: 'claude-opus-4-1',
-      thinking: {
-        type: 'enabled',
-        budget_tokens: 1024,
-      },
+      model: 'claude-opus-5-5',
+      thinking: { type: 'adaptive' },
     });
 
     const response = await model.invoke(
@@ -2709,10 +2745,10 @@ describe('Opus 4.1', () => {
   });
 });
 
-describe('Sonnet 4.5', () => {
+describe('Sonnet 4.6', () => {
   test('works without passing any args', async () => {
     const model = new ChatAnthropic({
-      model: 'claude-sonnet-4-5-20250929',
+      model: 'claude-sonnet-4-6',
     });
 
     const response = await model.invoke(
@@ -2724,11 +2760,8 @@ describe('Sonnet 4.5', () => {
 
   test('works with streaming and thinking', async () => {
     const model = new ChatAnthropic({
-      model: 'claude-sonnet-4-5-20250929',
-      thinking: {
-        type: 'enabled',
-        budget_tokens: 1024,
-      },
+      model: 'claude-sonnet-4-6',
+      thinking: { type: 'adaptive' },
     });
 
     const response = await model.invoke(
@@ -2740,7 +2773,7 @@ describe('Sonnet 4.5', () => {
 
   test('works when passing topP arg', async () => {
     const model = new ChatAnthropic({
-      model: 'claude-sonnet-4-5-20250929',
+      model: 'claude-sonnet-4-6',
       topP: 0.99,
     });
 
@@ -2769,7 +2802,7 @@ describe('Opus 4.5', () => {
 test("won't modify structured output content if outputVersion is set", async () => {
   const schema = z.object({ name: z.string() });
   const model = new ChatAnthropic({
-    model: 'claude-opus-4-1',
+    model: modelName,
     outputVersion: 'v1',
   });
 
@@ -2783,7 +2816,7 @@ test("won't modify structured output content if outputVersion is set", async () 
 describe('will work with native structured output', () => {
   const schema = z.object({ name: z.string() });
 
-  test.each(['claude-opus-4-1', 'claude-sonnet-4-5-20250929'])(
+  test.each(['claude-opus-5-5', 'claude-sonnet-5-5'])(
     'works with %s',
     async (structuredOutputModelName) => {
       const model = new ChatAnthropic({
@@ -3443,7 +3476,7 @@ describe('Tool input survives message conversion', () => {
       }),
     };
     const model = new ChatAnthropic({
-      model: 'claude-sonnet-4-5-20250929',
+      model: 'claude-sonnet-4-6',
       temperature: 0,
     }).bindTools([jokeTool]);
 

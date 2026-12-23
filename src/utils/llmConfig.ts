@@ -125,7 +125,7 @@ export const llmConfigs: Record<string, t.BuiltInLLMConfig | undefined> = {
   },
   [Providers.ANTHROPIC]: {
     provider: Providers.ANTHROPIC,
-    model: 'claude-sonnet-4-5',
+    model: 'claude-sonnet-5-5',
     streaming: true,
     streamUsage: true,
   },

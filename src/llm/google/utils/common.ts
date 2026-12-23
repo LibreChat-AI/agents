@@ -606,9 +606,18 @@ export function convertMessageContentToParts(
   if (replayParts != null) return replayParts as Part[];
 
   let functionCalls: GoogleFunctionCallPart[] = [];
-  const storedSignatures = message.additional_kwargs[_FUNCTION_CALL_THOUGHT_SIGNATURES_MAP_KEY] as Record<string, string> | undefined;
-  let functionThoughtSignatures = storedSignatures != null && Object.keys(storedSignatures).length > 0 ? storedSignatures : undefined;
-  if (Object.hasOwn(message.additional_kwargs, GEMINI_PARTS) && message.additional_kwargs[GEMINI_REPLAY_UNSUPPORTED] !== true) functionThoughtSignatures = {};
+  const storedSignatures = message.additional_kwargs[
+    _FUNCTION_CALL_THOUGHT_SIGNATURES_MAP_KEY
+  ] as Record<string, string> | undefined;
+  let functionThoughtSignatures =
+    storedSignatures != null && Object.keys(storedSignatures).length > 0
+      ? storedSignatures
+      : undefined;
+  if (
+    Object.hasOwn(message.additional_kwargs, GEMINI_PARTS) &&
+    message.additional_kwargs[GEMINI_REPLAY_UNSUPPORTED] !== true
+  )
+    functionThoughtSignatures = {};
 
   if (isAIMessage(message) && (message.tool_calls?.length ?? 0) > 0) {
     functionCalls = (message.tool_calls ?? []).map((tc) => {
@@ -756,14 +765,22 @@ const GEMINI_FLASH_VERSION_PATTERN = /^gemini-(\d+)(?:\.(\d+))?-flash(?:$|-)/;
  * Models that reject prefill outside the Flash version cutoff
  * ({@link NO_PREFILL_FLASH_MIN_VERSION}). Gemini 3.5 Flash-Lite enforces the
  * restriction while its sibling Gemini 3.5 Flash still accepts a trailing model
- * turn, so the 3.5 generation cannot be expressed as a version cutoff. Gemini 4
- * Argon is not a Flash model; its histories cannot end in a `model` turn.
+ * turn, so the 3.5 generation cannot be expressed as a version cutoff. The
+ * Gemini 4 models listed here are not Flash models; Google's guide for each one
+ * says a history cannot end with a `model` turn. They are enumerated rather
+ * than matched as a `gemini-4-` family so a later model keeps its prefill until
+ * Google documents the restriction for it.
  * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-argon
+ * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-carbon
+ * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-hydrogen
+ * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-neon
  */
 const NO_PREFILL_GEMINI_MODELS = [
   'gemini-3.5-flash-lite',
   'gemini-4-argon',
+  'gemini-4-carbon',
   'gemini-4-hydrogen',
+  'gemini-4-neon',
 ] as const;
 
 export function rejectsModelTurnPrefill(model?: string): boolean {
@@ -792,8 +809,8 @@ export function rejectsModelTurnPrefill(model?: string): boolean {
 /**
  * Drops trailing `model`-role turns for models that reject prefill (see
  * {@link rejectsModelTurnPrefill}). Such a turn is only produced by prefill
- * flows (e.g. editing an assistant reply and resubmitting); these models return
- * HTTP 400 for it, so we drop it and let the model generate fresh from the
+ * flows (e.g. editing an assistant reply and resubmitting); these models do not
+ * support it, so we drop it and let the model generate fresh from the
  * preceding user turn. No-op for every other model, preserving working prefill.
  */
 export function dropUnsupportedModelTurnPrefill<T extends { role: string }>(
@@ -985,7 +1002,11 @@ export function convertResponseContentToChatGenerationChunk(
     }),
     generationInfo,
   });
-  captureGeminiReplayParts(chunk.message, candidateContent?.parts ?? [], extra.model);
+  captureGeminiReplayParts(
+    chunk.message,
+    candidateContent?.parts ?? [],
+    extra.model
+  );
   return chunk;
 }
 
@@ -1128,7 +1149,11 @@ export function mapGenerateContentResultToChatResult(
     }),
     generationInfo,
   };
-  captureGeminiReplayParts(generation.message, candidateContent?.parts ?? [], extra?.model);
+  captureGeminiReplayParts(
+    generation.message,
+    candidateContent?.parts ?? [],
+    extra?.model
+  );
   return {
     generations: [generation],
     llmOutput: {

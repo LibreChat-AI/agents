@@ -7,9 +7,12 @@ import {
 } from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { ChatModel } from '@/types';
+import {
+  OutputTruncationError,
+  SchemaEnforcementError,
+} from '@/llm/truncation';
 import { InvalidModelToolCallError } from '@/graphs/acceptedModelResponse';
 import { StreamLimitExceededError } from '@/llm/streamLimits';
-import { OutputTruncationError } from '@/llm/truncation';
 import { attemptInvoke } from '@/llm/invoke';
 import { Providers } from '@/common';
 
@@ -65,6 +68,41 @@ describe.each(['stream', 'invoke'] as const)(
       expect(onModelComplete).toHaveBeenCalledTimes(1);
       expect(executeTool).not.toHaveBeenCalled();
     });
+
+    it.each([
+      [
+        'an earlier complete tool call',
+        [{ id: 'call-1', name: 'write_file', args: { path: 'out' } }],
+      ],
+      ['no tool call', []],
+    ])(
+      'rejects a response that failed its schema with %s',
+      async (_, tool_calls) => {
+        const stop_reason = 'schema_enforcement_failed';
+        const response = new Message({
+          content: '',
+          tool_calls,
+          ...(mode === 'stream'
+            ? { additional_kwargs: { stop_reason } }
+            : { response_metadata: { stop_reason } }),
+          usage_metadata: usage,
+        });
+        const onModelComplete = jest.fn();
+        const executeTool = jest.fn();
+
+        await expect(
+          attemptInvoke({
+            model: modelReturning(mode, response),
+            messages: [new HumanMessage('write a file')],
+            provider: Providers.ANTHROPIC,
+            onChunk: () => {},
+            onModelComplete,
+          }).then(executeTool)
+        ).rejects.toBeInstanceOf(SchemaEnforcementError);
+        expect(onModelComplete).toHaveBeenCalledTimes(1);
+        expect(executeTool).not.toHaveBeenCalled();
+      }
+    );
 
     it('observes a normal completion once before tool-call cleanup without emitting events', async () => {
       const response = new Message({

@@ -188,6 +188,8 @@ async function createSummarizationRun(opts: {
   tools?: t.GraphTools;
   indexTokenCountMap?: Record<string, number>;
   llmConfigOverride?: Record<string, unknown>;
+  summarizationParameters?: t.SummarizationConfig['parameters'];
+  initialSummary?: t.AgentInputs['initialSummary'];
   maxSummaryTokens?: number;
   summaryPrompt?: string;
   summaryReserveRatio?: number;
@@ -204,12 +206,14 @@ async function createSummarizationRun(opts: {
       type: 'standard',
       llmConfig,
       tools: opts.tools ?? [new Calculator()],
+      initialSummary: opts.initialSummary,
       instructions: opts.instructions,
       maxContextTokens: opts.maxContextTokens,
       summarizationEnabled: true,
       summarizationConfig: {
         provider: opts.summarizationProvider,
         model: opts.summarizationModel,
+        parameters: opts.summarizationParameters,
         maxSummaryTokens: opts.maxSummaryTokens,
         prompt: opts.summaryPrompt,
         updatePrompt: opts.summaryPrompt,
@@ -818,125 +822,94 @@ const hasAnthropic = hasEnv('ANTHROPIC_API_KEY');
 
   test('post-summary continuation over multiple turns preserves context', async () => {
     const spies = createSpies();
-    let collectedUsage: UsageMetadata[] = [];
-    const conversationHistory: BaseMessage[] = [];
-    let latestContentParts: t.MessageContentComplex[] = [];
     const tokenCounter = await createTokenCounter();
-
-    const createRun = async (maxTokens = 4000): Promise<Run<t.IState>> => {
-      collectedUsage = [];
-      const { contentParts, aggregateContent } = createContentAggregator();
-      latestContentParts = contentParts as t.MessageContentComplex[];
-      const indexTokenCountMap = buildIndexTokenCountMap(
-        conversationHistory,
-        tokenCounter
-      );
-      return createSummarizationRun({
+    const createRun = async (
+      messages: BaseMessage[],
+      maxContextTokens: number,
+      initialSummary?: t.AgentInputs['initialSummary']
+    ): Promise<Run<t.IState>> =>
+      createSummarizationRun({
         agentProvider,
         summarizationProvider: Providers.ANTHROPIC,
         summarizationModel: 'claude-haiku-4-5',
-        maxContextTokens: maxTokens,
-        instructions: MATH_TUTOR_INSTRUCTIONS,
-        collectedUsage,
-        aggregateContent,
+        maxContextTokens,
+        instructions:
+          'You are a concise assistant. Reply in one short sentence.',
+        collectedUsage: [],
+        aggregateContent: createContentAggregator().aggregateContent,
         spies,
         tokenCounter,
-        indexTokenCountMap,
+        tools: [],
+        indexTokenCountMap: buildIndexTokenCountMap(messages, tokenCounter),
+        llmConfigOverride: { maxTokens: 2048, outputConfig: { effort: 'low' } },
+        summarizationParameters: { outputConfig: undefined },
+        maxSummaryTokens: 300,
+        summaryReserveRatio: 0.2,
+        initialSummary,
       });
+
+    const history = createSeededTokenAuditHistory();
+    await runTurn(
+      { run: await createRun(history, 1200), conversationHistory: history },
+      'Acknowledge the accounting notes in one short sentence.',
+      streamConfig
+    );
+    const { completePayload } = assertSummarizationEvents(spies);
+    const initialSummary = {
+      text: getSummaryText(completePayload.summary),
+      tokenCount: completePayload.summary?.tokenCount ?? 0,
     };
+    expect(initialSummary.tokenCount).toBeGreaterThan(10);
+    expect(initialSummary.tokenCount).toBeLessThan(1200);
 
-    // Build up conversation — generous budget so messages accumulate
-    let run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'What is 42 * 58? Calculator please.',
-      streamConfig
-    );
-
-    run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'Now compute 2436 + 1337. Calculator.',
-      streamConfig
-    );
-
-    run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'What is 3773 * 11? Calculator.',
-      streamConfig
-    );
-
-    run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'Calculate 41503 - 12345 and then 29158 / 4. Show both with calculator.',
-      streamConfig
-    );
-
-    run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'What is 100 * 200? Calculator.',
-      streamConfig
-    );
-
-    // Progressively squeeze to force summarization
-    for (const squeeze of [3500, 3200, 3100, 3000, 2800, 2500, 2000]) {
-      if (spies.onSummarizeStartSpy.mock.calls.length > 0) {
-        break;
-      }
-      run = await createRun(squeeze);
-      await runTurn(
-        { run, conversationHistory },
-        `What is ${squeeze} * 2? Calculator.`,
-        streamConfig
+    // Rebuild from the checkpoint and subsequent turns, not the old transcript.
+    const conversationHistory: BaseMessage[] = [];
+    const followUps = [
+      'What was the purpose of the accounting notes?',
+      'What identifiers do the notes preserve?',
+    ];
+    for (const [index, prompt] of followUps.entries()) {
+      const modelInputs: BaseMessage[][] = [];
+      const result = await runTurn(
+        {
+          run: await createRun(conversationHistory, 4000, initialSummary),
+          conversationHistory,
+        },
+        prompt,
+        {
+          ...streamConfig,
+          callbacks: [
+            {
+              handleChatModelStart: (
+                _model: unknown,
+                messages: BaseMessage[][]
+              ): void => {
+                modelInputs.push(...messages);
+              },
+            },
+          ],
+        }
+      );
+      const modelMessages = modelInputs.at(-1) ?? [];
+      const system = modelMessages.find(
+        (message) => message instanceof SystemMessage
+      );
+      expect(system?.content).toEqual(
+        expect.stringContaining(initialSummary.text)
+      );
+      const userMessages = modelMessages
+        .filter((message) => message instanceof HumanMessage)
+        .map((message) => message.content);
+      expect(userMessages).toEqual(followUps.slice(0, index + 1));
+      expect(result).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: ContentTypes.TEXT,
+            text: expect.stringMatching(/\S/),
+          }),
+        ])
       );
     }
-
-    console.log(
-      `  Pre-continuation: ${spies.onSummarizeCompleteSpy.mock.calls.length} summaries`
-    );
-    expect(spies.onSummarizeCompleteSpy).toHaveBeenCalled();
-    const completeSummary = (
-      spies.onSummarizeCompleteSpy.mock.calls[0][0] as t.SummarizeCompleteEvent
-    ).summary!;
-    const summaryText = getSummaryText(completeSummary);
-
-    // Token accounting: summary tokenCount bounds
-    expect(completeSummary.tokenCount ?? 0).toBeGreaterThan(10);
-    expect(completeSummary.tokenCount ?? 0).toBeLessThan(1200);
-
-    // Continue for 2 more turns AFTER summarization — model should remain coherent
-    run = await createRun(4000);
-    const postSumTurn1 = await runTurn(
-      { run, conversationHistory },
-      'What were all the numbers we computed so far? List them.',
-      streamConfig
-    );
-    expect(postSumTurn1).toBeDefined();
-    logTurn('Post-sum T1', conversationHistory);
-
-    run = await createRun(4000);
-    const postSumTurn2 = await runTurn(
-      { run, conversationHistory },
-      'Now compute the sum of 2436, 3773, and 41503 using the calculator.',
-      streamConfig
-    );
-    expect(postSumTurn2).toBeDefined();
-    logTurn('Post-sum T2', conversationHistory);
-
-    const hasPostSumCalculator = latestContentParts.some(
-      (p) =>
-        p.type === ContentTypes.TOOL_CALL &&
-        (p as t.ToolCallContent).tool_call?.name === 'calculator'
-    );
-    expect(hasPostSumCalculator).toBe(true);
-
-    // Model should still reference prior context from the summary
-    expect(spies.onMessageDeltaSpy).toHaveBeenCalled();
-    console.log(`  Summary text: "${summaryText.substring(0, 200)}…"`);
-    console.log(`  Final message count: ${conversationHistory.length}`);
   }, 180_000);
 
   test('cross-provider summarization: Anthropic agent with OpenAI summarizer', async () => {
@@ -1105,11 +1078,12 @@ const hasAnthropic = hasEnv('ANTHROPIC_API_KEY');
         summaryReserveRatio: 0.2,
         maxSummaryTokens: 2048,
         llmConfigOverride: {
-          model: 'claude-sonnet-4-5',
-          thinking: {
-            type: 'enabled',
-            budget_tokens: 1024,
-          },
+          thinking: { type: 'adaptive', display: 'summarized' },
+          outputConfig: { effort: 'low' },
+        },
+        summarizationParameters: {
+          thinking: undefined,
+          outputConfig: undefined,
         },
       });
       return { run, contentParts };
@@ -2725,63 +2699,66 @@ const hasAnyApiKey = hasAnyEnv(['ANTHROPIC_API_KEY', 'OPENAI_API_KEY']);
   const INSTRUCTIONS =
     'You are a math tutor. Use the calculator tool for ALL computations. Be concise.';
 
-  test('token count map is accurate after summarization cycle', async () => {
+  test('seeded summarization reports the retained carrier token count', async () => {
     const spies = createSpies();
-    let collectedUsage: UsageMetadata[] = [];
+    const collectedUsage: UsageMetadata[] = [];
     const conversationHistory = createSeededTokenAuditHistory();
     const tokenCounter = await createTokenCounter();
-
-    const createRun = async (maxTokens = 1200): Promise<Run<t.IState>> => {
-      collectedUsage = [];
-      const { aggregateContent } = createContentAggregator();
-      const indexTokenCountMap = buildIndexTokenCountMap(
-        conversationHistory,
-        tokenCounter
-      );
-      return createSummarizationRun({
-        agentProvider,
-        summarizationProvider,
-        summarizationModel,
-        maxContextTokens: maxTokens,
-        instructions:
-          'You are a concise assistant. Preserve checkpoint context and answer in one short sentence.',
-        collectedUsage,
-        aggregateContent,
-        spies,
-        tokenCounter,
-        indexTokenCountMap,
-        summaryPrompt: 'Write a concise checkpoint preserving the goal, verified calculations, tool results, exact identifiers, and next actions. Do not call tools, perform calculations, or continue the task. Summarize the existing transcript only.',
-        summaryReserveRatio: 0.2,
-        maxSummaryTokens: 300,
-        tools: [],
-        llmConfigOverride: {
-          maxTokens: 128,
-        },
-      });
-    };
-
-    const originalMap = buildIndexTokenCountMap(
+    const { aggregateContent } = createContentAggregator();
+    const indexTokenCountMap = buildIndexTokenCountMap(
       conversationHistory,
       tokenCounter
     );
-    const originalTokenTotal = sumTokenCountMap(originalMap);
-    expect(originalTokenTotal).toBeGreaterThan(1200);
+    const maxContextTokens = 1200;
+    const originalTokenTotal = sumTokenCountMap(indexTokenCountMap);
+    expect(originalTokenTotal).toBeGreaterThan(maxContextTokens);
 
-    const run = await createRun();
+    const run = await createSummarizationRun({
+      agentProvider,
+      summarizationProvider,
+      summarizationModel,
+      maxContextTokens,
+      instructions:
+        'You are a concise assistant. Preserve checkpoint context and answer in one short sentence.',
+      collectedUsage,
+      aggregateContent,
+      spies,
+      tokenCounter,
+      indexTokenCountMap,
+      summaryPrompt:
+        'Write a concise checkpoint preserving the goal, verified calculations, tool results, exact identifiers, and next actions. Do not call tools, perform calculations, or continue the task. Summarize the existing transcript only.',
+      summaryReserveRatio: 0.2,
+      maxSummaryTokens: 300,
+      tools: [],
+      llmConfigOverride:
+        agentProvider === Providers.ANTHROPIC
+          ? { maxTokens: 2048, outputConfig: { effort: 'low' } }
+          : { maxTokens: 128 },
+      summarizationParameters:
+        agentProvider === Providers.ANTHROPIC
+          ? { outputConfig: undefined }
+          : undefined,
+    });
     await runTurn(
       { run, conversationHistory },
       'Acknowledge the preserved token audit context in one short sentence.',
       streamConfig
     );
 
-    expect(spies.onSummarizeCompleteSpy).toHaveBeenCalled();
-
-    const completePayload = spies.onSummarizeCompleteSpy.mock
-      .calls[0][0] as t.SummarizeCompleteEvent;
+    const { completePayload } = assertSummarizationEvents(spies);
     const summaryTokenCount = completePayload.summary!.tokenCount ?? 0;
     expect(summaryTokenCount).toBeGreaterThan(10);
     expect(summaryTokenCount).toBeLessThan(1500);
     expect(summaryTokenCount).toBeLessThan(originalTokenTotal);
+
+    const receiverCounter =
+      agentProvider === Providers.ANTHROPIC
+        ? await createTokenCounter('claude')
+        : tokenCounter;
+    const carrier = new HumanMessage(
+      buildSummaryCarrierText(getSummaryText(completePayload.summary))
+    );
+    expect(summaryTokenCount).toBe(receiverCounter(carrier));
 
     const validUsage = collectedUsage.filter(
       (u: Partial<UsageMetadata>) =>
@@ -2793,112 +2770,6 @@ const hasAnyApiKey = hasAnyEnv(['ANTHROPIC_API_KEY', 'OPENAI_API_KEY']);
       `  Token audit: summary=${summaryTokenCount} tokens, ` +
         `preTotal=${originalTokenTotal}, usageEntries=${validUsage.length}`
     );
-  }, 180_000);
-
-  test('summary tokenCount matches local token counter', async () => {
-    const spies = createSpies();
-    let collectedUsage: UsageMetadata[] = [];
-    const conversationHistory: BaseMessage[] = [];
-    const tokenCounter = await createTokenCounter();
-
-    const createRun = async (maxTokens = 4000): Promise<Run<t.IState>> => {
-      collectedUsage = [];
-      const { aggregateContent } = createContentAggregator();
-      const indexTokenCountMap = buildIndexTokenCountMap(
-        conversationHistory,
-        tokenCounter
-      );
-      return createSummarizationRun({
-        agentProvider,
-        summarizationProvider,
-        summarizationModel,
-        maxContextTokens: maxTokens,
-        instructions: INSTRUCTIONS,
-        collectedUsage,
-        aggregateContent,
-        spies,
-        tokenCounter,
-        indexTokenCountMap,
-      });
-    };
-
-    // Accumulate history at generous limits (6 turns)
-    let run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'What is 100 * 200? Calculator.',
-      streamConfig
-    );
-
-    run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'Now compute 20000 + 5000. Calculator.',
-      streamConfig
-    );
-
-    run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'What is 25000 / 5? Calculator. Remind me of prior results.',
-      streamConfig
-    );
-
-    run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'Compute 2^16 with calculator.',
-      streamConfig
-    );
-
-    run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'What is 65536 + 5000? Calculator.',
-      streamConfig
-    );
-
-    run = await createRun();
-    await runTurn(
-      { run, conversationHistory },
-      'Calculate 70536 / 7. Calculator.',
-      streamConfig
-    );
-
-    // Squeeze progressively to force summarization
-    for (const squeeze of [3500, 3200, 3100, 3000, 2800, 2500, 2000]) {
-      if (spies.onSummarizeStartSpy.mock.calls.length > 0) {
-        break;
-      }
-      run = await createRun(squeeze);
-      await runTurn(
-        { run, conversationHistory },
-        `What is ${squeeze} - 1000? Calculator.`,
-        streamConfig
-      );
-    }
-
-    expect(spies.onSummarizeCompleteSpy).toHaveBeenCalled();
-
-    const completePayload = spies.onSummarizeCompleteSpy.mock
-      .calls[0][0] as t.SummarizeCompleteEvent;
-    const summaryText = getSummaryText(completePayload.summary);
-    const reportedTokenCount = completePayload.summary!.tokenCount ?? 0;
-
-    const localTokenCount = tokenCounter(
-      new HumanMessage(buildSummaryCarrierText(summaryText))
-    );
-
-    console.log(
-      `  Token match: reported=${reportedTokenCount}, local=${localTokenCount}`
-    );
-
-    // Token counts may differ slightly due to encoding differences
-    // (claude vs o200k_base) and the 1.1× Claude correction factor.
-    // Allow up to 25% variance.
-    const variance =
-      Math.abs(reportedTokenCount - localTokenCount) / localTokenCount;
-    expect(variance).toBeLessThan(0.25);
   }, 180_000);
 
   test('collectedUsage input_tokens decreases after summarization', async () => {

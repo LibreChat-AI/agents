@@ -84,6 +84,22 @@ export function getProviderStopReasons(
 }
 
 /**
+ * Whether Anthropic paused the turn (`stop_reason: 'pause_turn'`). Anthropic
+ * returns this when a long-running server tool loop hit its iteration limit;
+ * the caller is expected to send the response back unchanged so the turn
+ * continues. Reads the same invoke (`response_metadata`) and stream
+ * (`additional_kwargs`) fields as {@link getProviderStopReasons}.
+ */
+export function isPauseTurn(
+  message:
+    | Pick<BaseMessage, 'response_metadata' | 'additional_kwargs'>
+    | undefined
+    | null
+): boolean {
+  return getProviderStopReasons(message).includes('pause_turn');
+}
+
+/**
  * Reads the truncation stop reason off a message, covering every provider
  * shape we stream:
  * - `response_metadata.stopReason` (Bedrock Converse, non-streaming)
@@ -166,6 +182,32 @@ function collectToolCallNames(message: AIMessageChunk | BaseMessage): string[] {
     .map((tc) => tc.name)
     .filter((name): name is string => typeof name === 'string' && name !== '');
   return [...new Set(names)];
+}
+
+/** Raised when Claude could not match a strict tool or output schema. */
+export class SchemaEnforcementError extends Error {
+  constructor() {
+    super(
+      'The model could not produce output that matches the required schema, so its response was discarded. Try again, or simplify the strict schema.'
+    );
+    this.name = 'SchemaEnforcementError';
+  }
+}
+
+/**
+ * Throws {@link SchemaEnforcementError} for `schema_enforcement_failed`. The
+ * whole response is discarded: complete tool calls before the failed one can
+ * still be on it and must not run.
+ */
+export function assertSchemaEnforced(
+  message:
+    | Pick<BaseMessage, 'response_metadata' | 'additional_kwargs'>
+    | undefined
+    | null
+): void {
+  if (getProviderStopReasons(message).includes('schema_enforcement_failed')) {
+    throw new SchemaEnforcementError();
+  }
 }
 
 /**

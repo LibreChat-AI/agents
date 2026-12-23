@@ -586,7 +586,8 @@ export function createBashProgrammaticToolCallingTool(
             await executeTools(
               response.tool_calls ?? [],
               effectiveToolMap,
-              Constants.BASH_PROGRAMMATIC_TOOL_CALLING
+              Constants.BASH_PROGRAMMATIC_TOOL_CALLING,
+              toolCall.hookContext
             )
           );
 

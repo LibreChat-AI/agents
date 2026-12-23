@@ -1,3 +1,4 @@
+import type { ToolErrorKind } from '@/types/tools';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { truncateToolResultContent } from '@/utils/truncation';
 import { StreamLimitExceededError } from '@/llm/streamLimits';
@@ -35,14 +36,33 @@ function isStoppedRunToolError(
   );
 }
 
+/** The `errorKind` a thrown tool error declares, so direct tools can classify their failures too. */
+export function getToolErrorKind(error: unknown): ToolErrorKind | undefined {
+  return error instanceof Error &&
+    'errorKind' in error &&
+    error.errorKind === 'environment'
+    ? 'environment'
+    : undefined;
+}
+
+/**
+ * The model-visible text of a failed tool call. An `environment` failure (capacity, quarantine,
+ * an interrupted or expired run) is not the call's fault, so it is not followed by the
+ * instruction to fix mistakes; the message itself says what to do next.
+ */
 export function formatToolErrorContent(
   message: string | undefined,
   maxChars: number,
   signal?: AbortSignal,
-  error?: Error
+  error?: Error,
+  kind?: ToolErrorKind
 ): string {
-  const content = isStoppedRunToolError(message, signal, error)
-    ? STOPPED_RUN_TOOL_ERROR
-    : `Error: ${message ?? 'Unknown error'}\n Please fix your mistakes.`;
-  return truncateToolResultContent(content, maxChars);
+  if (isStoppedRunToolError(message, signal, error)) {
+    return truncateToolResultContent(STOPPED_RUN_TOOL_ERROR, maxChars);
+  }
+  const content = `Error: ${message ?? 'Unknown error'}`;
+  return truncateToolResultContent(
+    kind === 'environment' ? content : `${content}\n Please fix your mistakes.`,
+    maxChars
+  );
 }
