@@ -1030,6 +1030,7 @@ it('preserves official OpenAI tool-delta adapter controls alongside protected pr
     streamUsage: false,
     _lc_stream_delay: 0,
     configuration: {
+      baseURL: 'https://api.openai.com/v1',
       apiKey: 'synthetic-test-key',
       fetch: async () =>
         new Response(
@@ -2405,12 +2406,14 @@ it('keeps a real Bedrock ignoring producer charged after cancellation with smoot
       rawSettled = true;
     }
   })();
-  const send = jest.spyOn(model.client, 'send').mockImplementation(
-    async (): Promise<ConverseStreamCommandOutput> => ({
-      $metadata: {},
-      stream: rawStream,
-    })
-  );
+  const send = jest
+    .spyOn(model.client, 'send')
+    .mockImplementation(
+      async (): Promise<ConverseStreamCommandOutput> => ({
+        $metadata: {},
+        stream: rawStream,
+      })
+    );
   const protection = policy({
     timeoutMs: 50,
     maxAttemptBytes: 1024,
