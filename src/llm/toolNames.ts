@@ -404,14 +404,13 @@ class StreamNames {
     if (earlier == null) return call;
     const before = getCallBody(earlier);
     const body = getCallBody(call);
+    const joined = `${before.name ?? ''}${body.name ?? ''}`;
     /** Some providers repeat the whole name on every chunk instead. */
     const isRepeated =
-      typeof body.name === 'string' &&
       body.name === before.name &&
-      this.names.isKnown(body.name);
-    const name = isRepeated
-      ? body.name
-      : `${before.name ?? ''}${body.name ?? ''}`;
+      !this.names.isKnown(joined) &&
+      !this.names.isPartial(joined);
+    const name = isRepeated ? before.name : joined;
     const whole = mergeCall(earlier, call);
     if (!isRecord(whole.function)) return { ...whole, name };
     return { ...whole, function: { ...mergeCall(before, body), name } };

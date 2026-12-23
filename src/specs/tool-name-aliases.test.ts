@@ -372,7 +372,7 @@ describe('toolNameAliases', () => {
     {
       title: 'joins a short name split into two equal parts',
       deltas: [part(0, 'call_1', 'go', ''), part(0, undefined, 'go', '{}')],
-      names: [NAME],
+      names: [SEARCH],
     },
     {
       title: 'keeps calls apart that share an index',
@@ -394,7 +394,8 @@ describe('toolNameAliases', () => {
       })),
       toolNameAliases: new Map([
         [ALIAS, NAME],
-        ['gogo', NAME],
+        ['go', NAME],
+        ['gogo', SEARCH],
       ]),
     });
 
