@@ -211,6 +211,10 @@ describe('toolNameAliases', () => {
       },
     },
     {
+      title: 'the host lists only one of the two servers that have it',
+      agent: { toolDefinitions: [define(NAME), define(OTHER)] },
+    },
+    {
       title: 'a real tool has that name',
       agent: { toolDefinitions: [define(NAME), define(ALIAS)] },
     },

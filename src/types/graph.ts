@@ -1190,8 +1190,9 @@ interface AgentInputFields {
    * for `search_mcp_docs`. The name is translated as the response arrives, so
    * hooks, approval, events, history, and execution only see the tool's own
    * name. Pass only unambiguous aliases: leave out one that fits two of the
-   * agent's tools. As a safeguard, an alias listed for two tools, equal to the
-   * name of a tool the agent has, or for a tool it does not have is ignored.
+   * agent's tools. As a safeguard, an alias is ignored when it is listed for
+   * two tools, fits the MCP tools of two servers, equals the name of a tool the
+   * agent has, or stands for a tool the agent does not have.
    * Unset leaves every name as the model wrote it.
    */
   toolNameAliases?: readonly ToolNameAlias[];

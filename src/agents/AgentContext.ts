@@ -3232,6 +3232,15 @@ export class AgentContext {
       aliases.set(alias, name);
     }
     const names = this.getUsedToolNames(this.toolDefinitions ?? []);
+    /** The host may list one tool of two servers, or a run may add the second. */
+    for (const name of names) {
+      let end = name.indexOf(Constants.MCP_DELIMITER);
+      while (end !== -1) {
+        const alias = name.slice(0, end);
+        if ((aliases.get(alias) ?? name) !== name) ambiguous.add(alias);
+        end = name.indexOf(Constants.MCP_DELIMITER, end + 1);
+      }
+    }
     for (const [alias, name] of aliases) {
       const isSafe =
         alias !== '' &&
