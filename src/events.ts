@@ -48,6 +48,15 @@ export function composeEventHandlers(
         composed[eventType] = handler;
         continue;
       }
+      // A stream dispatcher emits the graph's content deltas. Keep the first
+      // dispatcher (including wrapped ones), but still chain ordinary observers.
+      if (
+        eventType === GraphEvents.CHAT_MODEL_STREAM &&
+        dispatchesChatModelStream(previous) &&
+        dispatchesChatModelStream(handler)
+      ) {
+        continue;
+      }
       const wrapper: t.EventHandler = {
         handle: async (
           ...args: Parameters<t.EventHandler['handle']>
