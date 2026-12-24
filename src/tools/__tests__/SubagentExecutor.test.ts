@@ -23,6 +23,7 @@ import type {
   ToolExecuteBatchRequest,
   ToolExecuteResult,
 } from '@/types';
+import type { ProviderTextProtection } from '@/protection/providerText';
 import type { StandardGraph } from '@/graphs/Graph';
 import {
   SubagentExecutor,
@@ -32,6 +33,7 @@ import {
   resolveSubagentConfigs,
   buildChildInputs,
   summarizeEvent,
+  SubagentExecutionError,
 } from '../subagent';
 import { sanitizeForwardedSubagentUpdateData } from '../subagent/SubagentExecutor';
 import { SUBAGENT_PARENT_BATCH_CONFIG_KEY } from '../subagent/SubagentReplay';
@@ -2270,7 +2272,7 @@ describe('SubagentExecutor', () => {
     batchBreaker.abort();
     releaseChild();
     const result = await pending;
-    expect(result.content).toContain('Subagent error');
+    expect(result.content).toContain('Subagent stopped');
     expect(closeUnfinishedRunSteps).toHaveBeenCalledWith(
       'cancelled',
       expect.any(Number)
@@ -3053,6 +3055,17 @@ describe('SubagentExecutor', () => {
     ['a status kept on the response', { response: { status: 429 } }, busy],
     ['a wrapped oversized prompt', { cause: { status: 400 } }, refused],
     ['a failure with no status', {}, unavailable],
+    ['a status named in words', { status: 'busy', statusCode: 429 }, busy],
+    [
+      'a zero status over a refusal',
+      { status: 0, cause: { status: 400 } },
+      refused,
+    ],
+    [
+      'a number that is no status',
+      { status: 1, $metadata: { httpStatusCode: 413 } },
+      refused,
+    ],
   ])(
     'describes %s without repeating its error',
     async (_, details, message) => {
@@ -3070,6 +3083,7 @@ describe('SubagentExecutor', () => {
   it.each([
     new GraphRecursionError('Recursion limit of 3 reached'),
     new HandoffLimitError(3),
+    new Error('wrapper', { cause: new HandoffLimitError(3) }),
   ])('says that a child reached its step limit (%s)', async (limit) => {
     jest.spyOn(console, 'warn').mockImplementation(() => {});
 
@@ -3109,6 +3123,65 @@ describe('SubagentExecutor', () => {
     ).toEqual([true]);
   });
 
+  it('does not call a stopped child a failure', async () => {
+    const stop = new AbortController();
+    const events: SubagentUpdateEvent[] = [];
+    const registry = new HandlerRegistry();
+    registry.register(GraphEvents.ON_SUBAGENT_UPDATE, {
+      handle: (_event, data): void => {
+        events.push(data as SubagentUpdateEvent);
+      },
+    });
+    const executor = createExecutor({
+      parentSignal: stop.signal,
+      parentHandlerRegistry: registry,
+      createChildGraph: (): StandardGraph =>
+        ({
+          createWorkflow: () => ({
+            invoke: jest.fn(async () => {
+              stop.abort();
+              throw new Error('This operation was aborted');
+            }),
+          }),
+          clearHeavyState: jest.fn(),
+        }) as unknown as StandardGraph,
+    });
+
+    const { content } = await executor.execute({
+      description: 'Do something',
+      subagentType: 'researcher',
+      parentToolCallId: 'call_stopped',
+    });
+
+    const stopped = 'The subagent was stopped before it finished.';
+    expect(content).toBe(`Subagent stopped: ${stopped}`);
+    expect(events.find((event) => event.phase === 'error')).toMatchObject({
+      label: `Subagent "researcher" stopped: ${stopped}`,
+      data: { message: stopped },
+    });
+  });
+
+  it.each([
+    ['with', { providerTextProtection: {} as ProviderTextProtection }, false],
+    ['without', {}, true],
+  ])(
+    'logs a failure %s output protection, text included only without',
+    async (_, overrides, logsText) => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      warn.mockClear();
+
+      await executeFailing(
+        Object.assign(new Error('upstream detail text'), { status: 500 }),
+        overrides
+      );
+
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).toContain('"status":500');
+      expect(logged.includes('upstream detail text')).toBe(logsText);
+      warn.mockRestore();
+    }
+  );
+
   it('hands the host handler to nested and detached children', async () => {
     const onExecutionFailure = jest.fn<string, [unknown, unknown]>(
       () => 'Try the other agent.'
@@ -3116,6 +3189,18 @@ describe('SubagentExecutor', () => {
     const inputs: StandardGraphInput[] = [];
     const store = new InMemorySubagentTaskStore();
     const failing = makeThrowingGraphFactory(new Error('upstream detail text'));
+    const start = store.start.bind(store);
+    let rejected: unknown;
+    jest.spyOn(store, 'start').mockImplementation((request) =>
+      start({
+        ...request,
+        run: (...args) =>
+          request.run(...args).catch((error: unknown) => {
+            rejected = error;
+            throw error;
+          }),
+      })
+    );
     const executor = createExecutor({
       onExecutionFailure,
       taskConfig: { store, scopeId: 'owner:conversation' },
@@ -3142,6 +3227,8 @@ describe('SubagentExecutor', () => {
     expect(
       store.claim('owner:conversation', response.background_task_id)
     ).toMatchObject({ status: 'error', error: 'Try the other agent.' });
+    expect(rejected).toBeInstanceOf(SubagentExecutionError);
+    expect(rejected).toHaveProperty('message', 'Try the other agent.');
   });
 
   it('reads as the host says, for the result and the update alike', async () => {

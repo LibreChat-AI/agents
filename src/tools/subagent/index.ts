@@ -21,6 +21,7 @@ export { InMemorySubagentTaskStore } from './InMemorySubagentTaskStore';
 export type { InMemorySubagentTaskStoreOptions } from './InMemorySubagentTaskStore';
 export {
   SubagentResolutionError,
+  SubagentExecutionError,
   SubagentHostArgumentError,
   getSubagentResolutionFailureMessage,
   getSubagentHostArgumentFailureMessage,

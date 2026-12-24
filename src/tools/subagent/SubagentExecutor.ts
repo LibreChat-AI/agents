@@ -112,6 +112,14 @@ import type { RunBreakerScope } from '@/llm/streamLimits';
 import type { GraphFactory } from '@/graphs/graphFactory';
 import type { StandardGraph } from '@/graphs/Graph';
 import {
+  logSubagentResolutionFailure,
+  describeSubagentExecutionFailure,
+  SubagentResolutionError,
+  SubagentExecutionError,
+  getSubagentHostArgumentFailure,
+  getSubagentHostArgumentFailureMessage,
+} from './diagnostics';
+import {
   getSubagentApprovalExecutionScope,
   SubagentDefinitionBindingError,
   SubagentExecutionRegistry,
@@ -125,13 +133,6 @@ import {
   SUBAGENT_RESUME_ATTEMPT_CONFIG_KEY,
   SUBAGENT_RESUME_MANIFEST_CONFIG_KEY,
 } from './SubagentReplay';
-import {
-  logSubagentResolutionFailure,
-  describeSubagentExecutionFailure,
-  SubagentResolutionError,
-  getSubagentHostArgumentFailure,
-  getSubagentHostArgumentFailureMessage,
-} from './diagnostics';
 import {
   TOOL_REPLAY_CONFIGS_KEY,
   TOOL_PENDING_APPROVAL_KEY,
@@ -1662,7 +1663,7 @@ export class SubagentExecutor {
             result.resolutionFailure.hostArgument
           );
         }
-        throw new Error(result.error);
+        throw new SubagentExecutionError(result.error);
       }
       if (this.humanInTheLoop?.enabled === true) {
         const deniedTools = new Set<string>();
@@ -3704,8 +3705,10 @@ export class SubagentExecutor {
               childThreadId,
               taskId: params.taskRuntime?.taskId,
             },
-            this.onExecutionFailure
+            this.onExecutionFailure,
+            this.providerTextProtection != null
           );
+      const stopped = abortedBeforeError && !pausedInBackground;
       /**
        * `cancelled` vs `failed` mirrors `Run.resolveSweepStatus`: an aborted
        * child was stopped on purpose (caller abort, or a breaker trip from a
@@ -3728,7 +3731,7 @@ export class SubagentExecutor {
           parentToolCallId,
           executionContext: childExecutionContext,
           phase: 'error',
-          label: `Subagent "${subagentType}" errored: ${errorMessage}`,
+          label: `Subagent "${subagentType}" ${stopped ? 'stopped' : 'errored'}: ${errorMessage}`,
           data: { message: errorMessage },
         });
       }
@@ -3748,7 +3751,7 @@ export class SubagentExecutor {
         throw error;
       }
       return createSubagentFailure(
-        `Subagent error: ${errorMessage}`,
+        `Subagent ${stopped ? 'stopped' : 'error'}: ${errorMessage}`,
         errorMessage
       );
     }

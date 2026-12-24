@@ -176,6 +176,18 @@ export class SubagentResolutionError extends Error {
   }
 }
 
+/**
+ * A failed detached execution crossing the host boundary. Its message was written
+ * by this library or chosen by the host's failure handler, so a host may store it
+ * and show it.
+ */
+export class SubagentExecutionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SubagentExecutionError';
+  }
+}
+
 function describeSubagentError(error: unknown): SubagentErrorLabel {
   try {
     for (const [label, constructor] of SUBAGENT_ERROR_TYPES) {
@@ -246,10 +258,12 @@ const SUBAGENT_EXECUTION_MESSAGES = {
   step_limit: 'The subagent reached its step limit before it finished.',
   unavailable: 'The subagent could not complete the request.',
 } as const;
+/** A child stopped on purpose has not failed. */
+const SUBAGENT_STOPPED_MESSAGE = 'The subagent was stopped before it finished.';
 
 const MAX_LOGGED_ERROR_CHARS = 2000;
 /** Wrappers keep the request that failed on `cause`; deeper links say little. */
-const MAX_STATUS_CAUSE_DEPTH = 4;
+const MAX_FAILURE_CAUSE_DEPTH = 4;
 
 /** No received error text, writable error names, or stacks enter this payload. */
 export type SubagentExecutionDiagnostic = {
@@ -258,7 +272,9 @@ export type SubagentExecutionDiagnostic = {
   status?: number;
   /** Whether the child was stopped on purpose before the error arrived. */
   aborted: boolean;
-  message: (typeof SUBAGENT_EXECUTION_MESSAGES)[SubagentExecutionCause];
+  message:
+    | (typeof SUBAGENT_EXECUTION_MESSAGES)[SubagentExecutionCause]
+    | typeof SUBAGENT_STOPPED_MESSAGE;
 } & Partial<SubagentResolutionContext>;
 
 /**
@@ -279,35 +295,64 @@ type FailedRequest = {
   cause?: FailedRequest;
 };
 
-/** Providers keep the HTTP status in different places. */
-function getFailureStatus(error: unknown): number | undefined {
+/** The error and its causes, bounded. */
+function getFailureChain(error: unknown): FailedRequest[] {
+  const chain: FailedRequest[] = [];
   try {
     let failed = error as FailedRequest | null | undefined;
-    for (let depth = 0; depth < MAX_STATUS_CAUSE_DEPTH; depth++) {
+    while (failed != null && chain.length < MAX_FAILURE_CAUSE_DEPTH) {
+      chain.push(failed);
+      failed = failed.cause;
+    }
+  } catch {
+    // A cause that cannot be read ends the chain.
+  }
+  return chain;
+}
+
+function readStatus(value: unknown): number | undefined {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 100 &&
+    value <= 599
+    ? value
+    : undefined;
+}
+
+/** Providers keep the HTTP status in different places. */
+function getFailureStatus(chain: FailedRequest[]): number | undefined {
+  for (const failed of chain) {
+    try {
       const status =
-        failed?.status ??
-        failed?.statusCode ??
-        failed?.$metadata?.httpStatusCode ??
-        failed?.response?.status;
-      if (typeof status === 'number' && Number.isInteger(status)) {
+        readStatus(failed.status) ??
+        readStatus(failed.statusCode) ??
+        readStatus(failed.$metadata?.httpStatusCode) ??
+        readStatus(failed.response?.status);
+      if (status != null) {
         return status;
       }
-      failed = failed?.cause;
+    } catch {
+      // An unreadable link leaves the status to the next one.
     }
-    return undefined;
+  }
+  return undefined;
+}
+
+function isStepLimit(error: unknown): boolean {
+  try {
+    return (
+      error instanceof GraphRecursionError || error instanceof HandoffLimitError
+    );
   } catch {
-    return undefined;
+    return false;
   }
 }
 
 function getExecutionCause(
-  error: unknown,
+  chain: FailedRequest[],
   status: number | undefined
 ): SubagentExecutionCause {
-  if (
-    error instanceof GraphRecursionError ||
-    error instanceof HandoffLimitError
-  ) {
+  if (chain.some(isStepLimit)) {
     return 'step_limit';
   }
   if (status === 429) {
@@ -329,31 +374,38 @@ function getLoggedError(error: unknown): string {
 
 /**
  * How a failed execution reads wherever it is reported. A provider's text never
- * does unless the host chooses it: without a handler the error goes to the log.
+ * does unless the host chooses it: without a handler the error goes to the log,
+ * without its text while provider text is under protection.
  */
 export function describeSubagentExecutionFailure(
   subagentType: string,
   aborted: boolean,
   error: unknown,
   context?: SubagentResolutionContext,
-  onExecutionFailure?: SubagentExecutionFailureHandler
+  onExecutionFailure?: SubagentExecutionFailureHandler,
+  textProtected = false
 ): string {
-  const status = getFailureStatus(error);
-  const cause = getExecutionCause(error, status);
+  const chain = getFailureChain(error);
+  const status = getFailureStatus(chain);
+  const cause = getExecutionCause(chain, status);
   const detail: SubagentExecutionDiagnostic = {
     ...context,
     subagentType,
     cause,
     aborted,
     ...(status == null ? {} : { status }),
-    message: SUBAGENT_EXECUTION_MESSAGES[cause],
+    message: aborted
+      ? SUBAGENT_STOPPED_MESSAGE
+      : SUBAGENT_EXECUTION_MESSAGES[cause],
   };
   if (onExecutionFailure == null) {
     if (!aborted) {
       // eslint-disable-next-line no-console
       console.warn('[SubagentExecutor] Subagent execution failed', {
         ...detail,
-        error: getLoggedError(error),
+        ...(textProtected
+          ? { type: describeSubagentError(error) }
+          : { error: getLoggedError(error) }),
       });
     }
     return detail.message;
