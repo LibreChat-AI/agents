@@ -1,6 +1,21 @@
 import type { ChatGenerationChunk } from '@langchain/core/outputs';
 
 /**
+ * `response_metadata` key: digest of the model and endpoint that produced
+ * signed `additional_kwargs.tool_calls` on an OpenAI-compatible proxy.
+ */
+export const OPENAI_TOOL_CALL_SIGNATURE_ORIGIN_KEY =
+  '__openai_tool_call_signature_origin__';
+
+const TOOL_CALL_SIGNATURE_ORIGIN_PATTERN = /^[0-9a-f]{16}$/;
+
+export function isToolCallSignatureOrigin(value: unknown): value is string {
+  return (
+    typeof value === 'string' && TOOL_CALL_SIGNATURE_ORIGIN_PATTERN.test(value)
+  );
+}
+
+/**
  * `@langchain/openai` stamps these scalar fields together onto every chunk
  * whose `choice.finish_reason` is set. Providers that emit `finish_reason` on
  * more than one streamed chunk (e.g. OpenRouter) otherwise make core's
@@ -16,6 +31,7 @@ const REPEATED_SCALAR_METADATA_FIELDS = [
   'system_fingerprint',
   'provider',
   'usage',
+  OPENAI_TOOL_CALL_SIGNATURE_ORIGIN_KEY,
 ] as const;
 
 /** Per-completion-index set of scalar fields already emitted this stream. */
