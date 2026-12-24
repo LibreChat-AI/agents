@@ -32,6 +32,7 @@ import {
   isRefusedDispatchTarget,
   resolveToolDispatch,
 } from './toolDispatch';
+import { getQueryCoverage, selectFitting, tokenize } from './toolSearchFit';
 import { Constants } from '@/common';
 
 config();
@@ -52,6 +53,8 @@ const FIELDS_DESCRIPTION =
   'Which fields to search. Default: name and description';
 const MAX_RESULTS_DESCRIPTION = 'Maximum number of matching tools to return';
 const DEFAULT_MAX_RESULTS = 5;
+/** How many matches the remote script returns to choose from. */
+const MAX_REMOTE_CANDIDATES = 50;
 const MCP_SERVER_DESCRIPTION =
   'Filter to tools from specific MCP server(s). Can be a single server name or array of names. If provided without a query, lists all tools from those servers.';
 
@@ -485,50 +488,6 @@ function simplifyParametersForSearch(
 }
 
 /**
- * Splits one alphanumeric identifier segment on case boundaries without
- * emitting artificial one-character acronym fragments.
- */
-function splitCaseSegment(segment: string): string[] {
-  const splitTokens = segment
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
-
-  if (splitTokens.length < 2) return splitTokens;
-
-  const mergedTokens: string[] = [];
-  let prefix = '';
-  for (const token of splitTokens) {
-    if (token.length === 1) {
-      prefix += token;
-      continue;
-    }
-    mergedTokens.push(`${prefix}${token}`);
-    prefix = '';
-  }
-
-  if (prefix && mergedTokens.length > 0) {
-    mergedTokens[mergedTokens.length - 1] += prefix;
-  }
-  return mergedTokens.length > 0 ? mergedTokens : [prefix];
-}
-
-/**
- * Tokenizes a string into lowercase words for BM25.
- * Splits camelCase, underscores, and non-alphanumeric characters for consistent matching.
- * @param text - The text to tokenize
- * @returns Array of lowercase tokens
- */
-function tokenize(text: string): string[] {
-  return text
-    .split(/[^a-zA-Z0-9]+/)
-    .filter(Boolean)
-    .flatMap(splitCaseSegment);
-}
-
-/**
  * Creates a searchable document string from tool metadata.
  * @param tool - The tool metadata
  * @param fields - Which fields to include
@@ -603,21 +562,111 @@ function findMatchedField(
   return { field: 'unknown', snippet: fallbackSnippet };
 }
 
+/** How exactly the query names the tool: 4 in full, 3 and 2 but for the server or the spelling,
+ * 1 by the start of its name, 0 not at all. */
+function getIdentifierPriority(toolName: string, query: string): number {
+  const queryLower = query.toLowerCase().trim();
+  const queryIdentifier = tokenize(query).join('');
+  if (queryIdentifier === '') {
+    return 0;
+  }
+  const fullName = toolName.toLowerCase();
+  const baseName = getBaseToolName(toolName).toLowerCase();
+  if (fullName === queryLower) {
+    return 4;
+  }
+  if (baseName === queryLower) {
+    return 3;
+  }
+  const baseIdentifier = tokenize(baseName).join('');
+  if (
+    baseIdentifier === queryIdentifier ||
+    tokenize(fullName).join('') === queryIdentifier
+  ) {
+    return 2;
+  }
+  return baseIdentifier.startsWith(queryIdentifier) ? 1 : 0;
+}
+
+interface ReferenceSelection {
+  tools: t.ToolMetadata[];
+  query: string;
+  fields: string[];
+  maxResults: number;
+  minCoverage?: number;
+  /** The query is a regular expression that every match already satisfies. */
+  isPattern?: boolean;
+}
+
+/**
+ * Keeps the references that match well on their own and names the closest others when none does.
+ * @param response - All matches of a search, best first
+ */
+function selectReferences(
+  response: t.ToolSearchResponse,
+  {
+    tools,
+    query,
+    fields,
+    maxResults,
+    minCoverage,
+    isPattern = false,
+  }: ReferenceSelection
+): t.ToolSearchResponse {
+  const words = isPattern ? query.replace(/\\[a-z]/gi, ' ') : query;
+  const shares = getQueryCoverage(tools, words, fields);
+  const candidates = new Map(
+    tools.map(({ name }, i) => [
+      name,
+      {
+        name,
+        coverage: shares[i],
+        certain:
+          (fields.includes('name') && getIdentifierPriority(name, words) > 0) ||
+          /** Matched by syntax that the words of the pattern do not show. */
+          (isPattern && shares[i] === 0),
+      },
+    ])
+  );
+  const matches = response.tool_references.flatMap(({ tool_name }) => {
+    const candidate = candidates.get(tool_name);
+    candidates.delete(tool_name);
+    return candidate ?? [];
+  });
+  const { load, weak, related } = selectFitting(
+    matches,
+    Array.from(candidates.values()),
+    minCoverage
+  );
+  return {
+    ...response,
+    tool_references: response.tool_references
+      .filter(({ tool_name }) => load.has(tool_name))
+      .slice(0, maxResults),
+    ...(weak && { weak_match: true }),
+    ...(related.length > 0 && { possibly_related: related }),
+  };
+}
+
 /**
  * Performs BM25-based search for better relevance ranking.
  * Uses Okapi BM25 algorithm for term frequency and document length normalization.
  * If query is empty, returns all tools (up to maxResults) sorted alphabetically.
+ * Scores compare the matches of one search, so they cannot tell a good match from the best of bad
+ * ones: `selectFitting` decides what is returned as a reference.
  * @param tools - Array of tool metadata to search
  * @param query - The search query (empty returns all tools)
  * @param fields - Which fields to search
  * @param maxResults - Maximum results to return
+ * @param minCoverage - See `ToolSearchParams.minCoverage`
  * @returns Search response with matching tools ranked by BM25 score
  */
 function performLocalSearch(
   tools: t.ToolMetadata[],
   query: string,
   fields: string[],
-  maxResults: number
+  maxResults: number,
+  minCoverage?: number
 ): t.ToolSearchResponse {
   if (tools.length === 0) {
     return {
@@ -652,8 +701,6 @@ function performLocalSearch(
   const scores = BM25(documents, queryTokens, { k1: 1.5, b: 0.75 }) as number[];
 
   const maxScore = Math.max(...scores.filter((s) => s > 0), 1);
-  const queryLower = query.toLowerCase().trim();
-  const queryIdentifier = queryTokens.join('');
   const matchesIdentifiers = fields.includes('name');
 
   const results: Array<{
@@ -667,25 +714,10 @@ function performLocalSearch(
     let normalizedScore = hasSearchScore ? Math.min(score / maxScore, 1.0) : 0;
 
     if (matchesIdentifiers) {
-      const rawBaseName = getBaseToolName(tools[i].name).toLowerCase();
-      const rawFullName = tools[i].name.toLowerCase();
-      const baseIdentifier = tokenize(rawBaseName).join('');
-      const fullIdentifier = tokenize(rawFullName).join('');
-
-      if (rawFullName === queryLower) {
-        identifierPriority = 4;
+      identifierPriority = getIdentifierPriority(tools[i].name, query);
+      if (identifierPriority >= 2) {
         normalizedScore = 1.0;
-      } else if (rawBaseName === queryLower) {
-        identifierPriority = 3;
-        normalizedScore = 1.0;
-      } else if (
-        baseIdentifier === queryIdentifier ||
-        fullIdentifier === queryIdentifier
-      ) {
-        identifierPriority = 2;
-        normalizedScore = 1.0;
-      } else if (baseIdentifier.startsWith(queryIdentifier)) {
-        identifierPriority = 1;
+      } else if (identifierPriority === 1) {
         normalizedScore = Math.max(normalizedScore, 0.95);
       }
     }
@@ -709,13 +741,15 @@ function performLocalSearch(
       b.identifierPriority - a.identifierPriority ||
       b.result.match_score - a.result.match_score
   );
-  const topResults = results.slice(0, maxResults).map(({ result }) => result);
 
-  return {
-    tool_references: topResults,
-    total_tools_searched: tools.length,
-    pattern_used: query,
-  };
+  return selectReferences(
+    {
+      tool_references: results.map(({ result }) => result),
+      total_tools_searched: tools.length,
+      pattern_used: query,
+    },
+    { tools, query, fields, maxResults, minCoverage }
+  );
 }
 
 /**
@@ -833,6 +867,13 @@ const TOOL_SEARCH_NEXT_GUIDANCE =
 const TOOL_SEARCH_MIXED_GUIDANCE =
   'call these directly, except tools marked callable_from: code_execution, which only run from code execution; they stay loaded for the rest of the conversation';
 
+const TOOL_SEARCH_NOTHING_FITS =
+  'No tool fits this search, so none was loaded. The tool you need may not exist here.';
+const TOOL_SEARCH_WEAK_MATCH =
+  'Only a weak match: check that this tool does what you need. The tool you need may not exist here.';
+const TOOL_SEARCH_POSSIBLY_RELATED =
+  'The closest others, not loaded by this search. To load one, search for its exact name.';
+
 type ToolSearchRef = t.ToolSearchResponse['tool_references'][number];
 
 /**
@@ -896,8 +937,13 @@ function formatSearchResults(
   codeOnlyTools?: ReadonlySet<string>,
   dispatch?: SearchDispatch
 ): string {
-  const { tool_references, total_tools_searched, pattern_used } =
-    searchResponse;
+  const {
+    tool_references,
+    weak_match: isWeakMatch = false,
+    possibly_related: possiblyRelated = [],
+    total_tools_searched,
+    pattern_used,
+  } = searchResponse;
   /** The dispatcher resolves exact registry names only. */
   const useFullName = nameFormat === 'full' || dispatch != null;
   const isCodeOnly = (name: string): boolean =>
@@ -942,8 +988,20 @@ function formatSearchResults(
 
   const output = {
     found: tool_references.length,
+    ...(tool_references.length === 0 && { result: TOOL_SEARCH_NOTHING_FITS }),
+    ...(tool_references.length > 0 &&
+      isWeakMatch && { result: TOOL_SEARCH_WEAK_MATCH }),
     ...(tool_references.length > 0 && !dispatched ? { next } : {}),
     tools,
+    /** Hosts load what `tools` names, so these stay out of it. */
+    ...(possiblyRelated.length > 0 && {
+      possibly_related: {
+        names: possiblyRelated.map((name) =>
+          useFullName ? name : getBaseToolName(name)
+        ),
+        note: TOOL_SEARCH_POSSIBLY_RELATED,
+      },
+    }),
     total_searched: total_tools_searched,
     query: pattern_used,
     ...(notes.length > 0 ? { notes } : {}),
@@ -1486,7 +1544,8 @@ ${mcpNote}${toolsListSection}
           deferredTools,
           query,
           fields,
-          max_results
+          max_results,
+          initParams.minCoverage
         );
         const loadedStatusByTool = new Map<
           string,
@@ -1522,6 +1581,9 @@ ${mcpNote}${toolsListSection}
           {
             ...searchResponse,
             tool_references: displayReferences,
+            /** A tool the query names is shown too, so the answer is not a weak one. */
+            weak_match:
+              searchResponse.weak_match === true && loadedHits.length === 0,
           },
           mcpNameFormat,
           filterNotes,
@@ -1559,7 +1621,7 @@ ${mcpNote}${toolsListSection}
       const searchScript = generateSearchScript(
         deferredTools,
         fields,
-        max_results,
+        MAX_REMOTE_CANDIDATES,
         sanitizedPattern
       );
 
@@ -1610,7 +1672,17 @@ ${mcpNote}${toolsListSection}
           ];
         }
 
-        const searchResponse = parseSearchResults(result.stdout);
+        const searchResponse = selectReferences(
+          parseSearchResults(result.stdout),
+          {
+            tools: deferredTools,
+            query,
+            fields,
+            maxResults: max_results,
+            minCoverage: initParams.minCoverage,
+            isPattern: true,
+          }
+        );
         const formattedOutput = `${warningMessage}${formatSearchResults(searchResponse, mcpNameFormat, filterNotes, undefined, codeOnlyTools, dispatch)}`;
 
         return [

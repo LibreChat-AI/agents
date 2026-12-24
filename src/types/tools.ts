@@ -1355,6 +1355,12 @@ export type ToolSearchParams = {
    * execution when it allows that caller, else not at all.
    */
   toolDispatch?: boolean | ToolDispatchOptions;
+  /**
+   * How much of the query a tool has to cover to be loaded, from 0 to 1; rare words count more.
+   * Default: 0.15. Below 0.25 only the best match is loaded, and only when there is no better one.
+   * A tool that the query names is always loaded, and 0 loads every match.
+   */
+  minCoverage?: number;
 };
 
 /** Simplified tool metadata for search purposes */
@@ -1375,6 +1381,10 @@ export type ToolSearchResult = {
 /** Response from the tool search operation */
 export type ToolSearchResponse = {
   tool_references: ToolSearchResult[];
+  /** The only reference covers little of the query. */
+  weak_match?: boolean;
+  /** Names of the closest tools that are not in `tool_references`. */
+  possibly_related?: string[];
   total_tools_searched: number;
   pattern_used: string;
 };
