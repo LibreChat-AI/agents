@@ -239,25 +239,36 @@ export function selectFitting(
   others: readonly ToolCandidate[],
   minCoverage: number = DEFAULT_MIN_COVERAGE
 ): ToolSelection {
-  const good = candidates.filter(
-    (candidate) => gradeCandidate(candidate, minCoverage) === 2
-  );
-  if (good.length > 0) {
-    return {
-      load: new Set(good.map(({ name }) => name)),
-      related: [],
-    };
+  const load = new Set<string>();
+  const rest: ToolCandidate[] = [];
+  let best: ToolCandidate | undefined;
+  for (const candidate of candidates) {
+    const grade = gradeCandidate(candidate, minCoverage);
+    if (grade === 2) {
+      load.add(candidate.name);
+    } else if (grade === 1 && best == null) {
+      best = candidate;
+    } else if (candidate.coverage > 0) {
+      rest.push(candidate);
+    }
   }
-  const best = candidates.find(
-    (candidate) => gradeCandidate(candidate, minCoverage) === 1
-  );
+  if (load.size > 0) {
+    return { load, related: [] };
+  }
+  if (best != null) {
+    load.add(best.name);
+  }
+  for (const other of others) {
+    if (other.coverage > 0) {
+      rest.push(other);
+    }
+  }
   return {
-    load: new Set(best ? [best.name] : []),
-    fit: best ? 'weak' : 'none',
-    related: [...candidates, ...others]
-      .filter((candidate) => candidate !== best && candidate.coverage > 0)
+    load,
+    fit: best != null ? 'weak' : 'none',
+    related: rest
       .sort((a, b) => b.coverage - a.coverage)
-      .slice(0, best ? MAX_NAMED - 1 : MAX_NAMED)
+      .slice(0, best != null ? MAX_NAMED - 1 : MAX_NAMED)
       .map(({ name }) => name),
   };
 }
