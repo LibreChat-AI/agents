@@ -137,7 +137,7 @@ describe('performLocalSearch: a match has to be good on its own', () => {
     const query = 'attachment for a signed customer contract';
     const result = search(query);
 
-    expect(result.weak_match).toBe(true);
+    expect(result.fit).toBe('weak');
     expect(loaded(result)).toEqual(['create_attachment_mcp_linear']);
     expect(result.possibly_related?.length ?? 0).toBeLessThanOrEqual(2);
   });
@@ -146,7 +146,7 @@ describe('performLocalSearch: a match has to be good on its own', () => {
     const result = search('issue tracker export spreadsheet monthly budget');
 
     expect(loaded(result)).toEqual([]);
-    expect(result.weak_match).toBeUndefined();
+    expect(result.fit).toBe('none');
     expect(result.possibly_related?.length).toBeGreaterThan(0);
     expect(result.possibly_related?.length).toBeLessThanOrEqual(3);
   });
@@ -162,7 +162,7 @@ describe('performLocalSearch: a match has to be good on its own', () => {
   it('names nothing beside a good match', () => {
     const result = search('merge pull request');
 
-    expect(result.weak_match).toBeUndefined();
+    expect(result.fit).toBeUndefined();
     expect(result.possibly_related).toBeUndefined();
   });
 
@@ -236,31 +236,78 @@ describe.each(['local', 'code_interpreter'] as const)(
       expect(answer.result).toBeUndefined();
       expect(answer.possibly_related).toBeUndefined();
     });
-
-    it('passes the limit of the host on', async () => {
-      const query = words(
-        'issue',
-        'spreadsheet',
-        'budget',
-        'export',
-        'invoice'
-      );
-
-      expect(
-        (await ask(mode, query, { minCoverage: 0 })).loads.length
-      ).toBeGreaterThan(0);
-    });
   }
 );
 
+/** The answers of version 4.2.40, which had no such rule. */
+describe('createToolSearch with minCoverage 0 answers as before the rule', () => {
+  const next =
+    'call these directly; they stay loaded for the rest of the conversation';
+  const hit = (
+    name: string,
+    score: number,
+    matched_in = 'name',
+    snippet = name
+  ): Record<string, unknown> => ({
+    name,
+    score,
+    matched_in,
+    snippet,
+    status: 'loaded',
+  });
+  const attachment = 'create_attachment_mcp_linear';
+
+  it.each([
+    [
+      'local',
+      'issue tracker export spreadsheet monthly budget',
+      [
+        hit('create_issue_mcp_github', 1),
+        hit('list_issue_statuses_mcp_linear', 0.97),
+        hit(attachment, 0.62, 'description', 'Attach a link to an issue'),
+      ],
+    ],
+    ['local', 'merge pull request', [hit('merge_pull_request_mcp_github', 1)]],
+    ['local', 'browser', []],
+    [
+      'code_interpreter',
+      'issue|tracker|export|spreadsheet|monthly|budget',
+      [
+        hit('create_issue_mcp_github', 0.95),
+        hit('list_issue_statuses_mcp_linear', 0.95),
+        hit(attachment, 0.75, 'description', 'Attach a link to an issue'),
+      ],
+    ],
+    ['code_interpreter', 'browser', []],
+  ] as const)('%s mode: %s', async (mode, query, tools) => {
+    const { raw, loads } = await ask(mode, query, { minCoverage: 0 });
+
+    expect(raw).toBe(
+      JSON.stringify(
+        {
+          found: tools.length,
+          ...(tools.length > 0 ? { next } : {}),
+          tools,
+          total_searched: NAMES.length,
+          query,
+        },
+        null,
+        2
+      )
+    );
+    expect(loads).toEqual(tools.map(({ name }) => name));
+  });
+});
+
 describe('createToolSearch in code_interpreter mode', () => {
-  it('keeps a match that only the syntax of the pattern explains', async () => {
-    expect((await ask('code_interpreter', 'm[e]rge')).loads).toEqual([
-      'merge_pull_request_mcp_github',
-    ]);
-    expect((await ask('code_interpreter', '\\bmerge\\b')).loads).toEqual([
-      'merge_pull_request_mcp_github',
-    ]);
+  it.each([
+    ['m[e]rge', ['merge_pull_request_mcp_github']],
+    ['\\bmerge\\b', ['merge_pull_request_mcp_github']],
+    ['^get_[a-z_]+_linear$', ['get_team_mcp_linear']],
+    ['commit(s|ted|ter)?\\w+github', ['list_commits_mcp_github']],
+    ['ttach', ['create_attachment_mcp_linear']],
+  ])('keeps the matches of a richer pattern: %s', async (query, names) => {
+    expect((await ask('code_interpreter', query)).loads).toEqual(names);
   });
 
   it('names the closest tools when the pattern matches none', async () => {

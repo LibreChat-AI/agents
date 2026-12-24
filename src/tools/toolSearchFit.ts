@@ -169,26 +169,30 @@ export function getQueryCoverage(
   const covered = new Array<number>(tools.length).fill(0);
   let total = 0;
   for (const queryWord of readQueryWords(query)) {
-    const hits = documents.map(({ name, server, details }) => {
-      const byServer = matches(queryWord, server);
-      if (byServer || matches(queryWord, name)) {
-        return { share: 1, byServer };
+    let count = 0;
+    let namesServer = false;
+    const shares: number[] = [];
+    for (const { name, server, details } of documents) {
+      const inServer = matches(queryWord, server);
+      namesServer ||= inServer;
+      let share = 0;
+      if (inServer || matches(queryWord, name)) {
+        share = 1;
+      } else if (matches(queryWord, details)) {
+        share = DETAIL_COVERAGE;
       }
-      return {
-        share: matches(queryWord, details) ? DETAIL_COVERAGE : 0,
-        byServer,
-      };
-    });
-    const count = hits.filter(({ share }) => share > 0).length;
+      count += share > 0 ? 1 : 0;
+      shares.push(share);
+    }
     /** Rare among these tools counts more; a word that no tool has counts most. */
     let weight = Math.log(1 + (tools.length - count + 0.5) / (count + 0.5));
     if (COMMON_VERB_STEMS.has(queryWord.stem)) {
       weight *= WORD_WEIGHT.verb;
-    } else if (hits.some(({ byServer }) => byServer)) {
+    } else if (namesServer) {
       weight *= WORD_WEIGHT.server;
     }
     total += weight;
-    hits.forEach(({ share }, i) => {
+    shares.forEach((share, i) => {
       covered[i] += share * weight;
     });
   }
@@ -205,15 +209,15 @@ export interface ToolCandidate {
 export interface ToolSelection {
   /** Names of the tools to load, in the order of the candidates. */
   load: Set<string>;
-  /** The one tool to load covers little of the query. */
-  weak: boolean;
+  /** Set when no candidate is a good match. */
+  fit?: 'weak' | 'none';
   /** The closest of the tools that are not loaded; empty when a good match is. */
   related: string[];
 }
 
 /**
  * Decides which of the ranked candidates to load: every good match; failing that the best weak one;
- * failing that none. `minCoverage` 0 loads every candidate.
+ * failing that none.
  *
  * @param candidates - The matches of a search, best first
  * @param others - Tools the search did not match, which can still be among the closest
@@ -224,22 +228,20 @@ export function selectFitting(
   others: readonly ToolCandidate[],
   minCoverage: number = DEFAULT_MIN_COVERAGE
 ): ToolSelection {
-  const goodCoverage =
-    minCoverage > 0 ? Math.max(minCoverage, GOOD_COVERAGE) : 0;
+  const goodCoverage = Math.max(minCoverage, GOOD_COVERAGE);
   const good = candidates.filter(
     ({ certain, coverage }) => certain === true || coverage >= goodCoverage
   );
   if (good.length > 0) {
     return {
       load: new Set(good.map(({ name }) => name)),
-      weak: false,
       related: [],
     };
   }
   const best = candidates.find(({ coverage }) => coverage >= minCoverage);
   return {
     load: new Set(best ? [best.name] : []),
-    weak: best != null,
+    fit: best ? 'weak' : 'none',
     related: [...candidates, ...others]
       .filter((candidate) => candidate !== best && candidate.coverage > 0)
       .sort((a, b) => b.coverage - a.coverage)

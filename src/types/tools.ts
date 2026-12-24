@@ -1358,7 +1358,8 @@ export type ToolSearchParams = {
   /**
    * How much of the query a tool has to cover to be loaded, from 0 to 1; rare words count more.
    * Default: 0.15. Below 0.25 only the best match is loaded, and only when there is no better one.
-   * A tool that the query names is always loaded, and 0 loads every match.
+   * A tool that the query names is always loaded.
+   * With 0 the rule is off: every match is loaded and nothing is said about how well it fits.
    */
   minCoverage?: number;
 };
@@ -1381,8 +1382,8 @@ export type ToolSearchResult = {
 /** Response from the tool search operation */
 export type ToolSearchResponse = {
   tool_references: ToolSearchResult[];
-  /** The only reference covers little of the query. */
-  weak_match?: boolean;
+  /** Set when no tool matches well: the only reference is a weak one, or there is none. */
+  fit?: 'weak' | 'none';
   /** Names of the closest tools that are not in `tool_references`. */
   possibly_related?: string[];
   total_tools_searched: number;

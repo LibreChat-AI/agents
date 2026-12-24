@@ -588,6 +588,20 @@ function getIdentifierPriority(toolName: string, query: string): number {
   return baseIdentifier.startsWith(queryIdentifier) ? 1 : 0;
 }
 
+/** Regular expression syntax that leaves the words around it whole. */
+const TRANSPARENT_SYNTAX = /\\b|\.[*+]|\(\?:|[()^$]/g;
+
+/**
+ * Whether a pattern is only words, alternatives and gaps between them. Then its words tell how much
+ * of it a tool covers; the letters of a richer one, as in `[a-z]+`, do not.
+ */
+const isWordPattern = (pattern: string): boolean =>
+  /^[\w\s|-]*$/.test(pattern.replace(TRANSPARENT_SYNTAX, ' '));
+
+/** What a pattern says in words, without its character classes and escapes. */
+const readPatternWords = (pattern: string): string =>
+  pattern.replace(/\[[^\]]*\]|\\[a-z]/gi, ' ');
+
 interface ReferenceSelection {
   tools: t.ToolMetadata[];
   query: string;
@@ -613,7 +627,14 @@ function selectReferences(
     isPattern = false,
   }: ReferenceSelection
 ): t.ToolSearchResponse {
-  const words = isPattern ? query.replace(/\\[a-z]/gi, ' ') : query;
+  if (minCoverage != null && minCoverage <= 0) {
+    return {
+      ...response,
+      tool_references: response.tool_references.slice(0, maxResults),
+    };
+  }
+  const words = isPattern ? readPatternWords(query) : query;
+  const keepsMatches = isPattern && !isWordPattern(query);
   const shares = getQueryCoverage(tools, words, fields);
   const candidates = new Map(
     tools.map(({ name }, i) => [
@@ -622,8 +643,9 @@ function selectReferences(
         name,
         coverage: shares[i],
         certain:
+          keepsMatches ||
           (fields.includes('name') && getIdentifierPriority(name, words) > 0) ||
-          /** Matched by syntax that the words of the pattern do not show. */
+          /** The pattern matched inside a word, as `mail` in `email`. */
           (isPattern && shares[i] === 0),
       },
     ])
@@ -633,7 +655,7 @@ function selectReferences(
     candidates.delete(tool_name);
     return candidate ?? [];
   });
-  const { load, weak, related } = selectFitting(
+  const { load, fit, related } = selectFitting(
     matches,
     Array.from(candidates.values()),
     minCoverage
@@ -643,7 +665,7 @@ function selectReferences(
     tool_references: response.tool_references
       .filter(({ tool_name }) => load.has(tool_name))
       .slice(0, maxResults),
-    ...(weak && { weak_match: true }),
+    ...(fit != null && { fit }),
     ...(related.length > 0 && { possibly_related: related }),
   };
 }
@@ -867,10 +889,10 @@ const TOOL_SEARCH_NEXT_GUIDANCE =
 const TOOL_SEARCH_MIXED_GUIDANCE =
   'call these directly, except tools marked callable_from: code_execution, which only run from code execution; they stay loaded for the rest of the conversation';
 
-const TOOL_SEARCH_NOTHING_FITS =
-  'No tool fits this search, so none was loaded. The tool you need may not exist here.';
-const TOOL_SEARCH_WEAK_MATCH =
-  'Only a weak match: check that this tool does what you need. The tool you need may not exist here.';
+const TOOL_SEARCH_FIT = {
+  none: 'No tool fits this search, so none was loaded. The tool you need may not exist here.',
+  weak: 'Only a weak match: check that this tool does what you need. The tool you need may not exist here.',
+} as const;
 const TOOL_SEARCH_POSSIBLY_RELATED =
   'The closest others, not loaded by this search. To load one, search for its exact name.';
 
@@ -939,7 +961,7 @@ function formatSearchResults(
 ): string {
   const {
     tool_references,
-    weak_match: isWeakMatch = false,
+    fit,
     possibly_related: possiblyRelated = [],
     total_tools_searched,
     pattern_used,
@@ -988,9 +1010,7 @@ function formatSearchResults(
 
   const output = {
     found: tool_references.length,
-    ...(tool_references.length === 0 && { result: TOOL_SEARCH_NOTHING_FITS }),
-    ...(tool_references.length > 0 &&
-      isWeakMatch && { result: TOOL_SEARCH_WEAK_MATCH }),
+    ...(fit != null && { result: TOOL_SEARCH_FIT[fit] }),
     ...(tool_references.length > 0 && !dispatched ? { next } : {}),
     tools,
     /** Hosts load what `tools` names, so these stay out of it. */
@@ -1581,9 +1601,8 @@ ${mcpNote}${toolsListSection}
           {
             ...searchResponse,
             tool_references: displayReferences,
-            /** A tool the query names is shown too, so the answer is not a weak one. */
-            weak_match:
-              searchResponse.weak_match === true && loadedHits.length === 0,
+            /** A loaded tool that the query names is shown, so the search did find its tool. */
+            fit: loadedHits.length === 0 ? searchResponse.fit : undefined,
           },
           mcpNameFormat,
           filterNotes,
