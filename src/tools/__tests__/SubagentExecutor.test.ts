@@ -39,6 +39,7 @@ import { Constants, Providers, GraphEvents, StepTypes } from '@/common';
 import { StreamLimitExceededError } from '@/llm/streamLimits';
 import { TOOL_REPLAY_CONFIGS_KEY } from '../toolBatchReplay';
 import { stableStringify } from '../eagerEventExecution';
+import { HandoffLimitError } from '@/graphs/handoff';
 import { AgentContext } from '@/agents/AgentContext';
 import { HookRegistry } from '@/hooks/HookRegistry';
 import { HandlerRegistry } from '@/events';
@@ -1917,16 +1918,14 @@ describe('SubagentExecutor', () => {
       createChildGraphByKind: () =>
         ({
           createWorkflow: () => ({
-            getState: jest
-              .fn()
-              .mockResolvedValue({
-                values: {
-                  messages: [new AIMessage('Worker output'), finalMessage],
-                  subagentResult: { agentId: 'result', message: finalMessage },
-                },
-                next: [],
-                tasks: [],
-              }),
+            getState: jest.fn().mockResolvedValue({
+              values: {
+                messages: [new AIMessage('Worker output'), finalMessage],
+                subagentResult: { agentId: 'result', message: finalMessage },
+              },
+              next: [],
+              tasks: [],
+            }),
             invoke,
             updateState,
           }),
@@ -3051,6 +3050,8 @@ describe('SubagentExecutor', () => {
     ['a rate limit', { status: 429 }, busy],
     ['a rejected key', { status: 401 }, unavailable],
     ['a provider outage', { statusCode: 503 }, unavailable],
+    ['a status kept on the response', { response: { status: 429 } }, busy],
+    ['a wrapped oversized prompt', { cause: { status: 400 } }, refused],
     ['a failure with no status', {}, unavailable],
   ])(
     'describes %s without repeating its error',
@@ -3066,16 +3067,46 @@ describe('SubagentExecutor', () => {
     }
   );
 
-  it('says that a child reached its step limit', async () => {
+  it.each([
+    new GraphRecursionError('Recursion limit of 3 reached'),
+    new HandoffLimitError(3),
+  ])('says that a child reached its step limit (%s)', async (limit) => {
     jest.spyOn(console, 'warn').mockImplementation(() => {});
 
-    const { content } = await executeFailing(
-      new GraphRecursionError('Recursion limit of 3 reached')
-    );
+    const { content } = await executeFailing(limit);
 
     expect(content).toBe(
       'Subagent error: The subagent reached its step limit before it finished.'
     );
+  });
+
+  it('tells the host that a stopped child was stopped', async () => {
+    const stop = new AbortController();
+    const onExecutionFailure = jest.fn<string, [{ aborted: boolean }, unknown]>(
+      () => 'Stopped.'
+    );
+    const executor = createExecutor({
+      onExecutionFailure,
+      parentSignal: stop.signal,
+      createChildGraph: (): StandardGraph =>
+        ({
+          createWorkflow: () => ({
+            invoke: jest.fn(async () => {
+              stop.abort();
+              throw new Error('This operation was aborted');
+            }),
+          }),
+          clearHeavyState: jest.fn(),
+        }) as unknown as StandardGraph,
+    });
+
+    await executor
+      .execute({ description: 'Do something', subagentType: 'researcher' })
+      .catch(() => undefined);
+
+    expect(
+      onExecutionFailure.mock.calls.map(([detail]) => detail.aborted)
+    ).toEqual([true]);
   });
 
   it('hands the host handler to nested and detached children', async () => {

@@ -9,6 +9,7 @@ import {
 import type { UsageMetadata, BaseMessage } from '@langchain/core/messages';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { ToolCall } from '@langchain/core/messages/tool';
+import type { ChatResult } from '@langchain/core/outputs';
 import type * as t from '@/types';
 import {
   Constants,
@@ -213,6 +214,121 @@ describe('Subagent Integration', () => {
       ?.find((message) => message.getType() === 'tool');
     expect(toolMessage?.content).toBe('Subagent error: Ask again later.');
     expect(causes).toEqual(['rate_limited']);
+  });
+
+  it('keeps the error of a failed grandchild out of what the parent reads', async () => {
+    getChatModelClassSpy.mockImplementation(
+      (() =>
+        class extends FakeListChatModel {
+          private readonly label: string;
+
+          constructor(options: { model?: string; modelName?: string }) {
+            super({ responses: [CHILD_RESPONSE] });
+            this.label = options.model ?? options.modelName ?? '';
+          }
+
+          bindTools(): this {
+            return this;
+          }
+
+          async _generate(messages: BaseMessage[]): Promise<ChatResult> {
+            let merged: ChatGenerationChunk | undefined;
+            for await (const chunk of this._streamResponseChunks(messages)) {
+              merged = merged == null ? chunk : merged.concat(chunk);
+            }
+            return { generations: merged == null ? [] : [merged] };
+          }
+
+          async *_streamResponseChunks(
+            messages: BaseMessage[]
+          ): AsyncGenerator<ChatGenerationChunk> {
+            if (this.label === 'failing-model') {
+              throw Object.assign(new Error('upstream detail text'), {
+                status: 503,
+              });
+            }
+            const answer = messages.find(
+              (message) => message.getType() === 'tool'
+            );
+            const text =
+              answer == null ? '' : `Relayed ${String(answer.content)}`;
+            yield new ChatGenerationChunk({
+              text,
+              message: new AIMessageChunk({
+                content: text,
+                tool_call_chunks:
+                  answer == null
+                    ? [
+                      {
+                        index: 0,
+                        id: 'call_checker',
+                        name: Constants.SUBAGENT,
+                        args: JSON.stringify({
+                          description: 'Check it',
+                          subagent_type: 'checker',
+                        }),
+                      },
+                    ]
+                    : [],
+              }),
+            });
+          }
+        }) as unknown as typeof providers.getChatModelClass
+    );
+    const agent = createParentAgent();
+    const [researcher] = agent.subagentConfigs ?? [];
+    researcher.allowNested = true;
+    researcher.agentInputs = {
+      ...(researcher.agentInputs as t.AgentInputs),
+      subagentConfigs: [
+        {
+          type: 'checker',
+          name: 'Checker',
+          description: 'Checks facts',
+          agentInputs: {
+            agentId: 'checker',
+            provider: Providers.OPENAI,
+            clientOptions: { modelName: 'failing-model', apiKey: 'test-key' },
+            maxContextTokens: 8000,
+          },
+        },
+      ],
+    };
+    const failed: string[] = [];
+    const run = await Run.create<t.IState>({
+      runId: `subagent-nested-failure-${Date.now()}`,
+      graphConfig: {
+        type: 'standard',
+        agents: [{ ...agent, maxSubagentDepth: 2 }],
+      },
+      returnContent: true,
+      skipCleanup: true,
+      onSubagentExecutionFailure: (detail) => {
+        failed.push(detail.subagentType);
+        return undefined;
+      },
+    });
+    run.Graph?.overrideTestModel(['Delegating.', 'Done.'], 10, [
+      {
+        id: 'call_researcher',
+        name: Constants.SUBAGENT,
+        args: { description: 'Find it', subagent_type: 'researcher' },
+        type: 'tool_call',
+      },
+    ]);
+
+    await run.processStream(
+      { messages: [new HumanMessage('Find it')] },
+      callerConfig
+    );
+
+    const toolMessage = run
+      .getRunMessages()
+      ?.find((message) => message.getType() === 'tool');
+    expect(failed).toEqual(['checker']);
+    expect(toolMessage?.content).toBe(
+      'Relayed Subagent error: The subagent could not complete the request.'
+    );
   });
 
   it('should not create subagent tool when no subagentConfigs', async () => {

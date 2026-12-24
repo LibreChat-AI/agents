@@ -3693,6 +3693,7 @@ export class SubagentExecutor {
           ? (error as Error).message
           : describeSubagentExecutionFailure(
             subagentType,
+            abortedBeforeError,
             error,
             {
               parentRunId: this.parentRunId,

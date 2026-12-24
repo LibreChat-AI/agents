@@ -7,6 +7,7 @@ import {
   SubagentExecutionInvalidatedError,
 } from './SubagentExecutionRegistry';
 import { describeCodeApiError } from '@/tools/diagnostics';
+import { HandoffLimitError } from '@/graphs/handoff';
 import { isSubagentHostArgName } from './hostArgs';
 
 /** Which step of child start-up failed: execution identity, then host config resolution. */
@@ -247,12 +248,16 @@ const SUBAGENT_EXECUTION_MESSAGES = {
 } as const;
 
 const MAX_LOGGED_ERROR_CHARS = 2000;
+/** Wrappers keep the request that failed on `cause`; deeper links say little. */
+const MAX_STATUS_CAUSE_DEPTH = 4;
 
 /** No received error text, writable error names, or stacks enter this payload. */
 export type SubagentExecutionDiagnostic = {
   subagentType: string;
   cause: SubagentExecutionCause;
   status?: number;
+  /** Whether the child was stopped on purpose before the error arrived. */
+  aborted: boolean;
   message: (typeof SUBAGENT_EXECUTION_MESSAGES)[SubagentExecutionCause];
 } & Partial<SubagentResolutionContext>;
 
@@ -270,16 +275,26 @@ type FailedRequest = {
   status?: number;
   statusCode?: number;
   $metadata?: { httpStatusCode?: number };
+  response?: { status?: number };
+  cause?: FailedRequest;
 };
 
+/** Providers keep the HTTP status in different places. */
 function getFailureStatus(error: unknown): number | undefined {
   try {
-    const failed = error as FailedRequest | null | undefined;
-    const status =
-      failed?.status ?? failed?.statusCode ?? failed?.$metadata?.httpStatusCode;
-    return typeof status === 'number' && Number.isInteger(status)
-      ? status
-      : undefined;
+    let failed = error as FailedRequest | null | undefined;
+    for (let depth = 0; depth < MAX_STATUS_CAUSE_DEPTH; depth++) {
+      const status =
+        failed?.status ??
+        failed?.statusCode ??
+        failed?.$metadata?.httpStatusCode ??
+        failed?.response?.status;
+      if (typeof status === 'number' && Number.isInteger(status)) {
+        return status;
+      }
+      failed = failed?.cause;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -289,7 +304,10 @@ function getExecutionCause(
   error: unknown,
   status: number | undefined
 ): SubagentExecutionCause {
-  if (error instanceof GraphRecursionError) {
+  if (
+    error instanceof GraphRecursionError ||
+    error instanceof HandoffLimitError
+  ) {
     return 'step_limit';
   }
   if (status === 429) {
@@ -315,6 +333,7 @@ function getLoggedError(error: unknown): string {
  */
 export function describeSubagentExecutionFailure(
   subagentType: string,
+  aborted: boolean,
   error: unknown,
   context?: SubagentResolutionContext,
   onExecutionFailure?: SubagentExecutionFailureHandler
@@ -325,15 +344,18 @@ export function describeSubagentExecutionFailure(
     ...context,
     subagentType,
     cause,
+    aborted,
     ...(status == null ? {} : { status }),
     message: SUBAGENT_EXECUTION_MESSAGES[cause],
   };
   if (onExecutionFailure == null) {
-    // eslint-disable-next-line no-console
-    console.warn('[SubagentExecutor] Subagent execution failed', {
-      ...detail,
-      error: getLoggedError(error),
-    });
+    if (!aborted) {
+      // eslint-disable-next-line no-console
+      console.warn('[SubagentExecutor] Subagent execution failed', {
+        ...detail,
+        error: getLoggedError(error),
+      });
+    }
     return detail.message;
   }
   try {
@@ -344,7 +366,10 @@ export function describeSubagentExecutionFailure(
   } catch {
     // A broken handler must not replace or expose the original failure.
     // eslint-disable-next-line no-console
-    console.warn('[SubagentExecutor] Subagent execution failed', detail);
+    console.warn('[SubagentExecutor] Subagent execution failed', {
+      ...detail,
+      type: describeSubagentError(error),
+    });
   }
   return detail.message;
 }
