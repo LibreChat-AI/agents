@@ -261,6 +261,117 @@ describe('compaction request windows', () => {
     }
   );
 
+  it('summarizes the messages the prune dropped ahead of the window', async () => {
+    const { node, model } = harness();
+    const messages = history(6);
+    const prunedMessages = messages.slice(0, 2);
+    const windowMessages = messages.slice(2);
+
+    const result = await node(
+      {
+        messages,
+        summarizationRequest: {
+          agentId: 'agent',
+          remainingContextTokens: 0,
+          reason: 'trigger',
+          windowMessages,
+          prunedMessages,
+        },
+      },
+      {}
+    );
+
+    expect(model.calls).toHaveLength(1);
+    const sent = JSON.stringify(model.calls[0]);
+    expect(sent).toContain('question 0');
+    expect(sent).toContain('answer 0');
+    expect(sent).toContain('question 2');
+    expect(JSON.stringify(result.messages)).not.toContain('question 0');
+  });
+
+  it('keeps the window and recent pruned turns when the full history exceeds 8k', async () => {
+    const { node, model, agentContext } = harness({ maxContextTokens: 8_000 });
+    const messages = history(180);
+    const result = await node(
+      {
+        messages,
+        summarizationRequest: {
+          agentId: 'agent',
+          remainingContextTokens: 0,
+          reason: 'trigger',
+          windowMessages: messages.slice(-40),
+          prunedMessages: messages.slice(0, -40),
+        },
+      },
+      {}
+    );
+    expect(model.calls).toHaveLength(1);
+    const sent = JSON.stringify(model.calls[0]);
+    expect(sent).not.toContain('question 0 ');
+    expect(sent).toContain('question 159 ');
+    expect(sent).toContain('answer 159 ');
+    expect(sent).toContain('question 160 ');
+    expect(agentContext.getSummaryText()).toBe('CLEAN_SUMMARY');
+    expect(result.messages?.slice(1)).toEqual(messages.slice(-4));
+  });
+
+  it('still summarizes the original window when no pruned turn fits', async () => {
+    const { node, model, agentContext } = harness({ maxContextTokens: 8_000 });
+    const log = jest.spyOn(events, 'emitAgentLog');
+    const windowMessages = history(6);
+    const prunedMessages = [
+      new HumanMessage({ id: 'large', content: 'x'.repeat(40_000) }),
+    ];
+    await node(
+      {
+        messages: [...prunedMessages, ...windowMessages],
+        summarizationRequest: {
+          agentId: 'agent',
+          remainingContextTokens: 0,
+          reason: 'trigger',
+          windowMessages,
+          prunedMessages,
+        },
+      },
+      {}
+    );
+    expect(model.calls).toHaveLength(1);
+    expect(model.calls[0].slice(1, -1)).toEqual(windowMessages);
+    expect(log).toHaveBeenCalledWith(
+      expect.anything(),
+      'warn',
+      'summarize',
+      expect.stringContaining('omitted'),
+      { omittedCount: 1, prunedCount: 1 },
+      expect.anything()
+    );
+    expect(agentContext.getSummaryText()).toBe('CLEAN_SUMMARY');
+  });
+
+  it('summarizes pruned messages even when the window itself is all retained', async () => {
+    const { node, model } = harness();
+    const messages = history(3);
+    const prunedMessages = messages.slice(0, 4);
+    const windowMessages = messages.slice(4);
+
+    await node(
+      {
+        messages,
+        summarizationRequest: {
+          agentId: 'agent',
+          remainingContextTokens: 0,
+          reason: 'trigger',
+          windowMessages,
+          prunedMessages,
+        },
+      },
+      {}
+    );
+
+    expect(model.calls).toHaveLength(1);
+    expect(JSON.stringify(model.calls[0])).toContain('question 0');
+  });
+
   it.each(['trigger', 'overflow'] as const)(
     'skips %s when the entire visible window would be retained',
     async (reason) => {
