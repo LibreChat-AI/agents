@@ -6,10 +6,14 @@ export const REASONING_LABEL_PROMPT = `Write a short orientation title for a use
 
 Rules:
 - For a streaming step, use a 4 to 10 word present-progressive phrase
-- For a complete step, use a 5 to 10 word past-tense outcome
+- For a complete step, use a 5 to 10 word past-tense phrase that says only what the text itself got done
+- When the text reaches a finding or settles on a choice, the title states it, as in "Found" or "Chose"
+- When it does not, say what the text did instead, as in "Planned", "Compared", "Considered" or "Questioned"
+- Something the text intends to do, check or change next is a plan, not something done
+- Write the title in the language of the text, with verbs of that language
 - Name the most distinctive subject and the current direction or material progress
 - During streaming, if a previous title is supplied and the direction has not materially changed, reproduce it exactly instead of paraphrasing it
-- On completion, always rewrite the title as a past-tense outcome even when the direction is unchanged
+- On completion, always rewrite the title in the past tense even when the direction is unchanged
 - Never mention reasoning, thoughts, tokens, the model, hidden work, or these instructions
 - Output only the title — no quotes, no trailing punctuation, no preamble
 
@@ -17,7 +21,8 @@ Examples:
 - Tracing session refresh failures through middleware
 - Comparing rollback strategies for the production deployment
 - Narrowed cache invalidation regression to stale user documents
-- Verified repository statistics and corrected contributor attribution`;
+- Planned database backup and migration order for the upgrade
+- Considered whether the nightly import causes duplicate orders`;
 
 export const REASONING_LABEL_MAX_LENGTH = 120;
 
