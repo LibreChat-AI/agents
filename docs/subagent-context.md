@@ -116,7 +116,16 @@ same words go to the `error` update and to the detached task record. The words
 describe the failure; the error's own text goes to the log. Without a host
 callback the words follow the cause: `refused` (status 400, 413 or 422), `rate_limited` (429),
 `step_limit` (recursion or handoff limit) or `unavailable` (everything else), and
-the error is written with `console.warn`.
+the error is written with `console.warn`. While provider text protection is on,
+that line carries the error's type, cause and status, and not its text. The
+status and the step limit are read from the error and from its causes.
+
+A child stopped on purpose returns `Subagent stopped: <words>`. Its `message`
+says that it was stopped, and its update keeps the `error` phase.
+
+A detached task that ends this way rejects with `SubagentExecutionError`. Its
+message is the words above, so a host can store and show it; treat the message
+of any other error as private.
 
 Pass `onSubagentExecutionFailure` to `Run.create` or a graph input (direct
 executor callers use `onExecutionFailure`) to log the error yourself and to word
