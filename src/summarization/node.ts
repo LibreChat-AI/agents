@@ -307,7 +307,7 @@ function clearSummaryOutputLimits(
   options[key] = normalized;
 }
 
-/** Room for the thinking of a model that thinks without being asked to. */
+/** Room for thinking whose length the model decides. */
 const DEFAULT_THINKING_TOKENS = 8_192;
 /** These reason only when asked to; the other GPT-5 and GPT-6 models default to `medium`. */
 const GPT_WITHOUT_DEFAULT_REASONING_PATTERN = /\bgpt-5\.[1-4](?!\d)/i;
@@ -326,7 +326,12 @@ function thinksByDefault(model?: string): boolean {
 function resolveSummaryReasoning(
   provider: t.ProviderName,
   clientOptions: Record<string, unknown>
-): { enabled: boolean; fixedBudget: number; unset?: boolean } {
+): {
+  enabled: boolean;
+  fixedBudget: number;
+  adaptive?: boolean;
+  unset?: boolean;
+} {
   type ReasoningOptions = {
     reasoningEffort?: string;
     reasoning_effort?: string;
@@ -382,6 +387,7 @@ function resolveSummaryReasoning(
       budget = thinking.budget_tokens;
     return {
       enabled,
+      adaptive: typeof thinking === 'object' && thinking.type === 'adaptive',
       fixedBudget:
         enabled && budget != null && Number.isFinite(budget) && budget > 0
           ? budget
@@ -435,15 +441,16 @@ function resolveSummaryOutputTokens(
     return undefined;
   const contextTokens = maxContextTokens ?? 40_960;
   /** Unused room costs nothing; without it, thinking can leave no summary. */
-  const defaultThinkingTokens =
-    !reasoning.enabled &&
-    reasoning.unset === true &&
-    thinksByDefault(resolveClientOptionsModel(clientOptions))
+  const openEndedThinkingTokens =
+    reasoning.adaptive === true ||
+    (!reasoning.enabled &&
+      reasoning.unset === true &&
+      thinksByDefault(resolveClientOptionsModel(clientOptions)))
       ? Math.min(DEFAULT_THINKING_TOKENS, Math.floor(contextTokens * 0.25))
       : 0;
   const defaultOutputTokens =
     reasoning.fixedBudget +
-    defaultThinkingTokens +
+    openEndedThinkingTokens +
     Math.min(
       DEFAULT_SUMMARY_OUTPUT_TOKENS,
       Math.max(1, Math.floor(contextTokens * 0.1))

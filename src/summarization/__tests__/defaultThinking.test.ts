@@ -89,6 +89,69 @@ async function summaryLimit({
 
 afterEach(() => jest.restoreAllMocks());
 
+describe('a Claude model with adaptive thinking on', () => {
+  const agents = [
+    {
+      provider: Providers.ANTHROPIC,
+      options: {
+        model: 'claude-opus-5-6',
+        thinking: { type: 'adaptive' as const },
+      },
+    },
+    {
+      provider: Providers.ANTHROPIC,
+      options: {
+        model: 'claude-opus-4-8',
+        thinking: { type: 'adaptive' as const },
+      },
+    },
+    {
+      provider: Providers.BEDROCK,
+      options: {
+        model: 'us.anthropic.claude-haiku-5-5',
+        additionalModelRequestFields: { thinking: { type: 'adaptive' } },
+      },
+    },
+  ];
+
+  it.each(agents)(
+    'gets room to think when the agent has a low limit: %j',
+    async ({ provider, options }) => {
+      for (const maxTokens of [2_000, 5_000]) {
+        expect(
+          await summaryLimit({ provider, options: { ...options, maxTokens } })
+        ).toBe(12_288);
+      }
+      expect(
+        await summaryLimit({
+          provider,
+          options: { ...options, maxTokens: 500 },
+          maxContextTokens: 3_200,
+        })
+      ).toBe(320 + 800);
+    }
+  );
+
+  it.each(agents)(
+    'keeps a higher limit of the agent and a limit set for summaries: %j',
+    async ({ provider, options }) => {
+      expect(
+        await summaryLimit({
+          provider,
+          options: { ...options, maxTokens: 64_000 },
+        })
+      ).toBe(64_000);
+      expect(
+        await summaryLimit({
+          provider,
+          options: { ...options, maxTokens: 2_000 },
+          config: { maxSummaryTokens: 1024 },
+        })
+      ).toBe(1024);
+    }
+  );
+});
+
 describe('a model that thinks without being asked to', () => {
   it.each([
     [Providers.BEDROCK, 'us.anthropic.claude-haiku-5-5'],
