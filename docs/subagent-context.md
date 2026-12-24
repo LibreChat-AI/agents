@@ -123,6 +123,11 @@ status and the step limit are read from the error and from its causes.
 A child stopped on purpose returns `Subagent stopped: <words>`. Its `message`
 says that it was stopped, and its update keeps the `error` phase.
 
+A detached task that runs out of time has failed, not stopped. Its cause is
+`time_limit` and its words are fixed, `Detached subagent task timed out.`: the
+task store records them when the limit strikes. The callback is told, so it can
+log the failure, and what it returns is not used.
+
 A detached task that ends this way rejects with `SubagentExecutionError`. Its
 message is the words above, so a host can store and show it; treat the message
 of any other error as private.

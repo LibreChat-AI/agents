@@ -116,6 +116,7 @@ import {
   describeSubagentExecutionFailure,
   SubagentResolutionError,
   SubagentExecutionError,
+  SubagentTimeoutError,
   getSubagentHostArgumentFailure,
   getSubagentHostArgumentFailureMessage,
 } from './diagnostics';
@@ -3643,7 +3644,8 @@ export class SubagentExecutor {
        * aborted the composed signal by this point, so it still reads as
        * `cancelled` here.
        */
-      const abortedBeforeError = childSignal.aborted;
+      const timedOut = childSignal.reason instanceof SubagentTimeoutError;
+      const abortedBeforeError = childSignal.aborted && !timedOut;
       const pausedInBackground =
         isGraphInterrupt(error) && params.taskRuntime != null;
       if (pausedInBackground) {
@@ -3695,7 +3697,7 @@ export class SubagentExecutor {
           : describeSubagentExecutionFailure(
             subagentType,
             abortedBeforeError,
-            error,
+            timedOut ? childSignal.reason : error,
             {
               parentRunId: this.parentRunId,
               parentAgentId: this.parentAgentId,
@@ -3708,7 +3710,11 @@ export class SubagentExecutor {
             this.onExecutionFailure,
             this.providerTextProtection != null
           );
-      const stopped = abortedBeforeError && !pausedInBackground;
+      const stopped =
+        abortedBeforeError &&
+        !pausedInBackground &&
+        !(error instanceof StreamLimitExceededError) &&
+        !(error instanceof ProviderTextProtectionError);
       /**
        * `cancelled` vs `failed` mirrors `Run.resolveSweepStatus`: an aborted
        * child was stopped on purpose (caller abort, or a breaker trip from a

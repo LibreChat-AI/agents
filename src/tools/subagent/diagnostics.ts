@@ -188,6 +188,13 @@ export class SubagentExecutionError extends Error {
   }
 }
 
+/** What a detached task is aborted with when it runs out of time: a failure, not a stop. */
+export class SubagentTimeoutError extends SubagentExecutionError {
+  constructor() {
+    super(SUBAGENT_EXECUTION_MESSAGES.time_limit);
+  }
+}
+
 function describeSubagentError(error: unknown): SubagentErrorLabel {
   try {
     for (const [label, constructor] of SUBAGENT_ERROR_TYPES) {
@@ -250,12 +257,14 @@ export type SubagentExecutionCause =
   | 'refused'
   | 'rate_limited'
   | 'step_limit'
+  | 'time_limit'
   | 'unavailable';
 
 const SUBAGENT_EXECUTION_MESSAGES = {
   refused: 'The model provider refused the request.',
   rate_limited: 'The model provider is limiting requests. Try again later.',
   step_limit: 'The subagent reached its step limit before it finished.',
+  time_limit: 'Detached subagent task timed out.',
   unavailable: 'The subagent could not complete the request.',
 } as const;
 /** A child stopped on purpose has not failed. */
@@ -387,7 +396,10 @@ export function describeSubagentExecutionFailure(
 ): string {
   const chain = getFailureChain(error);
   const status = getFailureStatus(chain);
-  const cause = getExecutionCause(chain, status);
+  const cause =
+    error instanceof SubagentTimeoutError
+      ? 'time_limit'
+      : getExecutionCause(chain, status);
   const detail: SubagentExecutionDiagnostic = {
     ...context,
     subagentType,
@@ -412,16 +424,23 @@ export function describeSubagentExecutionFailure(
   }
   try {
     const reported = onExecutionFailure(Object.freeze({ ...detail }), error);
-    if (typeof reported === 'string' && reported.trim() !== '') {
+    /** The task store records a time limit's words when it strikes, so they stay. */
+    if (
+      cause !== 'time_limit' &&
+      typeof reported === 'string' &&
+      reported.trim() !== ''
+    ) {
       return reported;
     }
   } catch {
     // A broken handler must not replace or expose the original failure.
-    // eslint-disable-next-line no-console
-    console.warn('[SubagentExecutor] Subagent execution failed', {
-      ...detail,
-      type: describeSubagentError(error),
-    });
+    if (!aborted) {
+      // eslint-disable-next-line no-console
+      console.warn('[SubagentExecutor] Subagent execution failed', {
+        ...detail,
+        type: describeSubagentError(error),
+      });
+    }
   }
   return detail.message;
 }

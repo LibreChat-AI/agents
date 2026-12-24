@@ -1080,6 +1080,72 @@ describe('SubagentExecutor', () => {
     });
   });
 
+  it('reports a detached child that ran out of time as failed', async () => {
+    const store = new InMemorySubagentTaskStore({ taskTimeoutMs: 20 });
+    const onExecutionFailure = jest.fn<
+      string,
+      [{ aborted: boolean; cause: string }, unknown]
+    >(() => 'Try the other agent.');
+    const updates: SubagentUpdateEvent[] = [];
+    const start = store.start.bind(store);
+    let rejected: unknown;
+    jest.spyOn(store, 'start').mockImplementation((request) =>
+      start({
+        ...request,
+        run: (runtime, ...rest) =>
+          request
+            .run(
+              {
+                ...runtime,
+                reportProgress: (event) => updates.push(event),
+              },
+              ...rest
+            )
+            .catch((error: unknown) => {
+              rejected = error;
+              throw error;
+            }),
+      })
+    );
+    const executor = createExecutor({
+      onExecutionFailure,
+      taskConfig: { store, scopeId: 'owner:conversation' },
+      createChildGraph: (): StandardGraph =>
+        ({
+          createWorkflow: () => ({
+            invoke: jest.fn(
+              (_: unknown, config: { signal: AbortSignal }) =>
+                new Promise((_resolve, reject) => {
+                  config.signal.addEventListener('abort', () =>
+                    reject(new Error('upstream detail text'))
+                  );
+                })
+            ),
+          }),
+          clearHeavyState: jest.fn(),
+        }) as unknown as StandardGraph,
+    });
+
+    executor.executeInBackground({
+      description: 'Research independently.',
+      subagentType: 'researcher',
+      parentToolCallId: 'call_timeout',
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+
+    const words = 'Detached subagent task timed out.';
+    expect(updates.find((event) => event.phase === 'error')).toMatchObject({
+      label: `Subagent "researcher" errored: ${words}`,
+      data: { message: words },
+    });
+    expect(onExecutionFailure.mock.calls[0][0]).toMatchObject({
+      aborted: false,
+      cause: 'time_limit',
+    });
+    expect(rejected).toBeInstanceOf(SubagentExecutionError);
+    expect(rejected).toHaveProperty('message', words);
+  });
+
   it('releases detached state when result delivery hangs past task timeout', async () => {
     const store = new InMemorySubagentTaskStore({ taskTimeoutMs: 20 });
     const clearHeavyState = jest.fn();
