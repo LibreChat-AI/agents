@@ -112,10 +112,9 @@ throw `SubagentResolutionError`; neither exposes the original rejection.
 ## Execution failures
 
 A child that started and then failed returns `Subagent error: <words>`, and the
-same words go to the `error` update and to the detached task record. The SDK
-never copies the error's own text there, because it comes from a provider and can
-name the deployment's hosts or credentials. Without a host callback the words
-follow the cause: `refused` (status 400, 413 or 422), `rate_limited` (429),
+same words go to the `error` update and to the detached task record. The words
+describe the failure; the error's own text goes to the log. Without a host
+callback the words follow the cause: `refused` (status 400, 413 or 422), `rate_limited` (429),
 `step_limit` (recursion or handoff limit) or `unavailable` (everything else), and
 the error is written with `console.warn`.
 
@@ -128,10 +127,10 @@ or nothing to keep `message`:
 
 ```ts
 onSubagentExecutionFailure: (detail, error) => {
-  if (!detail.aborted) logger.error('Subagent run failed', redact(error));
+  if (!detail.aborted) logger.error('Subagent run failed', error);
   return detail.cause === 'rate_limited' ? 'Busy. Try again later.' : undefined;
 },
 ```
 
-The words reach the parent model, so keep provider text out of them. The safety
+The words reach the parent model, so write them for it. The safety
 aborts for stream limits and provider text protection still reject the parent run.

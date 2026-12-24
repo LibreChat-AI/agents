@@ -3048,7 +3048,7 @@ describe('SubagentExecutor', () => {
     ['a refused request', { status: 400 }, refused],
     ['an oversized request', { $metadata: { httpStatusCode: 413 } }, refused],
     ['a rate limit', { status: 429 }, busy],
-    ['a rejected key', { status: 401 }, unavailable],
+    ['a failed sign-in', { status: 401 }, unavailable],
     ['a provider outage', { statusCode: 503 }, unavailable],
     ['a status kept on the response', { response: { status: 429 } }, busy],
     ['a wrapped oversized prompt', { cause: { status: 400 } }, refused],
