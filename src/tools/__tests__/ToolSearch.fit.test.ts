@@ -310,6 +310,25 @@ describe('createToolSearch in code_interpreter mode', () => {
     expect((await ask('code_interpreter', query)).loads).toEqual(names);
   });
 
+  it('finds a good match behind any number of poor ones', async () => {
+    const crowd = Array.from(
+      { length: 60 },
+      (_, i) => [`get_item_${i}`, 'Read an item'] as const
+    );
+    const { loads } = await ask(
+      'code_interpreter',
+      'get|invoice|pdf|download',
+      {
+        toolRegistry: createRegistry([
+          ...crowd,
+          ['fetch_document', 'Download an invoice as PDF'],
+        ]),
+      }
+    );
+
+    expect(loads).toEqual(['fetch_document']);
+  });
+
   it('names the closest tools when the pattern matches none', async () => {
     const { answer, loads } = await ask(
       'code_interpreter',

@@ -32,7 +32,13 @@ import {
   isRefusedDispatchTarget,
   resolveToolDispatch,
 } from './toolDispatch';
-import { getQueryCoverage, selectFitting, tokenize } from './toolSearchFit';
+import {
+  getQueryCoverage,
+  gradeCandidate,
+  selectFitting,
+  tokenize,
+} from './toolSearchFit';
+import type { ToolCandidate } from './toolSearchFit';
 import { Constants } from '@/common';
 
 config();
@@ -53,8 +59,6 @@ const FIELDS_DESCRIPTION =
   'Which fields to search. Default: name and description';
 const MAX_RESULTS_DESCRIPTION = 'Maximum number of matching tools to return';
 const DEFAULT_MAX_RESULTS = 5;
-/** How many matches the remote script returns to choose from. */
-const MAX_REMOTE_CANDIDATES = 50;
 const MCP_SERVER_DESCRIPTION =
   'Filter to tools from specific MCP server(s). Can be a single server name or array of names. If provided without a query, lists all tools from those servers.';
 
@@ -602,41 +606,22 @@ const isWordPattern = (pattern: string): boolean =>
 const readPatternWords = (pattern: string): string =>
   pattern.replace(/\[[^\]]*\]|\\[a-z]/gi, ' ');
 
-interface ReferenceSelection {
-  tools: t.ToolMetadata[];
-  query: string;
-  fields: string[];
-  maxResults: number;
-  minCoverage?: number;
+/** How well a query fits each tool, by name; `undefined` when the host switched the rule off. */
+function judgeTools(
+  tools: t.ToolMetadata[],
+  query: string,
+  fields: string[],
+  minCoverage: number | undefined,
   /** The query is a regular expression that every match already satisfies. */
-  isPattern?: boolean;
-}
-
-/**
- * Keeps the references that match well on their own and names the closest others when none does.
- * @param response - All matches of a search, best first
- */
-function selectReferences(
-  response: t.ToolSearchResponse,
-  {
-    tools,
-    query,
-    fields,
-    maxResults,
-    minCoverage,
-    isPattern = false,
-  }: ReferenceSelection
-): t.ToolSearchResponse {
+  isPattern = false
+): Map<string, ToolCandidate> | undefined {
   if (minCoverage != null && minCoverage <= 0) {
-    return {
-      ...response,
-      tool_references: response.tool_references.slice(0, maxResults),
-    };
+    return undefined;
   }
   const words = isPattern ? readPatternWords(query) : query;
   const keepsMatches = isPattern && !isWordPattern(query);
   const shares = getQueryCoverage(tools, words, fields);
-  const candidates = new Map(
+  return new Map(
     tools.map(({ name }, i) => [
       name,
       {
@@ -650,6 +635,26 @@ function selectReferences(
       },
     ])
   );
+}
+
+/**
+ * Keeps the references that match well on their own and names the closest others when none does.
+ * @param response - The matches of a search, best first
+ * @param judged - From `judgeTools`; without it every match is kept
+ */
+function selectReferences(
+  response: t.ToolSearchResponse,
+  judged: ReadonlyMap<string, ToolCandidate> | undefined,
+  maxResults: number,
+  minCoverage: number | undefined
+): t.ToolSearchResponse {
+  if (judged == null) {
+    return {
+      ...response,
+      tool_references: response.tool_references.slice(0, maxResults),
+    };
+  }
+  const candidates = new Map(judged);
   const matches = response.tool_references.flatMap(({ tool_name }) => {
     const candidate = candidates.get(tool_name);
     candidates.delete(tool_name);
@@ -770,7 +775,9 @@ function performLocalSearch(
       total_tools_searched: tools.length,
       pattern_used: query,
     },
-    { tools, query, fields, maxResults, minCoverage }
+    judgeTools(tools, query, fields, minCoverage),
+    maxResults,
+    minCoverage
   );
 }
 
@@ -781,13 +788,15 @@ function performLocalSearch(
  * @param fields - Which fields to search
  * @param maxResults - Maximum number of results to return
  * @param sanitizedPattern - The sanitized regex pattern
+ * @param grades - One per tool; higher ones come first, so the limit cannot cut off a good match
  * @returns The JavaScript code string
  */
 function generateSearchScript(
   deferredTools: t.ToolMetadata[],
   fields: string[],
   maxResults: number,
-  sanitizedPattern: string
+  sanitizedPattern: string,
+  grades?: number[]
 ): string {
   const lines = [
     '// Tool definitions (injected)',
@@ -795,6 +804,7 @@ function generateSearchScript(
     'var searchFields = ' + JSON.stringify(fields) + ';',
     'var maxResults = ' + maxResults + ';',
     'var pattern = ' + JSON.stringify(sanitizedPattern) + ';',
+    'var grades = ' + JSON.stringify(grades ?? []) + ';',
     '',
     '// Compile regex (pattern is sanitized client-side)',
     'var regex;',
@@ -846,13 +856,14 @@ function generateSearchScript(
     '      tool_name: tool.name,',
     '      match_score: bestScore,',
     '      matched_field: matchedField,',
-    '      snippet: snippet',
+    '      snippet: snippet,',
+    '      grade: grades[j] || 0',
     '    });',
     '  }',
     '}',
     '',
-    '// Sort by score (descending) and limit results',
-    'results.sort(function(a, b) { return b.match_score - a.match_score; });',
+    '// Sort by grade, then score (descending) and limit results',
+    'results.sort(function(a, b) { return b.grade - a.grade || b.match_score - a.match_score; });',
     'var topResults = results.slice(0, maxResults);',
     '',
     '// Output as JSON',
@@ -1637,11 +1648,26 @@ ${mcpNote}${toolsListSection}
           'Note: The provided pattern was converted to a literal search for safety.\n\n';
       }
 
+      const { minCoverage } = initParams;
+      const judged = judgeTools(
+        deferredTools,
+        query,
+        fields,
+        minCoverage,
+        true
+      );
       const searchScript = generateSearchScript(
         deferredTools,
         fields,
-        MAX_REMOTE_CANDIDATES,
-        sanitizedPattern
+        max_results,
+        sanitizedPattern,
+        judged &&
+          deferredTools.map(({ name }) =>
+            gradeCandidate(
+              judged.get(name) ?? { name, coverage: 0 },
+              minCoverage
+            )
+          )
       );
 
       const postData = {
@@ -1693,14 +1719,9 @@ ${mcpNote}${toolsListSection}
 
         const searchResponse = selectReferences(
           parseSearchResults(result.stdout),
-          {
-            tools: deferredTools,
-            query,
-            fields,
-            maxResults: max_results,
-            minCoverage: initParams.minCoverage,
-            isPattern: true,
-          }
+          judged,
+          max_results,
+          minCoverage
         );
         const formattedOutput = `${warningMessage}${formatSearchResults(searchResponse, mcpNameFormat, filterNotes, undefined, codeOnlyTools, dispatch)}`;
 

@@ -215,6 +215,17 @@ export interface ToolSelection {
   related: string[];
 }
 
+/** 2 for a good match, 1 for a weak one, 0 for one that is not loaded. */
+export function gradeCandidate(
+  { certain, coverage }: ToolCandidate,
+  minCoverage: number = DEFAULT_MIN_COVERAGE
+): 0 | 1 | 2 {
+  if (certain === true || coverage >= Math.max(minCoverage, GOOD_COVERAGE)) {
+    return 2;
+  }
+  return coverage >= minCoverage ? 1 : 0;
+}
+
 /**
  * Decides which of the ranked candidates to load: every good match; failing that the best weak one;
  * failing that none.
@@ -228,9 +239,8 @@ export function selectFitting(
   others: readonly ToolCandidate[],
   minCoverage: number = DEFAULT_MIN_COVERAGE
 ): ToolSelection {
-  const goodCoverage = Math.max(minCoverage, GOOD_COVERAGE);
   const good = candidates.filter(
-    ({ certain, coverage }) => certain === true || coverage >= goodCoverage
+    (candidate) => gradeCandidate(candidate, minCoverage) === 2
   );
   if (good.length > 0) {
     return {
@@ -238,7 +248,9 @@ export function selectFitting(
       related: [],
     };
   }
-  const best = candidates.find(({ coverage }) => coverage >= minCoverage);
+  const best = candidates.find(
+    (candidate) => gradeCandidate(candidate, minCoverage) === 1
+  );
   return {
     load: new Set(best ? [best.name] : []),
     fit: best ? 'weak' : 'none',
