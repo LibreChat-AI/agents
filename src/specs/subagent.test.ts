@@ -164,6 +164,57 @@ describe('Subagent Integration', () => {
     expect(String(subagentResult!.content)).toContain('Paris');
   });
 
+  it('gives the parent the host words when a child fails halfway', async () => {
+    getChatModelClassSpy.mockImplementation(
+      (() =>
+        class extends FakeListChatModel {
+          constructor() {
+            super({ responses: [CHILD_RESPONSE] });
+          }
+
+          async *_streamResponseChunks(): AsyncGenerator<ChatGenerationChunk> {
+            yield new ChatGenerationChunk({
+              text: 'Partial',
+              message: new AIMessageChunk('Partial'),
+            });
+            throw Object.assign(new Error('upstream detail text'), {
+              status: 429,
+            });
+          }
+        }) as unknown as typeof providers.getChatModelClass
+    );
+    const causes: string[] = [];
+    const run = await Run.create<t.IState>({
+      runId: `subagent-failure-${Date.now()}`,
+      graphConfig: { type: 'standard', agents: [createParentAgent()] },
+      returnContent: true,
+      skipCleanup: true,
+      onSubagentExecutionFailure: (detail) => {
+        causes.push(detail.cause);
+        return 'Ask again later.';
+      },
+    });
+    run.Graph?.overrideTestModel(['Delegating.', 'Done.'], 10, [
+      {
+        id: 'call_failing',
+        name: Constants.SUBAGENT,
+        args: { description: 'Find it', subagent_type: 'researcher' },
+        type: 'tool_call',
+      },
+    ]);
+
+    await run.processStream(
+      { messages: [new HumanMessage('Find it')] },
+      callerConfig
+    );
+
+    const toolMessage = run
+      .getRunMessages()
+      ?.find((message) => message.getType() === 'tool');
+    expect(toolMessage?.content).toBe('Subagent error: Ask again later.');
+    expect(causes).toEqual(['rate_limited']);
+  });
+
   it('should not create subagent tool when no subagentConfigs', async () => {
     const agentWithoutSubagents: t.AgentInputs = {
       agentId: 'plain',

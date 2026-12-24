@@ -94,6 +94,7 @@ import type {
   SubagentResolutionCause,
   SubagentHostArgumentFailure,
   SubagentResolutionFailureHandler,
+  SubagentExecutionFailureHandler,
 } from './diagnostics';
 import type {
   SubagentResumeExecution,
@@ -125,18 +126,19 @@ import {
   SUBAGENT_RESUME_MANIFEST_CONFIG_KEY,
 } from './SubagentReplay';
 import {
+  logSubagentResolutionFailure,
+  describeSubagentExecutionFailure,
+  SubagentResolutionError,
+  getSubagentHostArgumentFailure,
+  getSubagentHostArgumentFailureMessage,
+} from './diagnostics';
+import {
   TOOL_REPLAY_CONFIGS_KEY,
   TOOL_PENDING_APPROVAL_KEY,
   rebindToolBatchReplayPayload,
   restoreToolReplayConfigs,
   getPublicToolInterruptPayload,
 } from '@/tools/toolBatchReplay';
-import {
-  logSubagentResolutionFailure,
-  SubagentResolutionError,
-  getSubagentHostArgumentFailure,
-  getSubagentHostArgumentFailureMessage,
-} from './diagnostics';
 import {
   getSubagentHostArgSpecs,
   resolveSubagentHostArgs,
@@ -188,7 +190,6 @@ export {
   resolveSubagentConfigEntries,
 } from './childGraphConfig';
 
-const ERROR_MESSAGE_MAX_CHARS = 200;
 const MAX_QUEUED_SUBAGENT_UPDATES = 64;
 const MAX_BACKGROUND_SUBAGENT_SEALS = 32;
 const SUBAGENT_UPDATE_HANDLER_TIMEOUT_MS = 5_000;
@@ -197,6 +198,8 @@ const SUBAGENT_CONFIG_CHANGED_MESSAGE =
   'Subagent error: Subagent configuration changed since this execution was paused.';
 const SUBAGENT_INVOCATION_CHANGED_MESSAGE =
   'Subagent error: Subagent invocation changed for this execution.';
+const BACKGROUND_PAUSE_MESSAGE =
+  'Background subagent cannot pause for human input. Run the tool in the foreground.';
 
 function isSubagentResolutionControlFlow(error: unknown): boolean {
   try {
@@ -1238,6 +1241,8 @@ export type SubagentExecutorOptions = {
   subagentContext?: SubagentContextAdapter;
   /** Host diagnostic sink and safe cause classifier for startup failures. */
   onResolutionFailure?: SubagentResolutionFailureHandler;
+  /** Host log for a failed execution, which also says how that failure reads. */
+  onExecutionFailure?: SubagentExecutionFailureHandler;
 };
 
 type DurableExecutionRecord = SubagentExecutionRecord<
@@ -1280,6 +1285,7 @@ export class SubagentExecutor {
   private readonly taskConfig?: SubagentTaskConfig;
   private readonly subagentContext?: SubagentContextAdapter;
   private readonly onResolutionFailure?: SubagentResolutionFailureHandler;
+  private readonly onExecutionFailure?: SubagentExecutionFailureHandler;
   private readonly executions: SubagentExecutionRegistry<
     SubagentExecuteResult,
     ResolvedSubagentConfig,
@@ -1329,6 +1335,7 @@ export class SubagentExecutor {
     this.taskConfig = options.taskConfig;
     this.subagentContext = options.subagentContext;
     this.onResolutionFailure = options.onResolutionFailure;
+    this.onExecutionFailure = options.onExecutionFailure;
     const rawRegistry = options.parentHandlerRegistry;
     if (typeof rawRegistry === 'function') {
       this.resolveParentHandlerRegistry = rawRegistry;
@@ -1593,6 +1600,7 @@ export class SubagentExecutor {
       usageSink: this.usageSink,
       subagentContext: this.subagentContext,
       onResolutionFailure: this.onResolutionFailure,
+      onExecutionFailure: this.onExecutionFailure,
       streamLimits: this.streamLimits,
       providerTextProtection: this.providerTextProtection,
       toolResultProtection: this.toolResultProtection,
@@ -3227,6 +3235,7 @@ export class SubagentExecutor {
       subagentExecutionContext: childExecutionContext,
       subagentContext: this.subagentContext,
       onSubagentResolutionFailure: this.onResolutionFailure,
+      onSubagentExecutionFailure: this.onExecutionFailure,
       ...(resumeExecution?.graphState.fadingTier == null
         ? {}
         : { fadingTier: resumeExecution.graphState.fadingTier }),
@@ -3634,10 +3643,10 @@ export class SubagentExecutor {
        * `cancelled` here.
        */
       const abortedBeforeError = childSignal.aborted;
-      if (isGraphInterrupt(error) && params.taskRuntime != null) {
-        error = new Error(
-          'Background subagent cannot pause for human input. Run the tool in the foreground.'
-        );
+      const pausedInBackground =
+        isGraphInterrupt(error) && params.taskRuntime != null;
+      if (pausedInBackground) {
+        error = new Error(BACKGROUND_PAUSE_MESSAGE);
       }
       if (isGraphInterrupt(error)) {
         const activeChildRun = execution.activeRun;
@@ -3676,7 +3685,26 @@ export class SubagentExecutor {
       ) {
         childBreaker.abort(error);
       }
-      const errorMessage = truncateErrorMessage(error);
+      /** The safety aborts and the pause refusal are written by this library. */
+      const errorMessage =
+        pausedInBackground ||
+        error instanceof StreamLimitExceededError ||
+        error instanceof ProviderTextProtectionError
+          ? (error as Error).message
+          : describeSubagentExecutionFailure(
+            subagentType,
+            error,
+            {
+              parentRunId: this.parentRunId,
+              parentAgentId: this.parentAgentId,
+              parentToolCallId,
+              threadId: params.threadId,
+              childRunId,
+              childThreadId,
+              taskId: params.taskRuntime?.taskId,
+            },
+            this.onExecutionFailure
+          );
       /**
        * `cancelled` vs `failed` mirrors `Run.resolveSweepStatus`: an aborted
        * child was stopped on purpose (caller abort, or a breaker trip from a
@@ -4954,14 +4982,6 @@ export function filterSubagentResult(messages: BaseMessage[]): string {
   }
 
   return 'Task completed';
-}
-
-function truncateErrorMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  if (message.length <= ERROR_MESSAGE_MAX_CHARS) {
-    return message;
-  }
-  return `${message.slice(0, ERROR_MESSAGE_MAX_CHARS)}...`;
 }
 
 /**

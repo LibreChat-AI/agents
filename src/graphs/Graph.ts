@@ -1494,6 +1494,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   readonly subagentExecutionContext?: t.SubagentExecutionContext;
   private readonly subagentContext?: t.SubagentContextAdapter;
   private readonly onSubagentResolutionFailure?: t.StandardGraphInput['onSubagentResolutionFailure'];
+  private readonly onSubagentExecutionFailure?: t.StandardGraphInput['onSubagentExecutionFailure'];
   /** See {@link t.StandardGraphInput.preemption}. */
   preemption?: t.StreamPreemption;
   /**
@@ -1690,6 +1691,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       subagentExecutionContext,
       subagentContext,
       onSubagentResolutionFailure,
+      onSubagentExecutionFailure,
       preemption,
       claimQueuedCompaction,
       streamLimits,
@@ -1723,6 +1725,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     this.subagentExecutionContext = subagentExecutionContext;
     this.subagentContext = subagentContext;
     this.onSubagentResolutionFailure = onSubagentResolutionFailure;
+    this.onSubagentExecutionFailure = onSubagentExecutionFailure;
     this.preemption = preemption;
     if (
       !this.subagentScope &&
@@ -5964,6 +5967,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           taskConfig: this.subagentTasks,
           subagentContext: this.subagentContext,
           onResolutionFailure: this.onSubagentResolutionFailure,
+          onExecutionFailure: this.onSubagentExecutionFailure,
           streamLimits: this.streamLimits,
           providerTextProtection: this.providerTextProtection,
           toolResultProtection: this.toolResultProtection,

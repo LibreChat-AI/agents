@@ -39,4 +39,7 @@ export type {
   SubagentResolutionContext,
   SubagentResolutionDiagnostic,
   SubagentResolutionFailureHandler,
+  SubagentExecutionCause,
+  SubagentExecutionDiagnostic,
+  SubagentExecutionFailureHandler,
 } from './diagnostics';

@@ -1,3 +1,4 @@
+import { GraphRecursionError } from '@langchain/langgraph';
 import type { SubagentHostArgs } from '@/types/graph';
 import {
   SubagentSettlementBindingError,
@@ -229,4 +230,121 @@ export function logSubagentResolutionFailure(
   // eslint-disable-next-line no-console
   console.warn('[SubagentExecutor] Subagent resolution failed', detail);
   return detail;
+}
+
+/** Why a subagent that had started then failed, as far as its error says. */
+export type SubagentExecutionCause =
+  | 'refused'
+  | 'rate_limited'
+  | 'step_limit'
+  | 'unavailable';
+
+const SUBAGENT_EXECUTION_MESSAGES = {
+  refused: 'The model provider refused the request.',
+  rate_limited: 'The model provider is limiting requests. Try again later.',
+  step_limit: 'The subagent reached its step limit before it finished.',
+  unavailable: 'The subagent could not complete the request.',
+} as const;
+
+const MAX_LOGGED_ERROR_CHARS = 2000;
+
+/** No received error text, writable error names, or stacks enter this payload. */
+export type SubagentExecutionDiagnostic = {
+  subagentType: string;
+  cause: SubagentExecutionCause;
+  status?: number;
+  message: (typeof SUBAGENT_EXECUTION_MESSAGES)[SubagentExecutionCause];
+} & Partial<SubagentResolutionContext>;
+
+/**
+ * The original error is private to the host, which logs it. Returns how the
+ * failure reads to the parent model and to observers of the run, or nothing to
+ * keep the neutral `message`.
+ */
+export type SubagentExecutionFailureHandler = (
+  detail: Readonly<SubagentExecutionDiagnostic>,
+  error: unknown
+) => string | void;
+
+type FailedRequest = {
+  status?: number;
+  statusCode?: number;
+  $metadata?: { httpStatusCode?: number };
+};
+
+function getFailureStatus(error: unknown): number | undefined {
+  try {
+    const failed = error as FailedRequest | null | undefined;
+    const status =
+      failed?.status ?? failed?.statusCode ?? failed?.$metadata?.httpStatusCode;
+    return typeof status === 'number' && Number.isInteger(status)
+      ? status
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function getExecutionCause(
+  error: unknown,
+  status: number | undefined
+): SubagentExecutionCause {
+  if (error instanceof GraphRecursionError) {
+    return 'step_limit';
+  }
+  if (status === 429) {
+    return 'rate_limited';
+  }
+  return status === 400 || status === 413 || status === 422
+    ? 'refused'
+    : 'unavailable';
+}
+
+function getLoggedError(error: unknown): string {
+  try {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.slice(0, MAX_LOGGED_ERROR_CHARS);
+  } catch {
+    return 'UndescribableError';
+  }
+}
+
+/**
+ * How a failed execution reads wherever it is reported. A provider's text never
+ * does unless the host chooses it: without a handler the error goes to the log.
+ */
+export function describeSubagentExecutionFailure(
+  subagentType: string,
+  error: unknown,
+  context?: SubagentResolutionContext,
+  onExecutionFailure?: SubagentExecutionFailureHandler
+): string {
+  const status = getFailureStatus(error);
+  const cause = getExecutionCause(error, status);
+  const detail: SubagentExecutionDiagnostic = {
+    ...context,
+    subagentType,
+    cause,
+    ...(status == null ? {} : { status }),
+    message: SUBAGENT_EXECUTION_MESSAGES[cause],
+  };
+  if (onExecutionFailure == null) {
+    // eslint-disable-next-line no-console
+    console.warn('[SubagentExecutor] Subagent execution failed', {
+      ...detail,
+      error: getLoggedError(error),
+    });
+    return detail.message;
+  }
+  try {
+    const reported = onExecutionFailure(Object.freeze({ ...detail }), error);
+    if (typeof reported === 'string' && reported.trim() !== '') {
+      return reported;
+    }
+  } catch {
+    // A broken handler must not replace or expose the original failure.
+    // eslint-disable-next-line no-console
+    console.warn('[SubagentExecutor] Subagent execution failed', detail);
+  }
+  return detail.message;
 }

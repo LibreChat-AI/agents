@@ -1,10 +1,14 @@
 import { createHash } from 'node:crypto';
 import { describe, it, expect, beforeEach } from '@jest/globals';
-import { GraphInterrupt, MemorySaver } from '@langchain/langgraph';
 import { AsyncLocalStorageProviderSingleton } from '@langchain/core/singletons';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
-import type { LLMResult } from '@langchain/core/outputs';
+import {
+  GraphInterrupt,
+  MemorySaver,
+  GraphRecursionError,
+} from '@langchain/langgraph';
 import type { BaseMessage } from '@langchain/core/messages';
+import type { LLMResult } from '@langchain/core/outputs';
 import type {
   AgentInputs,
   GraphSubagentConfig,
@@ -30,10 +34,10 @@ import {
   summarizeEvent,
 } from '../subagent';
 import { sanitizeForwardedSubagentUpdateData } from '../subagent/SubagentExecutor';
-import { TOOL_REPLAY_CONFIGS_KEY } from '../toolBatchReplay';
 import { SUBAGENT_PARENT_BATCH_CONFIG_KEY } from '../subagent/SubagentReplay';
 import { Constants, Providers, GraphEvents, StepTypes } from '@/common';
 import { StreamLimitExceededError } from '@/llm/streamLimits';
+import { TOOL_REPLAY_CONFIGS_KEY } from '../toolBatchReplay';
 import { stableStringify } from '../eagerEventExecution';
 import { AgentContext } from '@/agents/AgentContext';
 import { HookRegistry } from '@/hooks/HookRegistry';
@@ -61,8 +65,12 @@ const makeConfig = (
   ...overrides,
 });
 
-const makeAgentContexts = ({ agents }: StandardGraphInput): Map<string, AgentContext> =>
-  new Map(agents.map(agent => [agent.agentId, AgentContext.fromConfig(agent)]));
+const makeAgentContexts = ({
+  agents,
+}: StandardGraphInput): Map<string, AgentContext> =>
+  new Map(
+    agents.map((agent) => [agent.agentId, AgentContext.fromConfig(agent)])
+  );
 
 describe('filterSubagentResult', () => {
   it('treats a result member with no new AI message as textless completion', () => {
@@ -771,7 +779,11 @@ describe('SubagentExecutor', () => {
     const hooks = new HookRegistry();
     hooks.register('SubagentStart', {
       internal: true,
-      hooks: [async () => { throw new Error('authorization unavailable'); }],
+      hooks: [
+        async () => {
+          throw new Error('authorization unavailable');
+        },
+      ],
     });
     const createChildGraph = jest.fn(makeNoopGraphFactory());
     const executor = createExecutor({
@@ -788,10 +800,14 @@ describe('SubagentExecutor', () => {
         parentToolCallId: 'call_start_policy_failure',
       })
     ) as { background_task_id: string };
-    await waitForTask(store, response.background_task_id, (status) => status === 'error');
-    expect(store.get('owner:conversation', response.background_task_id)?.error).toContain(
-      'Subagent start policy could not be evaluated'
+    await waitForTask(
+      store,
+      response.background_task_id,
+      (status) => status === 'error'
     );
+    expect(
+      store.get('owner:conversation', response.background_task_id)?.error
+    ).toContain('Subagent start policy could not be evaluated');
     expect(createChildGraph).toHaveBeenCalledTimes(1);
   });
 
@@ -1546,7 +1562,10 @@ describe('SubagentExecutor', () => {
 
     expect(
       store.claim('owner:conversation', response.background_task_id)
-    ).toMatchObject({ status: 'error', error: 'provider failed' });
+    ).toMatchObject({
+      status: 'error',
+      error: 'The subagent could not complete the request.',
+    });
   });
 
   it('reserves recursion headroom for every detached preemption seal', async () => {
@@ -1879,19 +1898,47 @@ describe('SubagentExecutor', () => {
   });
 
   it('retains the designated graph result when recovering an already completed child checkpoint', async () => {
-    const graphConfig: GraphSubagentConfig = { kind: 'graph', type: 'recovered-team', name: 'Recovered', description: 'Already completed', agents: [makeChildInputs('entry'), makeChildInputs('result')], edges: [{ from: 'entry', to: 'result', edgeType: 'direct' }], entryAgentId: 'entry', resultAgentId: 'result' };
+    const graphConfig: GraphSubagentConfig = {
+      kind: 'graph',
+      type: 'recovered-team',
+      name: 'Recovered',
+      description: 'Already completed',
+      agents: [makeChildInputs('entry'), makeChildInputs('result')],
+      edges: [{ from: 'entry', to: 'result', edgeType: 'direct' }],
+      entryAgentId: 'entry',
+      resultAgentId: 'result',
+    };
     const finalMessage = new AIMessage('Designated graph result');
     const invoke = jest.fn();
     const updateState = jest.fn().mockResolvedValue({});
     const executor = createExecutor({
       configs: new Map([[graphConfig.type, graphConfig]]),
       humanInTheLoop: { enabled: true },
-      createChildGraphByKind: () => ({
-        createWorkflow: () => ({ getState: jest.fn().mockResolvedValue({ values: { messages: [new AIMessage('Worker output'), finalMessage], subagentResult: { agentId: 'result', message: finalMessage } }, next: [], tasks: [] }), invoke, updateState }),
-        clearHeavyState: jest.fn(),
-      }) as unknown as StandardGraph,
+      createChildGraphByKind: () =>
+        ({
+          createWorkflow: () => ({
+            getState: jest
+              .fn()
+              .mockResolvedValue({
+                values: {
+                  messages: [new AIMessage('Worker output'), finalMessage],
+                  subagentResult: { agentId: 'result', message: finalMessage },
+                },
+                next: [],
+                tasks: [],
+              }),
+            invoke,
+            updateState,
+          }),
+          clearHeavyState: jest.fn(),
+        }) as unknown as StandardGraph,
     });
-    const result = await executor.execute({ description: 'Recover the team', subagentType: graphConfig.type, threadId: 'recovered-team-thread', parentToolCallId: 'recovered-spawn' });
+    const result = await executor.execute({
+      description: 'Recover the team',
+      subagentType: graphConfig.type,
+      threadId: 'recovered-team-thread',
+      parentToolCallId: 'recovered-spawn',
+    });
     expect(result.content).toBe('Designated graph result');
     expect(invoke).not.toHaveBeenCalled();
     expect(updateState).toHaveBeenCalled();
@@ -2019,7 +2066,9 @@ describe('SubagentExecutor', () => {
       parentToolCallId: call.id,
       parentConfigurable: runnableConfig.configurable,
     });
-    expect(result.content).toBe('Subagent error: child failed');
+    expect(result.content).toBe(
+      'Subagent error: The subagent could not complete the request.'
+    );
 
     await executor.persistSettledToolOutput(call, runnableConfig, {
       output: new ToolMessage({
@@ -2035,7 +2084,9 @@ describe('SubagentExecutor', () => {
       humanInTheLoop: { enabled: true },
     }).getSettledToolOutput(call, runnableConfig);
     expect(invoke).toHaveBeenCalledTimes(1);
-    expect(restored?.output.content).toBe('Subagent error: child failed');
+    expect(restored?.output.content).toBe(
+      'Subagent error: The subagent could not complete the request.'
+    );
   });
 
   it('continues a recovered in-progress child without reseeding its task', async () => {
@@ -2947,7 +2998,7 @@ describe('SubagentExecutor', () => {
     });
   });
 
-  it('returns error message when child graph throws', async () => {
+  it('returns an error result when child graph throws', async () => {
     const executor = createExecutor({
       createChildGraph: makeThrowingGraphFactory(
         new Error('Graph recursion limit reached')
@@ -2960,44 +3011,154 @@ describe('SubagentExecutor', () => {
     });
 
     expect(result.content).toContain('Subagent error');
-    expect(result.content).toContain('Graph recursion limit reached');
     expect(result.messages).toEqual([]);
   });
 
-  it('truncates long error messages to 200 chars', async () => {
-    const longMessage = 'x'.repeat(500);
-    const executor = createExecutor({
-      createChildGraph: makeThrowingGraphFactory(new Error(longMessage)),
-    });
+  const unavailable = 'The subagent could not complete the request.';
+  const refused = 'The model provider refused the request.';
+  const busy = 'The model provider is limiting requests. Try again later.';
 
+  async function executeFailing(
+    error: Error,
+    overrides: Partial<ConstructorParameters<typeof SubagentExecutor>[0]> = {}
+  ): Promise<{ content: string; update?: SubagentUpdateEvent }> {
+    const events: SubagentUpdateEvent[] = [];
+    const registry = new HandlerRegistry();
+    registry.register(GraphEvents.ON_SUBAGENT_UPDATE, {
+      handle: (_event, data): void => {
+        events.push(data as SubagentUpdateEvent);
+      },
+    });
+    const executor = createExecutor({
+      createChildGraph: makeThrowingGraphFactory(error),
+      parentHandlerRegistry: registry,
+      ...overrides,
+    });
     const result = await executor.execute({
       description: 'Do something',
       subagentType: 'researcher',
+      parentToolCallId: 'call_failing',
     });
+    return {
+      content: result.content,
+      update: events.find((event) => event.phase === 'error'),
+    };
+  }
 
-    /**
-     * Expected composition: "Subagent error: " (16) + 200 truncated chars + "..." (3) = 219.
-     * Assert the exact envelope to catch regressions in the truncation constant.
-     */
-    const MAX_TRUNCATED_LENGTH = 'Subagent error: '.length + 200 + '...'.length;
-    expect(result.content.length).toBe(MAX_TRUNCATED_LENGTH);
-    expect(result.content.startsWith('Subagent error: ')).toBe(true);
-    expect(result.content.endsWith('...')).toBe(true);
+  it.each([
+    ['a refused request', { status: 400 }, refused],
+    ['an oversized request', { $metadata: { httpStatusCode: 413 } }, refused],
+    ['a rate limit', { status: 429 }, busy],
+    ['a rejected key', { status: 401 }, unavailable],
+    ['a provider outage', { statusCode: 503 }, unavailable],
+    ['a failure with no status', {}, unavailable],
+  ])(
+    'describes %s without repeating its error',
+    async (_, details, message) => {
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const error = Object.assign(new Error('upstream detail text'), details);
+
+      const { content, update } = await executeFailing(error);
+
+      expect(content).toBe(`Subagent error: ${message}`);
+      expect(update?.label).toBe(`Subagent "researcher" errored: ${message}`);
+      expect(update?.data).toEqual({ message });
+    }
+  );
+
+  it('says that a child reached its step limit', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const { content } = await executeFailing(
+      new GraphRecursionError('Recursion limit of 3 reached')
+    );
+
+    expect(content).toBe(
+      'Subagent error: The subagent reached its step limit before it finished.'
+    );
   });
 
-  it('does not truncate short error messages', async () => {
-    const shortMessage = 'brief error detail';
+  it('hands the host handler to nested and detached children', async () => {
+    const onExecutionFailure = jest.fn<string, [unknown, unknown]>(
+      () => 'Try the other agent.'
+    );
+    const inputs: StandardGraphInput[] = [];
+    const store = new InMemorySubagentTaskStore();
+    const failing = makeThrowingGraphFactory(new Error('upstream detail text'));
     const executor = createExecutor({
-      createChildGraph: makeThrowingGraphFactory(new Error(shortMessage)),
+      onExecutionFailure,
+      taskConfig: { store, scopeId: 'owner:conversation' },
+      createChildGraph: (input): StandardGraph => {
+        inputs.push(input);
+        return failing();
+      },
     });
 
-    const result = await executor.execute({
-      description: 'Do something',
-      subagentType: 'researcher',
+    const response = JSON.parse(
+      executor.executeInBackground({
+        description: 'Try the provider.',
+        subagentType: 'researcher',
+        parentToolCallId: 'call_detached',
+      })
+    ) as { background_task_id: string };
+    await waitForTask(
+      store,
+      response.background_task_id,
+      (status) => status === 'error'
+    );
+
+    expect(inputs[0]?.onSubagentExecutionFailure).toBe(onExecutionFailure);
+    expect(
+      store.claim('owner:conversation', response.background_task_id)
+    ).toMatchObject({ status: 'error', error: 'Try the other agent.' });
+  });
+
+  it('reads as the host says, for the result and the update alike', async () => {
+    const error = Object.assign(new Error('upstream detail text'), {
+      status: 429,
+    });
+    const onExecutionFailure = jest.fn<string, [unknown, unknown]>(
+      () => 'Try the other agent.'
+    );
+
+    const { content, update } = await executeFailing(error, {
+      onExecutionFailure,
     });
 
-    expect(result.content).toBe(`Subagent error: ${shortMessage}`);
-    expect(result.content.endsWith('...')).toBe(false);
+    expect(content).toBe('Subagent error: Try the other agent.');
+    expect(update?.data).toEqual({ message: 'Try the other agent.' });
+    expect(onExecutionFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        subagentType: 'researcher',
+        cause: 'rate_limited',
+        status: 429,
+        message: busy,
+        parentToolCallId: 'call_failing',
+      }),
+      error
+    );
+  });
+
+  it.each<[string, () => string | void]>([
+    ['returns nothing', (): void => undefined],
+    ['returns blank text', (): string => '  '],
+    [
+      'throws',
+      (): never => {
+        throw new Error('handler detail text');
+      },
+    ],
+  ])('keeps the neutral text when the host %s', async (_, handler) => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const { content } = await executeFailing(
+      new Error('upstream detail text'),
+      {
+        onExecutionFailure: handler,
+      }
+    );
+
+    expect(content).toBe(`Subagent error: ${unavailable}`);
   });
 
   it('builds child with decremented maxSubagentDepth when allowNested=true', async () => {
@@ -4330,16 +4491,29 @@ describe('SubagentExecutor', () => {
       });
       const childEvent = {
         dispatched_at: 1_200,
-        toolCalls: [{ id: 'child_call', name: 'search', stepId: 'child_step', args: { secret: 'never' } }],
+        toolCalls: [
+          {
+            id: 'child_call',
+            name: 'search',
+            stepId: 'child_step',
+            args: { secret: 'never' },
+          },
+        ],
       };
       const factory: () => StandardGraph = (): StandardGraph =>
         ({
           createWorkflow: (): { invoke: jest.Mock } => ({
             invoke: jest.fn().mockImplementation(async (_state, options) => {
               const forwarder = options.callbacks[0] as {
-                handleCustomEvent: (event: string, data: unknown) => Promise<void>;
+                handleCustomEvent: (
+                  event: string,
+                  data: unknown
+                ) => Promise<void>;
               };
-              await forwarder.handleCustomEvent(GraphEvents.ON_TOOL_CALLS_DISPATCHED, childEvent);
+              await forwarder.handleCustomEvent(
+                GraphEvents.ON_TOOL_CALLS_DISPATCHED,
+                childEvent
+              );
               return { messages: [new AIMessage('ok')] };
             }),
           }),
@@ -4349,13 +4523,21 @@ describe('SubagentExecutor', () => {
         createChildGraph: factory,
         parentHandlerRegistry: registry,
       });
-      await executor.execute({ description: 'Task', subagentType: 'researcher' });
-      expect(updates).toContainEqual(expect.objectContaining({
-        phase: 'tool_calls_dispatched',
-        data: { dispatched_at: 1_200, toolCalls: [
-          { id: 'child_call', name: 'search', stepId: 'child_step' },
-        ] },
-      }));
+      await executor.execute({
+        description: 'Task',
+        subagentType: 'researcher',
+      });
+      expect(updates).toContainEqual(
+        expect.objectContaining({
+          phase: 'tool_calls_dispatched',
+          data: {
+            dispatched_at: 1_200,
+            toolCalls: [
+              { id: 'child_call', name: 'search', stepId: 'child_step' },
+            ],
+          },
+        })
+      );
     });
 
     it('routes child ON_TOOL_EXECUTE dispatches through the parent registry', async () => {
@@ -5047,14 +5229,18 @@ describe('SubagentExecutor', () => {
         parentToolCallId: 'call_err',
       });
 
-      expect(result.content).toContain('Subagent error: recursion limit');
+      expect(result.content).toBe(
+        'Subagent error: The subagent could not complete the request.'
+      );
       const phases = events.map((e) => (e as { phase: string }).phase);
       expect(phases).toContain('start');
       expect(phases).toContain('error');
       const errEvent = events.find(
         (e) => (e as { phase: string }).phase === 'error'
       ) as { data?: { message?: string }; parentToolCallId?: string };
-      expect(errEvent.data?.message).toContain('recursion limit');
+      expect(errEvent.data?.message).toBe(
+        'The subagent could not complete the request.'
+      );
       expect(errEvent.parentToolCallId).toBe('call_err');
     });
   });
