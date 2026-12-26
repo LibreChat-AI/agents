@@ -85,6 +85,7 @@ async function compact({
   instructions = 'Answer briefly.',
   signal,
   model = new SummaryModel(),
+  fallback = new SummaryModel(),
 }: {
   head: BaseMessage[];
   reason?: t.SummarizationNodeInput['reason'];
@@ -94,8 +95,8 @@ async function compact({
   instructions?: string;
   signal?: AbortSignal;
   model?: SummaryModel;
+  fallback?: SummaryModel;
 }) {
-  const fallback = new SummaryModel();
   const agentContext = AgentContext.fromConfig(
     {
       agentId: 'queued-overflow',
@@ -299,6 +300,26 @@ describe('queued compaction of a history larger than one summary request', () =>
 
     expect(model.requests).toHaveLength(0);
     expect(ids(sent(fallback))).toEqual(expect.arrayContaining(ids(head)));
+  });
+
+  it('summarizes what fits when the larger fallback fails', async () => {
+    const fallback = new SummaryModel();
+    fallback.failure = () => new Error('Unavailable');
+    const window = (maxContextTokens: number): t.FallbackConfig => ({
+      provider: Providers.OPENAI,
+      maxContextTokens,
+      clientOptions: { model: 'fallback' },
+    });
+    const { agentContext, model } = await compact({
+      head: turns(),
+      fallback,
+      fallbacks: [window(100_000), window(900)],
+    });
+
+    expect(fallback.requests).toHaveLength(1);
+    expect(model.requests).toHaveLength(1);
+    expect(sent(model).at(-1)?.id).toBe('answer-19');
+    expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
   });
 
   it('keeps the history when not even the newest message fits', async () => {

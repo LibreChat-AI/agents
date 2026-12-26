@@ -80,7 +80,7 @@ When summarization fires:
 
 - The **entire conversation** (un-masked originals from the snapshot) is sent to the summarizer — not just the dropped messages.
 - The summarizer produces a structured checkpoint covering the full conversation history.
-- A queued compaction (claimed through `claimQueuedCompaction`) reads the unpruned history, which can be larger than one summary request. Tool output is shortened first. If that is not enough, the newest part that fits is summarized, led by the user message that opened its first turn when both fit, and a warning reports how many older messages were left out. Manual, trigger and overflow compaction still keep their window whole or leave the history unchanged.
+- A queued compaction (claimed through `claimQueuedCompaction`) reads the unpruned history, which can be larger than one summary request. Tool output is shortened first. If that is not enough, the newest part that fits is summarized, led by the user message that opened its first turn when both fit, and a warning reports how many older messages were left out. A fallback with a larger window is offered the whole history first. Manual, trigger and overflow compaction still keep their window whole or leave the history unchanged.
 - Graph state is wiped completely (`createRemoveAllMessage()`) — no surviving messages.
 - The summary is stored on `AgentContext` but **not** injected into the system prompt (doesn't inflate `instructionTokens`).
 

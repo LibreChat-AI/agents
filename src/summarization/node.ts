@@ -487,14 +487,14 @@ function resolveSummaryOutputReserve(model: t.ChatModel): number {
   throw new SummarizationInputTooLargeError();
 }
 
-/** Whether any fallback declares a larger window than this one. */
+/** Whether a fallback declares a larger window than this one. */
 function holdsMore(
-  fallbacks: ReadonlyArray<{ maxContextTokens?: number }>,
+  fallback: { maxContextTokens?: number },
   maxContextTokens: number | undefined
 ): boolean {
-  if (maxContextTokens == null) return false;
-  return fallbacks.some(
-    (fallback) => (fallback.maxContextTokens ?? 0) > maxContextTokens
+  return (
+    maxContextTokens != null &&
+    (fallback.maxContextTokens ?? 0) > maxContextTokens
   );
 }
 
@@ -1074,6 +1074,10 @@ async function runSummarizationAttempts(
     clientConfig.clientOptions as unknown as t.LLMConfig | undefined
   )?.fallbacks;
   const fallbacks = Array.isArray(rawFallbacks) ? rawFallbacks : [];
+  /** A fallback with a larger window is offered the whole history first. */
+  const deferred = fallbacks.some((fallback) =>
+    holdsMore(fallback, agentContext.maxContextTokens)
+  );
 
   try {
     /**
@@ -1120,10 +1124,7 @@ async function runSummarizationAttempts(
               usage,
             }),
           shrinkInput,
-          /** A fallback with a larger window is offered the whole history first. */
-          allowOmission:
-            allowOmission === true &&
-            !holdsMore(fallbacks, agentContext.maxContextTokens),
+          allowOmission: allowOmission === true && !deferred,
           outputTokens: clientConfig.effectiveMaxSummaryTokens,
           clientOptions: clientConfig.clientOptions as t.ClientOptions,
           model: summarizationModel,
@@ -1301,7 +1302,9 @@ async function runSummarizationAttempts(
               provider,
               onOmit:
                 allowOmission === true &&
-                !holdsMore(boundedFallbacks, maxContextTokens)
+                !boundedFallbacks.some((other) =>
+                  holdsMore(other, maxContextTokens)
+                )
                   ? (omitted: number): void => {
                     fallbackOmitted = omitted;
                   }
@@ -1416,6 +1419,30 @@ async function runSummarizationAttempts(
           ...fbDescribed.data,
         });
       }
+    }
+    /** Nothing with a larger window answered: summarize what fits on the others. */
+    if (
+      !summaryText &&
+      allowOmission === true &&
+      deferred &&
+      primaryError instanceof SummarizationInputTooLargeError
+    ) {
+      return runSummarizationAttempts(
+        {
+          ...params,
+          clientConfig: {
+            ...clientConfig,
+            clientOptions: {
+              ...clientConfig.clientOptions,
+              fallbacks: fallbacks.filter(
+                (fallback) =>
+                  !holdsMore(fallback, agentContext.maxContextTokens)
+              ),
+            },
+          },
+        },
+        deltas
+      );
     }
     if (!summaryText) {
       log(
