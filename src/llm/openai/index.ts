@@ -59,6 +59,12 @@ import {
   OPENAI_CHAT_SEQUENTIAL_STREAMED_TOOL_CALL_ADAPTER,
 } from '@/tools/streamedToolCallSeals';
 import {
+  isReasoningModel,
+  hasToolCallThoughtSignatures,
+  hasRawToolCallThoughtSignature,
+  _convertMessagesToOpenAIParams,
+} from './utils';
+import {
   getResponsesReplayOrigin,
   createResponsesOutputGate,
   OPENAI_RESPONSES_ORIGIN_KEY,
@@ -74,16 +80,18 @@ import {
   getReasoningKwargsText,
 } from '@/llm/stream/chunkAdapters';
 import {
+  dropRepeatedScalarMetadata,
+  OPENAI_TOOL_CALL_SIGNATURE_ORIGIN_KEY,
+} from './streamMetadata';
+import {
   projectStableInstructions,
   supportsStableBreakpoint,
 } from '@/messages/stableInstructions';
 import { registerProviderTextChunkConstructor } from '@/llm/providerTextChunk';
 import { createResponsesToolArgumentConverter } from './responseToolArguments';
-import { isReasoningModel, _convertMessagesToOpenAIParams } from './utils';
 import { smoothStream, resolveStreamDelay } from '@/llm/stream/smoother';
 import { INTENT_ARG, isIntentLabelProperty } from '@/tools/intentArg';
 import { responsesSummaryText } from '@/messages/reasoningTypes';
-import { dropRepeatedScalarMetadata } from './streamMetadata';
 
 // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
 const iife = <T>(fn: () => T) => fn();
@@ -2027,13 +2035,36 @@ function stampSequentialStreamedToolCallAdapter(
   return message;
 }
 
-function isOfficialOpenAIBaseURL(baseURL: string | null | undefined): boolean {
+function resolveOpenAIBaseURL(baseURL: string | null | undefined): string {
   // The OpenAI SDK falls back to OPENAI_BASE_URL when the client has no
   // explicit baseURL, so an unset constructor value can still route to an
   // OpenAI-compatible endpoint.
-  const effectiveBaseURL =
-    baseURL != null && baseURL !== '' ? baseURL : process.env.OPENAI_BASE_URL;
-  if (effectiveBaseURL == null || effectiveBaseURL === '') {
+  return baseURL != null && baseURL !== ''
+    ? baseURL
+    : (process.env.OPENAI_BASE_URL ?? '');
+}
+
+function stampToolCallSignatureOrigin<T extends BaseMessage>(
+  message: T,
+  origin: string | undefined
+): T {
+  if (origin == null) {
+    return message;
+  }
+  const responseMetadata = {
+    ...message.response_metadata,
+    [OPENAI_TOOL_CALL_SIGNATURE_ORIGIN_KEY]: origin,
+  };
+  message.response_metadata = responseMetadata;
+  if (!(message instanceof AIMessageChunk)) {
+    message.lc_kwargs.response_metadata = responseMetadata;
+  }
+  return message;
+}
+
+function isOfficialOpenAIBaseURL(baseURL: string | null | undefined): boolean {
+  const effectiveBaseURL = resolveOpenAIBaseURL(baseURL);
+  if (effectiveBaseURL === '') {
     return true;
   }
   // Compared through the URL parser rather than textually: it normalizes the
@@ -2209,6 +2240,17 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
     );
   }
 
+  private get toolCallSignatureOrigin(): string | undefined {
+    if (this.firstPartyEndpoint === true) {
+      return undefined;
+    }
+    const baseURL = resolveOpenAIBaseURL(this.clientConfig.baseURL);
+    if (isOfficialOpenAIBaseURL(baseURL)) {
+      return undefined;
+    }
+    return getResponsesReplayOrigin(this.model, baseURL);
+  }
+
   protected _convertCompletionsDeltaToBaseMessageChunk(
     delta: Record<string, unknown>,
     rawResponse: OpenAIClient.Chat.Completions.ChatCompletionChunk,
@@ -2226,6 +2268,12 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
     if (isOfficialOpenAIBaseURL(this.clientConfig.baseURL)) {
       return stampSequentialStreamedToolCallAdapter(message);
     }
+    if (hasRawToolCallThoughtSignature(message)) {
+      return stampToolCallSignatureOrigin(
+        message,
+        this.toolCallSignatureOrigin
+      );
+    }
     return message;
   }
 
@@ -2233,10 +2281,29 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
     message: OpenAIClient.ChatCompletionMessage,
     rawResponse: OpenAIClient.ChatCompletion
   ): BaseMessage {
-    return attachLibreChatMessageFields(
+    const baseMessage = attachLibreChatMessageFields(
       super._convertCompletionsMessageToBaseMessage(message, rawResponse),
       message as unknown as Record<string, unknown>,
       rawResponse
+    );
+    if (hasRawToolCallThoughtSignature(baseMessage)) {
+      return stampToolCallSignatureOrigin(
+        baseMessage,
+        this.toolCallSignatureOrigin
+      );
+    }
+    return baseMessage;
+  }
+
+  /** Gemini thought signatures only survive LibreChat's message conversion. */
+  private usesLibreChatMessageParams(
+    messages: BaseMessage[],
+    toolCallSignatureOrigin: string | undefined
+  ): boolean {
+    return (
+      this.includeReasoningContent === true ||
+      this.includeReasoningDetails === true ||
+      hasToolCallThoughtSignatures(messages, toolCallSignatureOrigin)
     );
   }
 
@@ -2247,10 +2314,10 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
   ): Promise<ChatResult> {
     options.signal?.throwIfAborted();
     const params = this.invocationParams(options);
+    const toolCallSignatureOrigin = this.toolCallSignatureOrigin;
     if (
       params.stream !== true &&
-      this.includeReasoningContent !== true &&
-      this.includeReasoningDetails !== true
+      !this.usesLibreChatMessageParams(messages, toolCallSignatureOrigin)
     ) {
       return super._generate(messages, options, runManager);
     }
@@ -2311,6 +2378,7 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
         includeReasoningDetails: this.includeReasoningDetails,
         convertReasoningDetailsToContent: this.convertReasoningDetailsToContent,
         preserveToolCacheControl: this.preserveToolCacheControl,
+        toolCallSignatureOrigin,
       }
     );
     const data = await this.completionWithRetry(
@@ -2420,10 +2488,8 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
     options: this['ParsedCallOptions'],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    if (
-      this.includeReasoningContent !== true &&
-      this.includeReasoningDetails !== true
-    ) {
+    const toolCallSignatureOrigin = this.toolCallSignatureOrigin;
+    if (!this.usesLibreChatMessageParams(messages, toolCallSignatureOrigin)) {
       yield* super._streamResponseChunks(messages, options, runManager);
       return;
     }
@@ -2434,6 +2500,7 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
         includeReasoningDetails: this.includeReasoningDetails,
         convertReasoningDetailsToContent: this.convertReasoningDetailsToContent,
         preserveToolCacheControl: this.preserveToolCacheControl,
+        toolCallSignatureOrigin,
       });
 
     const params = {
