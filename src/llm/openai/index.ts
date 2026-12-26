@@ -3965,24 +3965,22 @@ export class ChatXAI extends OriginalChatXAI {
 
   constructor(
     fields?: Partial<ChatXAIInput> & {
-      configuration?: { baseURL?: string };
-      clientConfig?: { baseURL?: string };
+      configuration?: t.ClientOptions;
+      clientConfig?: t.ClientOptions;
       _lc_stream_delay?: number;
     }
   ) {
     super(fields);
     this._lc_stream_delay = resolveStreamDelay(fields?._lc_stream_delay);
-    const customBaseURL =
-      fields?.configuration?.baseURL ?? fields?.clientConfig?.baseURL;
-    if (customBaseURL != null && customBaseURL) {
-      this.clientConfig = {
-        ...this.clientConfig,
-        baseURL: customBaseURL,
-      };
-      // Reset the client to force recreation with new config
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      this.client = undefined as any;
-    }
+    /** LangChain's xAI client replaces `configuration` with its own base URL, so it is applied here. */
+    const baseURL =
+      fields?.configuration?.baseURL ?? fields?.clientConfig?.baseURL ?? '';
+    this.clientConfig = {
+      ...this.clientConfig,
+      ...fields?.clientConfig,
+      ...fields?.configuration,
+      baseURL: baseURL === '' ? this.clientConfig.baseURL : baseURL,
+    };
   }
 
   static lc_name(): 'LibreChatXAI' {
