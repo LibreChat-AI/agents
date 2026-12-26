@@ -3,6 +3,7 @@ import {
   AIMessage,
   AIMessageChunk,
   ToolMessage,
+  HumanMessage,
 } from '@langchain/core/messages';
 import type {
   Content,
@@ -12,6 +13,7 @@ import {
   convertResponseContentToChatGenerationChunk,
   mapGenerateContentResultToChatResult,
   convertMessageContentToParts,
+  convertBaseMessagesToContent,
   dropUnsupportedModelTurnPrefill,
   rejectsModelTurnPrefill,
   isGemini3PlusModel,
@@ -374,6 +376,64 @@ describe('convertResponseContentToChatGenerationChunk seal metadata', () => {
     expect(metadata[STREAMED_TOOL_CALL_ADAPTER_METADATA_KEY]).toBeUndefined();
     expect(metadata[STREAMED_TOOL_CALL_SEAL_METADATA_KEY]).toBeUndefined();
   });
+});
+
+describe('Gemini code execution replay', () => {
+  const executableCode = {
+    executableCode: { language: 'PYTHON', code: 'print(1 + 1)' },
+    thoughtSignature: 'code-signature',
+  };
+  const codeExecutionResult = {
+    codeExecutionResult: { outcome: 'OUTCOME_OK', output: '2\n' },
+  };
+  const inlineData = {
+    inlineData: { mimeType: 'image/png', data: 'iVBORw0=' },
+  };
+  const answer = { text: 'The answer is 2.' };
+  const call = { functionCall: { name: 'lookup', args: { q: 'two' } } };
+
+  test.each(['gemini-2.5-flash', 'gemini-3.5-flash'])(
+    'replays code, output and chart parts natively beside a %s tool call',
+    (model) => {
+      let message = new AIMessageChunk('');
+      for (const [index, part] of [
+        executableCode,
+        codeExecutionResult,
+        inlineData,
+        answer,
+        call,
+      ].entries()) {
+        const chunk = convertResponseContentToChatGenerationChunk(
+          buildResponse([part]),
+          { index, model }
+        );
+        message = message.concat(asAIMessageChunk(chunk?.message));
+      }
+
+      const parts = convertBaseMessagesToContent(
+        [
+          new HumanMessage('Compute and look it up.'),
+          message,
+          new ToolMessage({
+            content: 'found',
+            name: 'lookup',
+            tool_call_id: message.tool_calls?.[0].id ?? '',
+          }),
+        ],
+        true,
+        false,
+        model
+      )?.[1].parts;
+
+      expect(parts?.slice(0, 4)).toEqual([
+        executableCode,
+        codeExecutionResult,
+        inlineData,
+        answer,
+      ]);
+      expect(parts?.[4]).toMatchObject(call);
+    }
+  );
 });
 
 describe('rejectsModelTurnPrefill', () => {

@@ -217,6 +217,7 @@ import { createLocalCodingToolBundle } from '@/tools/local/LocalCodingTools';
 import { SUBAGENT_REPLAY_CONTROLLER } from '@/tools/subagent/SubagentReplay';
 import { resolveEffectiveToolDefinition } from '@/tools/CallerCapabilities';
 import { applyGraphRuntimeConfig } from '@/graphs/applyGraphRuntimeConfig';
+import { toCodeExecutionDisplayContent } from '@/llm/google/codeExecution';
 import { isFadingTier, isInformativeFadingTier } from '@/messages/fading';
 import { createContextPressureMeter } from '@/llm/contextPressureMeter';
 import { safeDispatchCustomEvent, emitAgentLog } from '@/utils/events';
@@ -437,6 +438,17 @@ function getMessageDeltaContent(
   }
   if (content.length === 0) {
     return undefined;
+  }
+  const codeExecutionContent = isGoogleLike(provider)
+    ? toCodeExecutionDisplayContent(content as t.MessageContentComplex[])
+    : undefined;
+  if (codeExecutionContent != null) {
+    const displayContent = codeExecutionContent.filter(
+      (contentPart) =>
+        isTextMessageContentPart(contentPart) ||
+        isGoogleServerSideToolMessageContentPart(contentPart)
+    );
+    return displayContent.length > 0 ? displayContent : undefined;
   }
 
   const hasGoogleServerSideToolPart =
