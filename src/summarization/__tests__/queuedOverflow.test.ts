@@ -517,14 +517,17 @@ describe('queued compaction of a history larger than one summary request', () =>
     expect(result.messages).toBeUndefined();
   });
 
-  it('does not open a turn on a message sent between a call and its result', async () => {
+  it('does not open a turn on messages sent between a call and its result', async () => {
     const head = rounds('found', 'thinking '.repeat(40)).flatMap((message) =>
       message instanceof ToolMessage
         ? [
-          new HumanMessage({
-            id: `steer-${message.tool_call_id}`,
-            content: 'focus '.repeat(10),
-          }),
+          ...['first', 'second'].map(
+            (order) =>
+              new HumanMessage({
+                id: `${order}-steer-${message.tool_call_id}`,
+                content: 'focus '.repeat(10),
+              })
+          ),
           message,
         ]
         : [message]
