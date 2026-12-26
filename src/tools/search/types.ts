@@ -542,8 +542,14 @@ export interface SearchToolConfig
   safeSearch?: SafeSearchLevel;
   jinaApiKey?: string;
   jinaApiUrl?: string;
+  /** Jina rerank model. Defaults to `'jina-reranker-v2-base-multilingual'`;
+   * also configurable via the `JINA_RERANKER_MODEL` env var. */
+  jinaRerankerModel?: string;
   cohereApiKey?: string;
   cohereApiUrl?: string;
+  /** Cohere rerank model. Defaults to `'rerank-v3.5'`; also configurable via
+   * the `COHERE_RERANKER_MODEL` env var. */
+  cohereRerankerModel?: string;
   /** Base URL of the public `rag_api` service (`RAG_API_URL` env fallback).
    * Requests post to `${ragApiUrl}/v1/rerank`. */
   ragApiUrl?: string;
