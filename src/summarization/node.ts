@@ -1411,11 +1411,17 @@ async function runSummarizationAttempts(
         });
       }
     }
-    /** The whole history reached nobody: go through them again, each taking what fits. */
+    /**
+     * The whole history reached nobody: go through them again, each taking what fits. Without a
+     * history too large for the primary, only a smaller fallback can have been passed over.
+     */
     if (
       !summaryText &&
       offerWhole &&
-      primaryError instanceof SummarizationInputTooLargeError
+      (primaryError instanceof SummarizationInputTooLargeError ||
+        fallbacks.some(
+          (fallback) => (fallback.maxContextTokens ?? ownWindow) < ownWindow
+        ))
     ) {
       return runSummarizationAttempts({ ...params, offerWhole: false }, deltas);
     }

@@ -409,6 +409,30 @@ describe('queued compaction of a history larger than one summary request', () =>
     expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
   });
 
+  it('uses a smaller fallback when the history fits but the larger ones are down', async () => {
+    const model = new SummaryModel();
+    model.failure = () => new Error('Unavailable');
+    const fallback = new SummaryModel();
+    fallback.failure = () =>
+      size(fallback.requests.at(-1) ?? []) > 900
+        ? new Error('Unavailable')
+        : undefined;
+    const window = (maxContextTokens: number): t.FallbackConfig => ({
+      provider: Providers.OPENAI,
+      maxContextTokens,
+      clientOptions: { model: 'fallback' },
+    });
+    const { agentContext } = await compact({
+      /** Fits the primary's window whole, but not the small fallback's. */
+      head: turns().slice(-12),
+      model,
+      fallback,
+      fallbacks: [window(900), window(100_000)],
+    });
+
+    expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
+  });
+
   it('keeps a turn that fills the budget exactly and needs no opening note', () => {
     const head = turns();
     const newest = head.slice(-2);
