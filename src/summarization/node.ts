@@ -487,17 +487,6 @@ function resolveSummaryOutputReserve(model: t.ChatModel): number {
   throw new SummarizationInputTooLargeError();
 }
 
-/** Whether a fallback declares a larger window than this one. */
-function holdsMore(
-  fallback: { maxContextTokens?: number },
-  maxContextTokens: number | undefined
-): boolean {
-  return (
-    maxContextTokens != null &&
-    (fallback.maxContextTokens ?? 0) > maxContextTokens
-  );
-}
-
 /** Says which part of an oversized history a summary was written from. */
 function logOmittedHistory(
   log: LogFn | undefined,
@@ -1025,6 +1014,8 @@ async function runSummarizationAttempts(
     shrinkInput?: boolean;
     /** Lets the oldest head messages stay out of a summary request too small for all of them. */
     allowOmission?: boolean;
+    /** Cleared once offering a larger fallback the whole history has produced nothing. */
+    offerWhole?: boolean;
     semanticIndex: RenderedCompactionSemanticIndex;
     log: LogFn;
     onUsage: (attempt: t.SummarizationAttemptUsage) => void;
@@ -1074,10 +1065,14 @@ async function runSummarizationAttempts(
     clientConfig.clientOptions as unknown as t.LLMConfig | undefined
   )?.fallbacks;
   const fallbacks = Array.isArray(rawFallbacks) ? rawFallbacks : [];
-  /** A fallback with a larger window is offered the whole history first. */
-  const deferred = fallbacks.some((fallback) =>
-    holdsMore(fallback, agentContext.maxContextTokens)
-  );
+  /** A fallback with a larger window is offered the whole history before anyone drops from it. */
+  const ownWindow = agentContext.maxContextTokens;
+  const offerWhole =
+    allowOmission === true &&
+    params.offerWhole !== false &&
+    ownWindow != null &&
+    fallbacks.some((fallback) => (fallback.maxContextTokens ?? 0) > ownWindow);
+  const omits = allowOmission === true && !offerWhole;
 
   try {
     /**
@@ -1124,7 +1119,7 @@ async function runSummarizationAttempts(
               usage,
             }),
           shrinkInput,
-          allowOmission: allowOmission === true && !deferred,
+          allowOmission: omits,
           outputTokens: clientConfig.effectiveMaxSummaryTokens,
           clientOptions: clientConfig.clientOptions as t.ClientOptions,
           model: summarizationModel,
@@ -1300,15 +1295,11 @@ async function runSummarizationAttempts(
               tokenCounter: count,
               budget,
               provider,
-              onOmit:
-                allowOmission === true &&
-                !boundedFallbacks.some((other) =>
-                  holdsMore(other, maxContextTokens)
-                )
-                  ? (omitted: number): void => {
-                    fallbackOmitted = omitted;
-                  }
-                  : undefined,
+              onOmit: omits
+                ? (omitted: number): void => {
+                  fallbackOmitted = omitted;
+                }
+                : undefined,
             });
             const bedrock = clientOptions as
               | t.BedrockAnthropicInput
@@ -1420,29 +1411,13 @@ async function runSummarizationAttempts(
         });
       }
     }
-    /** Nothing with a larger window answered: summarize what fits on the others. */
+    /** The whole history reached nobody: go through them again, each taking what fits. */
     if (
       !summaryText &&
-      allowOmission === true &&
-      deferred &&
+      offerWhole &&
       primaryError instanceof SummarizationInputTooLargeError
     ) {
-      return runSummarizationAttempts(
-        {
-          ...params,
-          clientConfig: {
-            ...clientConfig,
-            clientOptions: {
-              ...clientConfig.clientOptions,
-              fallbacks: fallbacks.filter(
-                (fallback) =>
-                  !holdsMore(fallback, agentContext.maxContextTokens)
-              ),
-            },
-          },
-        },
-        deltas
-      );
+      return runSummarizationAttempts({ ...params, offerWhole: false }, deltas);
     }
     if (!summaryText) {
       log(

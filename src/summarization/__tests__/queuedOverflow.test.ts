@@ -3,6 +3,7 @@ import { ChatGenerationChunk } from '@langchain/core/outputs';
 import {
   AIMessage,
   AIMessageChunk,
+  ChatMessage,
   HumanMessage,
   ToolMessage,
 } from '@langchain/core/messages';
@@ -250,6 +251,45 @@ describe('queued compaction of a history larger than one summary request', () =>
     expect(history[0]).toBeInstanceOf(AIMessage);
     expect(history.at(-1)?.id).toBe('result-19');
     expectPairedCalls(history);
+    /** The request still opens on a user turn, which some providers require. */
+    const opening = model.requests[0].find(
+      (message) => message.getType() !== 'system'
+    );
+    expect(opening).toBeInstanceOf(HumanMessage);
+  });
+
+  it('is not blocked by an old tool call that never got a result', async () => {
+    const head = [
+      new HumanMessage({ id: 'old-question', content: 'Search.' }),
+      new AIMessage({
+        id: 'old-call',
+        content: '',
+        tool_calls: [{ id: 'orphan', name: 'search', args: {} }],
+      }),
+      ...turns(),
+    ];
+    const { agentContext, model } = await compact({ head });
+
+    expect(sent(model).at(-1)?.id).toBe('answer-19');
+    expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
+  });
+
+  it('counts a generic message with the user role as the start of a turn', async () => {
+    const head = turns().map((message) =>
+      message instanceof HumanMessage
+        ? new ChatMessage({
+          id: message.id,
+          role: 'user',
+          content: message.content,
+        })
+        : message
+    );
+    head.unshift(new HumanMessage({ id: 'first', content: 'Start.' }));
+    const { model } = await compact({ head });
+
+    const history = sent(model);
+    expect(history[0].id).toMatch(/^question-/);
+    expect(ids(history)).toEqual(ids(head.slice(-history.length)));
   });
 
   it('leaves nothing out when shortening tool output is enough', async () => {
@@ -319,6 +359,52 @@ describe('queued compaction of a history larger than one summary request', () =>
     expect(fallback.requests).toHaveLength(1);
     expect(model.requests).toHaveLength(1);
     expect(sent(model).at(-1)?.id).toBe('answer-19');
+    expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
+  });
+
+  it('lets a middle fallback summarize what fits when everything else fails', async () => {
+    const model = new SummaryModel();
+    model.failure = () => new Error('Unavailable');
+    const fallback = new SummaryModel();
+    fallback.failure = () =>
+      size(fallback.requests.at(-1) ?? []) > 3_000
+        ? new Error('Unavailable')
+        : undefined;
+    const window = (maxContextTokens: number): t.FallbackConfig => ({
+      provider: Providers.OPENAI,
+      maxContextTokens,
+      clientOptions: { model: 'fallback' },
+    });
+    const { agentContext } = await compact({
+      head: turns(),
+      model,
+      fallback,
+      fallbacks: [window(3_000), window(100_000)],
+    });
+
+    expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
+  });
+
+  it('lets a small fallback summarize when a slightly larger one is down', async () => {
+    const model = new SummaryModel();
+    model.failure = () => new Error('Unavailable');
+    const fallback = new SummaryModel();
+    fallback.failure = () =>
+      size(fallback.requests.at(-1) ?? []) > 900
+        ? new Error('Unavailable')
+        : undefined;
+    const window = (maxContextTokens: number): t.FallbackConfig => ({
+      provider: Providers.OPENAI,
+      maxContextTokens,
+      clientOptions: { model: 'fallback' },
+    });
+    const { agentContext } = await compact({
+      head: turns(),
+      model,
+      fallback,
+      fallbacks: [window(900), window(1_200)],
+    });
+
     expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
   });
 

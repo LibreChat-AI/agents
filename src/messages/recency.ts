@@ -459,6 +459,25 @@ function inspectPairingBalancedWindow(
   return {starts, hasCompletedToolCalls};
 }
 
+/**
+ * Safe suffix starts found one user turn at a time, so a call left without a result in an old
+ * turn cannot rule out the starts after it.
+ */
+export function getTurnSafeStarts(
+  messages: BaseMessage[],
+  provider?: ProviderName
+): { starts: number[]; turnStarts: Set<number> } {
+  const turnStarts = findTurnStarts(messages, provider);
+  const bounds = [...new Set([0, ...turnStarts])];
+  const starts = bounds.flatMap((from, index) =>
+    getPairingBalancedSuffixStarts(
+      messages.slice(from, bounds[index + 1] ?? messages.length),
+      provider
+    ).map((start) => from + start)
+  );
+  return { starts, turnStarts: new Set(turnStarts) };
+}
+
 /** Safe suffix starts that keep the newest exchange and its source lineage. */
 export function getPairingBalancedSuffixStarts(
   messages: BaseMessage[],

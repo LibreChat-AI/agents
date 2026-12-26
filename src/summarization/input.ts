@@ -1,11 +1,11 @@
-import { ToolMessage } from '@langchain/core/messages';
+import { HumanMessage, ToolMessage } from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { ProviderName, TokenCounter } from '@/types';
 import {
   cloneToolMessageWithContent,
   shrinkToolResultContent,
 } from '@/utils/toolContent';
-import { getPairingBalancedSuffixStarts } from '@/messages/recency';
+import { getTurnSafeStarts } from '@/messages/recency';
 
 export const DEFAULT_SUMMARY_OUTPUT_TOKENS = 4_096;
 export const DEFAULT_RETAIN_RECENT_TOKENS = 16_000;
@@ -17,9 +17,13 @@ export class SummarizationInputTooLargeError extends Error {
   }
 }
 
+/** Opens a summary request whose kept history begins mid-turn, which some providers require. */
+const OMITTED_OPENING = '[Earlier messages omitted]';
+
 /**
  * The newest part of the head that fits `budget`, cut only where no tool call loses its result.
- * When it begins inside a turn, that turn's user message leads it if both fit.
+ * When it begins inside a turn, that turn's user message leads it if both fit, and a short note
+ * in its place if not.
  */
 function newestFittingHead(
   head: BaseMessage[],
@@ -27,30 +31,45 @@ function newestFittingHead(
   count: TokenCounter,
   budget: number,
   provider: ProviderName
-): BaseMessage[] {
-  const starts = getPairingBalancedSuffixStarts(head, provider);
+): { messages: BaseMessage[]; omitted: number } {
+  const { starts, turnStarts } = getTurnSafeStarts(head, provider);
+  const note = new HumanMessage(OMITTED_OPENING);
+  const limit = budget - count(note);
   const cuts: Array<{ index: number; tokens: number }> = [];
   let tokens = 0;
   for (let i = head.length - 1, next = starts.length - 1; i >= 0; i--) {
     tokens += count(minimal[i]);
-    if (tokens > budget) break;
+    if (tokens > limit) break;
     if (i !== starts[next]) continue;
     cuts.push({ index: i, tokens });
     next--;
   }
   const earliest = cuts.at(-1);
   if (earliest == null) throw new SummarizationInputTooLargeError();
+  const from = (
+    index: number
+  ): { messages: BaseMessage[]; omitted: number } => ({
+    messages: turnStarts.has(index)
+      ? head.slice(index)
+      : [note, ...head.slice(index)],
+    omitted: index,
+  });
   const opener = starts.findLast(
-    (start) => start <= earliest.index && head[start].getType() === 'human'
+    (start) => start <= earliest.index && turnStarts.has(start)
   );
-  if (opener == null || opener === earliest.index) return head.slice(earliest.index);
+  if (opener == null || opener === earliest.index) return from(earliest.index);
   const room = budget - count(minimal[opener]);
   for (let i = cuts.length - 1; i >= 0; i--) {
     const { index } = cuts[i];
-    if (head[index].getType() === 'human') return head.slice(index);
-    if (cuts[i].tokens <= room) return [head[opener], ...head.slice(index)];
+    if (turnStarts.has(index)) return from(index);
+    if (cuts[i].tokens <= room) {
+      return {
+        messages: [head[opener], ...head.slice(index)],
+        omitted: index - 1,
+      };
+    }
   }
-  return head.slice(earliest.index);
+  return from(earliest.index);
 }
 
 /**
@@ -120,9 +139,9 @@ export function boundSummarizationInput({
       budget,
       provider
     );
-    onOmit(requiredHeadLength - head.length);
+    onOmit(head.omitted);
     return boundSummarizationInput({
-      messages: head,
+      messages: head.messages,
       tokenCounter: count,
       budget,
       provider,
