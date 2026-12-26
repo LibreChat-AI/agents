@@ -1,6 +1,6 @@
 import axios from 'axios';
 import type * as t from './types';
-import { createDefaultLogger } from './utils';
+import { createDefaultLogger, normalizeUrlKey, setUrlResult } from './utils';
 
 const DEFAULT_BASIC_TIMEOUT = 15000;
 const DEFAULT_ADVANCED_TIMEOUT = 30000;
@@ -10,30 +10,6 @@ const getDefaultTimeout = (extractDepth: 'basic' | 'advanced'): number =>
   extractDepth === 'advanced'
     ? DEFAULT_ADVANCED_TIMEOUT
     : DEFAULT_BASIC_TIMEOUT;
-
-const normalizeUrlKey = (url: string): string => {
-  try {
-    const parsedUrl = new URL(url);
-    parsedUrl.hash = '';
-    if (parsedUrl.pathname.length > 1) {
-      parsedUrl.pathname = parsedUrl.pathname.replace(/\/+$/, '');
-    }
-    return parsedUrl.toString();
-  } catch {
-    return url;
-  }
-};
-
-const setUrlResult = (
-  map: Map<string, t.TavilyExtractResult>,
-  result: t.TavilyExtractResult
-): void => {
-  map.set(result.url, result);
-  const normalizedUrl = normalizeUrlKey(result.url);
-  if (!map.has(normalizedUrl)) {
-    map.set(normalizedUrl, result);
-  }
-};
 
 export class TavilyScraper implements t.BaseScraper {
   private apiKey: string;
