@@ -487,6 +487,20 @@ function resolveSummaryOutputReserve(model: t.ChatModel): number {
   throw new SummarizationInputTooLargeError();
 }
 
+/** Says which part of an oversized history a summary was written from. */
+function logOmittedHistory(
+  log: LogFn | undefined,
+  omitted: number,
+  headLength: number
+): void {
+  if (omitted === 0) return;
+  log?.(
+    'warn',
+    'Older messages did not fit one summary request and are not in the summary',
+    { omittedMessages: omitted, summarizedMessages: headLength - omitted }
+  );
+}
+
 /**
  * Sizes a summary from the text that will actually be re-injected, carrier
  * included, so the stored count is a measurement rather than a body count plus
@@ -998,6 +1012,10 @@ async function runSummarizationAttempts(
     stepId: string;
     usePromptCache: boolean;
     shrinkInput?: boolean;
+    /** Lets the oldest head messages stay out of a summary request too small for all of them. */
+    allowOmission?: boolean;
+    /** Cleared once offering a larger fallback the whole history has produced nothing. */
+    offerWhole?: boolean;
     semanticIndex: RenderedCompactionSemanticIndex;
     log: LogFn;
     onUsage: (attempt: t.SummarizationAttemptUsage) => void;
@@ -1028,6 +1046,7 @@ async function runSummarizationAttempts(
     stepId,
     usePromptCache,
     shrinkInput,
+    allowOmission,
     semanticIndex,
     log,
     graph,
@@ -1041,6 +1060,19 @@ async function runSummarizationAttempts(
   let summaryModel = clientConfig.modelName;
   let summaryUsage: Partial<UsageMetadata> | undefined;
   let errorCode: t.SummarizationErrorCode | undefined;
+
+  const rawFallbacks = (
+    clientConfig.clientOptions as unknown as t.LLMConfig | undefined
+  )?.fallbacks;
+  const fallbacks = Array.isArray(rawFallbacks) ? rawFallbacks : [];
+  /** With fallbacks, everyone is offered the whole history before anyone drops from it. */
+  const offerWhole =
+    allowOmission === true &&
+    params.offerWhole !== false &&
+    fallbacks.length > 0;
+  const omits = allowOmission === true && !offerWhole;
+  /** Set when a fallback was refused for size only because it could not yet leave messages out. */
+  const fallbackRefusals = { forSize: false };
 
   try {
     /**
@@ -1087,6 +1119,7 @@ async function runSummarizationAttempts(
               usage,
             }),
           shrinkInput,
+          allowOmission: omits,
           outputTokens: clientConfig.effectiveMaxSummaryTokens,
           clientOptions: clientConfig.clientOptions as t.ClientOptions,
           model: summarizationModel,
@@ -1172,15 +1205,15 @@ async function runSummarizationAttempts(
       clientConfig.provider,
       clientConfig.modelName
     );
-    log('error', `Summarization LLM call failed ${primaryDescribed.suffix}`, {
-      ...primaryDescribed.data,
-      messagesToRefineCount: messages.length,
-    });
+    /** A size refusal that the second round answers is not a failure to report. */
+    const primaryHeldBack =
+      offerWhole && primaryError instanceof SummarizationInputTooLargeError;
+    log(
+      primaryHeldBack ? 'debug' : 'error',
+      `Summarization LLM call failed ${primaryDescribed.suffix}`,
+      { ...primaryDescribed.data, messagesToRefineCount: messages.length }
+    );
 
-    const rawFallbacks = (
-      clientConfig.clientOptions as unknown as t.LLMConfig | undefined
-    )?.fallbacks;
-    const fallbacks = Array.isArray(rawFallbacks) ? rawFallbacks : [];
     if (fallbacks.length > 0) {
       try {
         const boundedFallbacks = fallbacks.map((fallback) => {
@@ -1210,6 +1243,7 @@ async function runSummarizationAttempts(
           } as t.FallbackConfig;
         });
         let fallbackIdentity: { provider: string; model?: string } | undefined;
+        let fallbackOmitted = 0;
         const onChunk = createSummarizationChunkHandler({
           deltas,
           stepId,
@@ -1236,6 +1270,7 @@ async function runSummarizationAttempts(
           }) => {
             config?.signal?.throwIfAborted();
             deltas.abandon();
+            fallbackOmitted = 0;
             const instruction = buildSummarizationInstruction(
               clientConfig.promptText,
               clientConfig.updatePromptText,
@@ -1258,13 +1293,25 @@ async function runSummarizationAttempts(
               tools: fallbackTools,
               config,
             });
-            const bounded = boundSummarizationInput({
-              messages,
-              requiredHeadLength,
-              tokenCounter: count,
-              budget,
-              provider,
-            });
+            let bounded: BaseMessage[];
+            try {
+              bounded = boundSummarizationInput({
+                messages,
+                requiredHeadLength,
+                tokenCounter: count,
+                budget,
+                provider,
+                onOmit: omits
+                  ? (omitted: number): void => {
+                    fallbackOmitted = omitted;
+                  }
+                  : undefined,
+              });
+            } catch (error) {
+              fallbackRefusals.forSize ||=
+                offerWhole && error instanceof SummarizationInputTooLargeError;
+              throw error;
+            }
             const bedrock = clientOptions as
               | t.BedrockAnthropicInput
               | undefined;
@@ -1350,6 +1397,7 @@ async function runSummarizationAttempts(
               });
             summaryProvider = fallbackIdentity.provider;
             summaryModel = fallbackIdentity.model;
+            logOmittedHistory(log, fallbackOmitted, requiredHeadLength);
           }
         }
       } catch (fbErr) {
@@ -1373,6 +1421,10 @@ async function runSummarizationAttempts(
           ...fbDescribed.data,
         });
       }
+    }
+    /** Someone was refused for size: go through them again, each taking what fits. */
+    if (!summaryText && (primaryHeldBack || fallbackRefusals.forSize)) {
+      return runSummarizationAttempts({ ...params, offerWhole: false }, deltas);
     }
     if (!summaryText) {
       log(
@@ -2031,6 +2083,8 @@ export function createSummarizeNode({
       stepId,
       usePromptCache: isSelfSummarizeModel && hasPromptCache,
       shrinkInput: request.reason === 'overflow',
+      /** Only a queued window is the unpruned history, which can outgrow any one request. */
+      allowOmission: queued,
       semanticIndex,
       log,
       graph,
@@ -2526,6 +2580,7 @@ async function summarizeWithCacheHit({
   agentContext,
   onUsage,
   shrinkInput,
+  allowOmission,
   outputTokens,
   clientOptions,
   model,
@@ -2549,6 +2604,7 @@ async function summarizeWithCacheHit({
   agentContext: AgentContext;
   onUsage: (usage: Partial<UsageMetadata>) => void;
   shrinkInput?: boolean;
+  allowOmission?: boolean;
   outputTokens: number | undefined;
   clientOptions?: t.ClientOptions;
   model: t.ChatModel;
@@ -2599,6 +2655,7 @@ async function summarizeWithCacheHit({
     0
   );
   let lastError: unknown;
+  let omitted = 0;
   for (let attempt = 0; attempt < scales.length; attempt++) {
     const signalConfig = withBreakerSignal(
       traceConfig(config, 'cache_hit_compaction'),
@@ -2617,6 +2674,11 @@ async function summarizeWithCacheHit({
       ),
       provider,
       shrink: attempt > 0 || shrinkInput === true,
+      onOmit: allowOmission === true
+        ? (count: number): void => {
+          omitted = count;
+        }
+        : undefined,
     });
     const windowWithCache =
       provider === Providers.BEDROCK
@@ -2690,6 +2752,7 @@ async function summarizeWithCacheHit({
     }
   }
   if (result == null) throw lastError;
+  logOmittedHistory(log, omitted, requiredHeadLength);
 
   const responseMsg = result.messages?.[0];
   const text = responseMsg
