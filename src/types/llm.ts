@@ -200,7 +200,9 @@ export type GoogleClientOptions = Omit<
   };
 export type DeepSeekClientOptions = Partial<ChatDeepSeekInput> &
   SharedClientOptions;
-export type XAIClientOptions = ChatXAIInput & SharedClientOptions;
+export type XAIClientOptions = ChatXAIInput &
+  Pick<ChatOpenAIFields, 'configuration'> &
+  SharedClientOptions;
 
 export type BuiltInClientOptions =
   | OpenAIClientOptions
