@@ -9,6 +9,7 @@ import {
 } from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
+import { boundSummarizationInput } from '@/summarization/input';
 import { createSummarizeNode } from '@/summarization/node';
 import { AgentContext } from '@/agents/AgentContext';
 import { FakeChatModel } from '@/llm/fake';
@@ -406,6 +407,24 @@ describe('queued compaction of a history larger than one summary request', () =>
     });
 
     expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
+  });
+
+  it('keeps a turn that fills the budget exactly and needs no opening note', () => {
+    const head = turns();
+    const newest = head.slice(-2);
+    const omitted: number[] = [];
+    const bounded = boundSummarizationInput({
+      messages: head,
+      tokenCounter: count,
+      budget: size(newest),
+      provider: Providers.OPENAI,
+      onOmit: (dropped: number): void => {
+        omitted.push(dropped);
+      },
+    });
+
+    expect(ids(bounded)).toEqual(ids(newest));
+    expect(omitted).toEqual([head.length - 2]);
   });
 
   it('keeps the history when not even the newest message fits', async () => {

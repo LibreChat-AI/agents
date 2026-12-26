@@ -34,18 +34,15 @@ function newestFittingHead(
 ): { messages: BaseMessage[]; omitted: number } {
   const { starts, turnStarts } = getTurnSafeStarts(head, provider);
   const note = new HumanMessage(OMITTED_OPENING);
-  const limit = budget - count(note);
   const cuts: Array<{ index: number; tokens: number }> = [];
   let tokens = 0;
   for (let i = head.length - 1, next = starts.length - 1; i >= 0; i--) {
     tokens += count(minimal[i]);
-    if (tokens > limit) break;
+    if (tokens > budget) break;
     if (i !== starts[next]) continue;
     cuts.push({ index: i, tokens });
     next--;
   }
-  const earliest = cuts.at(-1);
-  if (earliest == null) throw new SummarizationInputTooLargeError();
   const from = (
     index: number
   ): { messages: BaseMessage[]; omitted: number } => ({
@@ -54,22 +51,32 @@ function newestFittingHead(
       : [note, ...head.slice(index)],
     omitted: index,
   });
+  const deepest = cuts.at(-1);
+  if (deepest == null) throw new SummarizationInputTooLargeError();
+  if (turnStarts.has(deepest.index)) return from(deepest.index);
   const opener = starts.findLast(
-    (start) => start <= earliest.index && turnStarts.has(start)
+    (start) => start < deepest.index && turnStarts.has(start)
   );
-  if (opener == null || opener === earliest.index) return from(earliest.index);
-  const room = budget - count(minimal[opener]);
-  for (let i = cuts.length - 1; i >= 0; i--) {
-    const { index } = cuts[i];
-    if (turnStarts.has(index)) return from(index);
-    if (cuts[i].tokens <= room) {
-      return {
-        messages: [head[opener], ...head.slice(index)],
-        omitted: index - 1,
-      };
+  if (opener != null) {
+    const room = budget - count(minimal[opener]);
+    for (let i = cuts.length - 1; i >= 0; i--) {
+      const { index } = cuts[i];
+      if (turnStarts.has(index)) return from(index);
+      if (cuts[i].tokens <= room) {
+        return {
+          messages: [head[opener], ...head.slice(index)],
+          omitted: index - 1,
+        };
+      }
     }
   }
-  return from(earliest.index);
+  /** Only a cut inside a turn carries the note, so only it must leave room for one. */
+  const room = budget - count(note);
+  const alone = cuts.findLast(
+    (cut) => turnStarts.has(cut.index) || cut.tokens <= room
+  );
+  if (alone == null) throw new SummarizationInputTooLargeError();
+  return from(alone.index);
 }
 
 /**
