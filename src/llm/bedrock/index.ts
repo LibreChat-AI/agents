@@ -22,7 +22,7 @@
  */
 
 import { ChatBedrockConverse } from '@langchain/aws';
-import { AIMessageChunk } from '@langchain/core/messages';
+import { AIMessageChunk, HumanMessage } from '@langchain/core/messages';
 import { ChatGenerationChunk, ChatResult } from '@langchain/core/outputs';
 import {
   ConverseCommand,
@@ -91,6 +91,24 @@ export type ServiceTierType = 'priority' | 'default' | 'flex' | 'reserved';
 
 export type CustomGuardrailConfiguration = GuardrailConfiguration &
   Pick<GuardrailStreamConfiguration, 'streamProcessingMode'>;
+
+const OMITTED_HISTORY_TURN = '[Earlier messages omitted]';
+
+/**
+ * Converse refuses a conversation that opens on an assistant turn, which history trimmed to fit
+ * the context can. A short user turn goes in front so the assistant's content is still sent.
+ */
+function openOnUserTurn(messages: BaseMessage[]): BaseMessage[] {
+  const first = messages.findIndex((message) => message.getType() !== 'system');
+  if (messages[first]?.getType() !== 'ai') {
+    return messages;
+  }
+  return [
+    ...messages.slice(0, first),
+    new HumanMessage(OMITTED_HISTORY_TURN),
+    ...messages.slice(first),
+  ];
+}
 
 type BedrockEmittedChunk = {
   chunk: ChatGenerationChunk;
@@ -302,11 +320,12 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
    * Uses the same model-swapping pattern as streaming for consistency.
    */
   override async _generateNonStreaming(
-    messages: BaseMessage[],
+    history: BaseMessage[],
     callOptions: this['ParsedCallOptions'] &
       CustomChatBedrockConverseCallOptions,
     runManager?: CallbackManagerForLLMRun
   ): Promise<ChatResult> {
+    const messages = openOnUserTurn(history);
     const options = this.fitToolCachePoint(messages, callOptions);
     if (
       !replaysBedrockReasoning(this.model) ||
@@ -404,11 +423,12 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
    * from text and reasoning deltas, making it impossible to merge correctly.
    */
   override _streamResponseChunks(
-    messages: BaseMessage[],
+    history: BaseMessage[],
     callOptions: this['ParsedCallOptions'] &
       CustomChatBedrockConverseCallOptions,
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
+    const messages = openOnUserTurn(history);
     const options = this.fitToolCachePoint(messages, callOptions);
     // Without the retry the stream is returned as is: an extra generator layer shifts the smoother's pacing
     return this.retryWithoutReasoningOnRejection === true

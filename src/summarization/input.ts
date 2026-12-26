@@ -5,6 +5,7 @@ import {
   cloneToolMessageWithContent,
   shrinkToolResultContent,
 } from '@/utils/toolContent';
+import { getPairingBalancedSuffixStarts } from '@/messages/recency';
 
 export const DEFAULT_SUMMARY_OUTPUT_TOKENS = 4_096;
 export const DEFAULT_RETAIN_RECENT_TOKENS = 16_000;
@@ -16,13 +17,54 @@ export class SummarizationInputTooLargeError extends Error {
   }
 }
 
-/** Compresses tool output, then omits only the tail retained verbatim after compaction. */
+/**
+ * The newest part of the head that fits `budget`, cut only where no tool call loses its result.
+ * When it begins inside a turn, that turn's user message leads it if both fit.
+ */
+function newestFittingHead(
+  head: BaseMessage[],
+  minimal: BaseMessage[],
+  count: TokenCounter,
+  budget: number,
+  provider: ProviderName
+): BaseMessage[] {
+  const starts = getPairingBalancedSuffixStarts(head, provider);
+  const cuts: Array<{ index: number; tokens: number }> = [];
+  let tokens = 0;
+  for (let i = head.length - 1, next = starts.length - 1; i >= 0; i--) {
+    tokens += count(minimal[i]);
+    if (tokens > budget) break;
+    if (i !== starts[next]) continue;
+    cuts.push({ index: i, tokens });
+    next--;
+  }
+  const earliest = cuts.at(-1);
+  if (earliest == null) throw new SummarizationInputTooLargeError();
+  const opener = starts.findLast(
+    (start) => start <= earliest.index && head[start].getType() === 'human'
+  );
+  if (opener == null || opener === earliest.index) return head.slice(earliest.index);
+  const room = budget - count(minimal[opener]);
+  for (let i = cuts.length - 1; i >= 0; i--) {
+    const { index } = cuts[i];
+    if (head[index].getType() === 'human') return head.slice(index);
+    if (cuts[i].tokens <= room) return [head[opener], ...head.slice(index)];
+  }
+  return head.slice(earliest.index);
+}
+
+/**
+ * Compresses tool output, then omits the tail retained verbatim after compaction. A head that still
+ * cannot fit fails, unless `onOmit` accepts leaving its oldest messages out of the summary.
+ */
 export function boundSummarizationInput({
   messages,
   tokenCounter,
   budget,
+  provider,
   requiredHeadLength = messages.length,
   shrink = false,
+  onOmit,
 }: {
   messages: BaseMessage[];
   tokenCounter: TokenCounter;
@@ -30,6 +72,7 @@ export function boundSummarizationInput({
   provider: ProviderName;
   requiredHeadLength?: number;
   shrink?: boolean;
+  onOmit?: (omitted: number) => void;
 }): BaseMessage[] {
   const counts = new WeakMap<BaseMessage, number>();
   const count = (message: BaseMessage): number => {
@@ -68,7 +111,24 @@ export function boundSummarizationInput({
     }
   }
   const includesTail = minimumTokens <= budget;
-  if (!includesTail && requiredTokens > budget) throw new SummarizationInputTooLargeError();
+  if (!includesTail && requiredTokens > budget) {
+    if (onOmit == null) throw new SummarizationInputTooLargeError();
+    const head = newestFittingHead(
+      messages.slice(0, requiredHeadLength),
+      minimal,
+      count,
+      budget,
+      provider
+    );
+    onOmit(requiredHeadLength - head.length);
+    return boundSummarizationInput({
+      messages: head,
+      tokenCounter: count,
+      budget,
+      provider,
+      shrink,
+    });
+  }
   const end = includesTail ? messages.length : requiredHeadLength;
   const additionalTokens = budget - (includesTail ? minimumTokens : requiredTokens);
   const maxChars = Math.max(0, Math.floor((additionalTokens * 2) / Math.max(1, includesTail ? toolCount : requiredToolCount)));
