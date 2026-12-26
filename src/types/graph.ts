@@ -50,7 +50,10 @@ import type {
   StreamPreemption,
   TokenBudgetBreakdown,
 } from '@/types/run';
-import type { SubagentResolutionFailureHandler } from '@/tools/subagent/diagnostics';
+import type {
+  SubagentResolutionFailureHandler,
+  SubagentExecutionFailureHandler,
+} from '@/tools/subagent/diagnostics';
 import type { SubagentTaskConfig } from '@/types/subagentTasks';
 import type { StandardGraph, MultiAgentGraph } from '@/graphs';
 import type {
@@ -468,6 +471,11 @@ export type StandardGraphInput = {
   subagentContext?: SubagentContextAdapter;
   /** Receives private startup errors; returns only an SDK-owned public cause. */
   onSubagentResolutionFailure?: SubagentResolutionFailureHandler;
+  /**
+   * Receives a failed execution's private error to log it, and says how that
+   * failure reads. Without one, or without words from it, the text is neutral.
+   */
+  onSubagentExecutionFailure?: SubagentExecutionFailureHandler;
   /**
    * True when this graph IS a subagent child run (set by `SubagentExecutor`
    * when it constructs the child graph). Drives the hook-input `agentId`

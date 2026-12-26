@@ -108,3 +108,43 @@ subagent tool. Ordinary preparation failures return a safe error `ToolMessage`
 without starting child work. Framework interrupts and stream limits retain their
 control-flow semantics. Aborted preparation and settlement identity failures
 throw `SubagentResolutionError`; neither exposes the original rejection.
+
+## Execution failures
+
+A child that started and then failed returns `Subagent error: <words>`, and the
+same words go to the `error` update and to the detached task record. The words
+describe the failure; the error's own text goes to the log. Without a host
+callback the words follow the cause: `refused` (status 400, 413 or 422), `rate_limited` (429),
+`step_limit` (recursion or handoff limit) or `unavailable` (everything else), and
+the error is written with `console.warn`. While provider text protection is on,
+that line carries the error's type, cause and status, and not its text. The
+status and the step limit are read from the error and from its causes.
+
+A child stopped on purpose returns `Subagent stopped: <words>`. Its `message`
+says that it was stopped, and its update keeps the `error` phase.
+
+A detached task that runs out of time has failed, not stopped. Its cause is
+`time_limit` and its words are fixed, `Detached subagent task timed out.`: the
+task store records them when the limit strikes. The callback is told, so it can
+log the failure, and what it returns is not used.
+
+A detached task that ends this way rejects with `SubagentExecutionError`. Its
+message is the words above, so a host can store and show it; treat the message
+of any other error as private.
+
+Pass `onSubagentExecutionFailure` to `Run.create` or a graph input (direct
+executor callers use `onExecutionFailure`) to log the error yourself and to word
+the failure. Detached executors and nested children inherit it. It receives a
+read-only diagnostic (`subagentType`, `cause`, `status`, `aborted`, the neutral
+`message` and the correlation IDs) and the original error, and returns the words,
+or nothing to keep `message`:
+
+```ts
+onSubagentExecutionFailure: (detail, error) => {
+  if (!detail.aborted) logger.error('Subagent run failed', error);
+  return detail.cause === 'rate_limited' ? 'Busy. Try again later.' : undefined;
+},
+```
+
+The words reach the parent model, so write them for it. The safety
+aborts for stream limits and provider text protection still reject the parent run.

@@ -310,6 +310,11 @@ export type RunConfig = {
   /** Host diagnostic sink for foreground, detached, and nested startup failures. */
   onSubagentResolutionFailure?: g.StandardGraphInput['onSubagentResolutionFailure'];
   /**
+   * How a failed foreground, detached or nested subagent execution reads to the
+   * parent model and to observers. The host logs the error it receives.
+   */
+  onSubagentExecutionFailure?: g.StandardGraphInput['onSubagentExecutionFailure'];
+  /**
    * Pre-constructed hook registry for this run. Hooks fire at lifecycle
    * points in `processStream` (RunStart, UserPromptSubmit, Stop,
    * StopFailure) and around tool calls (PreToolUse, PostToolUse,

@@ -1,3 +1,4 @@
+import { GraphRecursionError } from '@langchain/langgraph';
 import type { SubagentHostArgs } from '@/types/graph';
 import {
   SubagentSettlementBindingError,
@@ -6,6 +7,7 @@ import {
   SubagentExecutionInvalidatedError,
 } from './SubagentExecutionRegistry';
 import { describeCodeApiError } from '@/tools/diagnostics';
+import { HandoffLimitError } from '@/graphs/handoff';
 import { isSubagentHostArgName } from './hostArgs';
 
 /** Which step of child start-up failed: execution identity, then host config resolution. */
@@ -174,6 +176,25 @@ export class SubagentResolutionError extends Error {
   }
 }
 
+/**
+ * A failed detached execution crossing the host boundary. Its message was written
+ * by this library or chosen by the host's failure handler, so a host may store it
+ * and show it.
+ */
+export class SubagentExecutionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SubagentExecutionError';
+  }
+}
+
+/** What a detached task is aborted with when it runs out of time: a failure, not a stop. */
+export class SubagentTimeoutError extends SubagentExecutionError {
+  constructor() {
+    super(SUBAGENT_EXECUTION_MESSAGES.time_limit);
+  }
+}
+
 function describeSubagentError(error: unknown): SubagentErrorLabel {
   try {
     for (const [label, constructor] of SUBAGENT_ERROR_TYPES) {
@@ -229,4 +250,197 @@ export function logSubagentResolutionFailure(
   // eslint-disable-next-line no-console
   console.warn('[SubagentExecutor] Subagent resolution failed', detail);
   return detail;
+}
+
+/** Why a subagent that had started then failed, as far as its error says. */
+export type SubagentExecutionCause =
+  | 'refused'
+  | 'rate_limited'
+  | 'step_limit'
+  | 'time_limit'
+  | 'unavailable';
+
+const SUBAGENT_EXECUTION_MESSAGES = {
+  refused: 'The model provider refused the request.',
+  rate_limited: 'The model provider is limiting requests. Try again later.',
+  step_limit: 'The subagent reached its step limit before it finished.',
+  time_limit: 'Detached subagent task timed out.',
+  unavailable: 'The subagent could not complete the request.',
+} as const;
+/** A child stopped on purpose has not failed. */
+const SUBAGENT_STOPPED_MESSAGE = 'The subagent was stopped before it finished.';
+
+const MAX_LOGGED_ERROR_CHARS = 2000;
+/** Wrappers keep the request that failed on `cause`; deeper links say little. */
+const MAX_FAILURE_CAUSE_DEPTH = 4;
+
+/** No received error text, writable error names, or stacks enter this payload. */
+export type SubagentExecutionDiagnostic = {
+  subagentType: string;
+  cause: SubagentExecutionCause;
+  status?: number;
+  /** Whether the child was stopped on purpose before the error arrived. */
+  aborted: boolean;
+  message:
+    | (typeof SUBAGENT_EXECUTION_MESSAGES)[SubagentExecutionCause]
+    | typeof SUBAGENT_STOPPED_MESSAGE;
+} & Partial<SubagentResolutionContext>;
+
+/**
+ * The original error is private to the host, which logs it. Returns how the
+ * failure reads to the parent model and to observers of the run, or nothing to
+ * keep the neutral `message`.
+ */
+export type SubagentExecutionFailureHandler = (
+  detail: Readonly<SubagentExecutionDiagnostic>,
+  error: unknown
+) => string | void;
+
+type FailedRequest = {
+  status?: number;
+  statusCode?: number;
+  $metadata?: { httpStatusCode?: number };
+  response?: { status?: number };
+  cause?: FailedRequest;
+};
+
+/** The error and its causes, bounded. */
+function getFailureChain(error: unknown): FailedRequest[] {
+  const chain: FailedRequest[] = [];
+  try {
+    let failed = error as FailedRequest | null | undefined;
+    while (failed != null && chain.length < MAX_FAILURE_CAUSE_DEPTH) {
+      chain.push(failed);
+      failed = failed.cause;
+    }
+  } catch {
+    // A cause that cannot be read ends the chain.
+  }
+  return chain;
+}
+
+function readStatus(value: unknown): number | undefined {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 100 &&
+    value <= 599
+    ? value
+    : undefined;
+}
+
+/** Providers keep the HTTP status in different places. */
+function getFailureStatus(chain: FailedRequest[]): number | undefined {
+  for (const failed of chain) {
+    try {
+      const status =
+        readStatus(failed.status) ??
+        readStatus(failed.statusCode) ??
+        readStatus(failed.$metadata?.httpStatusCode) ??
+        readStatus(failed.response?.status);
+      if (status != null) {
+        return status;
+      }
+    } catch {
+      // An unreadable link leaves the status to the next one.
+    }
+  }
+  return undefined;
+}
+
+function isStepLimit(error: unknown): boolean {
+  try {
+    return (
+      error instanceof GraphRecursionError || error instanceof HandoffLimitError
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getExecutionCause(
+  chain: FailedRequest[],
+  status: number | undefined
+): SubagentExecutionCause {
+  if (chain.some(isStepLimit)) {
+    return 'step_limit';
+  }
+  if (status === 429) {
+    return 'rate_limited';
+  }
+  return status === 400 || status === 413 || status === 422
+    ? 'refused'
+    : 'unavailable';
+}
+
+function getLoggedError(error: unknown): string {
+  try {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.slice(0, MAX_LOGGED_ERROR_CHARS);
+  } catch {
+    return 'UndescribableError';
+  }
+}
+
+/**
+ * How a failed execution reads wherever it is reported. A provider's text never
+ * does unless the host chooses it: without a handler the error goes to the log,
+ * without its text while provider text is under protection.
+ */
+export function describeSubagentExecutionFailure(
+  subagentType: string,
+  aborted: boolean,
+  error: unknown,
+  context?: SubagentResolutionContext,
+  onExecutionFailure?: SubagentExecutionFailureHandler,
+  textProtected = false
+): string {
+  const chain = getFailureChain(error);
+  const status = getFailureStatus(chain);
+  const cause =
+    error instanceof SubagentTimeoutError
+      ? 'time_limit'
+      : getExecutionCause(chain, status);
+  const detail: SubagentExecutionDiagnostic = {
+    ...context,
+    subagentType,
+    cause,
+    aborted,
+    ...(status == null ? {} : { status }),
+    message: aborted
+      ? SUBAGENT_STOPPED_MESSAGE
+      : SUBAGENT_EXECUTION_MESSAGES[cause],
+  };
+  if (onExecutionFailure == null) {
+    if (!aborted) {
+      // eslint-disable-next-line no-console
+      console.warn('[SubagentExecutor] Subagent execution failed', {
+        ...detail,
+        ...(textProtected
+          ? { type: describeSubagentError(error) }
+          : { error: getLoggedError(error) }),
+      });
+    }
+    return detail.message;
+  }
+  try {
+    const reported = onExecutionFailure(Object.freeze({ ...detail }), error);
+    /** The task store records a time limit's words when it strikes, so they stay. */
+    if (
+      cause !== 'time_limit' &&
+      typeof reported === 'string' &&
+      reported.trim() !== ''
+    ) {
+      return reported;
+    }
+  } catch {
+    // A broken handler must not replace or expose the original failure.
+    if (!aborted) {
+      // eslint-disable-next-line no-console
+      console.warn('[SubagentExecutor] Subagent execution failed', {
+        ...detail,
+        type: describeSubagentError(error),
+      });
+    }
+  }
+  return detail.message;
 }
