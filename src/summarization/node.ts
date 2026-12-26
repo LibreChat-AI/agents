@@ -1071,6 +1071,8 @@ async function runSummarizationAttempts(
     params.offerWhole !== false &&
     fallbacks.length > 0;
   const omits = allowOmission === true && !offerWhole;
+  /** Set when a fallback was refused for size only because it could not yet leave messages out. */
+  const fallbackRefusals = { forSize: false };
 
   try {
     /**
@@ -1204,10 +1206,10 @@ async function runSummarizationAttempts(
       clientConfig.modelName
     );
     /** A size refusal that the second round answers is not a failure to report. */
-    const retriedForSize = (error: unknown): boolean =>
-      offerWhole && error instanceof SummarizationInputTooLargeError;
+    const primaryHeldBack =
+      offerWhole && primaryError instanceof SummarizationInputTooLargeError;
     log(
-      retriedForSize(primaryError) ? 'debug' : 'error',
+      primaryHeldBack ? 'debug' : 'error',
       `Summarization LLM call failed ${primaryDescribed.suffix}`,
       { ...primaryDescribed.data, messagesToRefineCount: messages.length }
     );
@@ -1291,18 +1293,25 @@ async function runSummarizationAttempts(
               tools: fallbackTools,
               config,
             });
-            const bounded = boundSummarizationInput({
-              messages,
-              requiredHeadLength,
-              tokenCounter: count,
-              budget,
-              provider,
-              onOmit: omits
-                ? (omitted: number): void => {
-                  fallbackOmitted = omitted;
-                }
-                : undefined,
-            });
+            let bounded: BaseMessage[];
+            try {
+              bounded = boundSummarizationInput({
+                messages,
+                requiredHeadLength,
+                tokenCounter: count,
+                budget,
+                provider,
+                onOmit: omits
+                  ? (omitted: number): void => {
+                    fallbackOmitted = omitted;
+                  }
+                  : undefined,
+              });
+            } catch (error) {
+              fallbackRefusals.forSize ||=
+                offerWhole && error instanceof SummarizationInputTooLargeError;
+              throw error;
+            }
             const bedrock = clientOptions as
               | t.BedrockAnthropicInput
               | undefined;
@@ -1408,15 +1417,13 @@ async function runSummarizationAttempts(
         deltas.abandon();
         errorCode = classifySummarizationError(fbErr);
         const fbDescribed = describeFallbackError(fbErr, fallbacks);
-        log(
-          retriedForSize(fbErr) ? 'debug' : 'warn',
-          `Fallback providers also failed ${fbDescribed.suffix}`,
-          { ...fbDescribed.data }
-        );
+        log('warn', `Fallback providers also failed ${fbDescribed.suffix}`, {
+          ...fbDescribed.data,
+        });
       }
     }
-    /** Nobody took the whole history: go through them again, each taking what fits. */
-    if (!summaryText && offerWhole) {
+    /** Someone was refused for size: go through them again, each taking what fits. */
+    if (!summaryText && (primaryHeldBack || fallbackRefusals.forSize)) {
       return runSummarizationAttempts({ ...params, offerWhole: false }, deltas);
     }
     if (!summaryText) {

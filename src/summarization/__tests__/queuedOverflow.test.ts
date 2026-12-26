@@ -433,6 +433,30 @@ describe('queued compaction of a history larger than one summary request', () =>
     expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
   });
 
+  it('asks each model once when none was refused for size', async () => {
+    const down = (): Error => new Error('Unavailable');
+    const model = new SummaryModel();
+    model.failure = down;
+    const fallback = new SummaryModel();
+    fallback.failure = down;
+    const { result } = await compact({
+      head: turns().slice(-12),
+      model,
+      fallback,
+      fallbacks: [
+        {
+          provider: Providers.OPENAI,
+          maxContextTokens: 100_000,
+          clientOptions: { model: 'fallback' },
+        },
+      ],
+    });
+
+    expect(result.messages).toBeUndefined();
+    expect(model.requests).toHaveLength(1);
+    expect(fallback.requests).toHaveLength(1);
+  });
+
   it('keeps a turn that fills the budget exactly and needs no opening note', () => {
     const head = turns();
     const newest = head.slice(-2);

@@ -459,8 +459,14 @@ function inspectPairingBalancedWindow(
   return {starts, hasCompletedToolCalls};
 }
 
-function carriesToolResult(message: BaseMessage): boolean {
+function carriesToolResult(
+  message: BaseMessage,
+  provider?: ProviderName
+): boolean {
   if (message.getType() === 'tool') return true;
+  if (getProviderToolMessageResultDescriptor(message, provider) != null) {
+    return true;
+  }
   return (
     getBoundedProviderPairingArray(message.content)?.some(
       (part) => getProviderToolResultPartDescriptor(part) != null
@@ -477,11 +483,11 @@ function opensTurn(
   index: number,
   provider?: ProviderName
 ): boolean {
-  if (carriesToolResult(messages[index])) return false;
+  if (carriesToolResult(messages[index], provider)) return false;
   for (let i = index + 1; i < messages.length; i++) {
     const message = messages[i];
-    if (message.getType() !== 'ai' && carriesToolResult(message)) return false;
-    if (getProviderMessageRole(message, provider) !== 'user') return true;
+    if (getProviderMessageRole(message, provider) === 'assistant') return true;
+    if (carriesToolResult(message, provider)) return false;
   }
   return true;
 }
