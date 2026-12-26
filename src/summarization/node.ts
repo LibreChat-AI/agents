@@ -1065,13 +1065,11 @@ async function runSummarizationAttempts(
     clientConfig.clientOptions as unknown as t.LLMConfig | undefined
   )?.fallbacks;
   const fallbacks = Array.isArray(rawFallbacks) ? rawFallbacks : [];
-  /** A fallback with a larger window is offered the whole history before anyone drops from it. */
-  const ownWindow = agentContext.maxContextTokens;
+  /** With fallbacks, everyone is offered the whole history before anyone drops from it. */
   const offerWhole =
     allowOmission === true &&
     params.offerWhole !== false &&
-    ownWindow != null &&
-    fallbacks.some((fallback) => (fallback.maxContextTokens ?? 0) > ownWindow);
+    fallbacks.length > 0;
   const omits = allowOmission === true && !offerWhole;
 
   try {
@@ -1205,10 +1203,14 @@ async function runSummarizationAttempts(
       clientConfig.provider,
       clientConfig.modelName
     );
-    log('error', `Summarization LLM call failed ${primaryDescribed.suffix}`, {
-      ...primaryDescribed.data,
-      messagesToRefineCount: messages.length,
-    });
+    /** A size refusal that the second round answers is not a failure to report. */
+    const retriedForSize = (error: unknown): boolean =>
+      offerWhole && error instanceof SummarizationInputTooLargeError;
+    log(
+      retriedForSize(primaryError) ? 'debug' : 'error',
+      `Summarization LLM call failed ${primaryDescribed.suffix}`,
+      { ...primaryDescribed.data, messagesToRefineCount: messages.length }
+    );
 
     if (fallbacks.length > 0) {
       try {
@@ -1406,23 +1408,15 @@ async function runSummarizationAttempts(
         deltas.abandon();
         errorCode = classifySummarizationError(fbErr);
         const fbDescribed = describeFallbackError(fbErr, fallbacks);
-        log('warn', `Fallback providers also failed ${fbDescribed.suffix}`, {
-          ...fbDescribed.data,
-        });
+        log(
+          retriedForSize(fbErr) ? 'debug' : 'warn',
+          `Fallback providers also failed ${fbDescribed.suffix}`,
+          { ...fbDescribed.data }
+        );
       }
     }
-    /**
-     * The whole history reached nobody: go through them again, each taking what fits. Without a
-     * history too large for the primary, only a smaller fallback can have been passed over.
-     */
-    if (
-      !summaryText &&
-      offerWhole &&
-      (primaryError instanceof SummarizationInputTooLargeError ||
-        fallbacks.some(
-          (fallback) => (fallback.maxContextTokens ?? ownWindow) < ownWindow
-        ))
-    ) {
+    /** Nobody took the whole history: go through them again, each taking what fits. */
+    if (!summaryText && offerWhole) {
       return runSummarizationAttempts({ ...params, offerWhole: false }, deltas);
     }
     if (!summaryText) {

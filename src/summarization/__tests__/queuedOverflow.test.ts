@@ -491,6 +491,71 @@ describe('queued compaction of a history larger than one summary request', () =>
     expect(history.length % 2).toBe(1);
   });
 
+  it('keeps the history rather than cut where a result shares its message with text', async () => {
+    const head: BaseMessage[] = [
+      new HumanMessage({ id: 'request', content: 'Investigate.' }),
+      ...Array.from({ length: 20 }, (_, i) => [
+        new AIMessage({
+          id: `call-${i}`,
+          content: [
+            { type: 'text', text: 'thinking '.repeat(40) },
+            { type: 'tool_use', id: `tool-${i}`, name: 'search', input: {} },
+          ],
+        }),
+        new HumanMessage({
+          id: `result-${i}`,
+          content: [
+            { type: 'tool_result', tool_use_id: `tool-${i}`, content: 'found' },
+            { type: 'text', text: 'Weigh this.' },
+          ],
+        }),
+      ]).flat(),
+    ];
+    const { model, result } = await compact({ head });
+
+    expect(model.requests).toHaveLength(0);
+    expect(result.messages).toBeUndefined();
+  });
+
+  it('does not open a turn on a message sent between a call and its result', async () => {
+    const head = rounds('found', 'thinking '.repeat(40)).flatMap((message) =>
+      message instanceof ToolMessage
+        ? [
+          new HumanMessage({
+            id: `steer-${message.tool_call_id}`,
+            content: 'focus '.repeat(10),
+          }),
+          message,
+        ]
+        : [message]
+    );
+    const { model } = await compact({ head });
+
+    const history = sent(model);
+    expect(history[1].id).toMatch(/^call-/);
+    expectPairedCalls(history);
+  });
+
+  it('gives a later fallback the whole history before an earlier one drops from it', async () => {
+    const model = new SummaryModel();
+    model.failure = () => new Error('Unavailable');
+    const head = turns().slice(-12);
+    const window = (maxContextTokens: number): t.FallbackConfig => ({
+      provider: Providers.OPENAI,
+      maxContextTokens,
+      contextBudgetMode: 'input',
+      clientOptions: { model: 'fallback' },
+    });
+    const { fallback, agentContext } = await compact({
+      head,
+      model,
+      fallbacks: [window(900), window(1_700)],
+    });
+
+    expect(ids(sent(fallback))).toEqual(expect.arrayContaining(ids(head)));
+    expect(agentContext.getSummaryText()).toBe('CHECKPOINT');
+  });
+
   it('prefers the whole primary window over a smaller fallback', async () => {
     const head = turns();
     const { model, fallback } = await compact({
