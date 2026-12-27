@@ -585,7 +585,19 @@ export interface HookMatcher<E extends HookEvent = HookEvent> {
   once?: boolean;
   /** Internal hooks are excluded from telemetry and non-fatal error logging. */
   internal?: boolean;
+  /**
+   * Runs this matcher after every other matcher of the event has answered. On `PreToolUse` its
+   * hooks receive the input the call would run with, including a rewrite by an earlier hook, so
+   * use it for a guard that has to judge the final call. Such a hook cannot rewrite the input
+   * itself: its `updatedInput` is ignored, and so are edits to the `toolInput` it was given.
+   * It runs even when an earlier hook denied the call. If that input cannot be prepared for it,
+   * the call is denied.
+   */
+  final?: boolean;
 }
+
+/** The matchers of an event run in two phases: ordinary ones, then those marked `final`. */
+export type HookPhase = 'ordinary' | 'final';
 
 /**
  * Storage shape for matchers keyed by event. Each event's matcher list is
