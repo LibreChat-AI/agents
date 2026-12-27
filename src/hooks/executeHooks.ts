@@ -9,6 +9,7 @@ import type {
   ToolDecision,
   StopDecision,
   HookCallback,
+  PreToolUseHookOutput,
   ToolApprovalReplayKey,
   AggregatedHookResult,
 } from './types';
@@ -148,28 +149,16 @@ async function runHook(
   }
 }
 
-/** `final` hooks judge the same call, so an edit in place by one must not reach another or the call. */
-function isolateInput(matcher: WideMatcher, input: HookInput): HookInput {
-  if (matcher.final !== true || input.hook_event_name !== 'PreToolUse') {
-    return input;
-  }
-  return { ...input, toolInput: structuredClone(input.toolInput) };
-}
-
 async function runMatcherHooks(
   matcher: WideMatcher,
   input: HookInput,
-  signal: AbortSignal
+  signal: AbortSignal,
+  /** One input per hook, in place of `input`. */
+  copies?: readonly HookInput[]
 ): Promise<HookOutcome[]> {
   const abortRace: AbortRace = makeAbortPromise(signal);
-  const tasks = matcher.hooks.map((hook) =>
-    runHook(
-      hook,
-      isolateInput(matcher, input),
-      signal,
-      abortRace.promise,
-      matcher
-    )
+  const tasks = matcher.hooks.map((hook, index) =>
+    runHook(hook, copies?.[index] ?? input, signal, abortRace.promise, matcher)
   );
   try {
     return await Promise.all(tasks);
@@ -461,6 +450,46 @@ function fold(outcomes: readonly HookOutcome[]): {
 }
 
 /**
+ * What the `final` hooks of an event are given, once the other hooks have answered: on `PreToolUse`
+ * the input the call would run with. Each gets its own copy, because all of them judge the same
+ * call, so an edit in place by one must not reach another or the call itself.
+ */
+function createFinalInputs(
+  matchers: readonly HookMatcher[],
+  input: HookInput,
+  updatedInput: Record<string, unknown> | undefined,
+  prepareInput: ExecuteHooksOptions['prepareInput']
+): HookInput[][] {
+  if (input.hook_event_name !== 'PreToolUse') {
+    return matchers.map(({ hooks }) => hooks.map(() => input));
+  }
+  const toolInput =
+    prepareInput?.(updatedInput) ?? updatedInput ?? input.toolInput;
+  return matchers.map(({ hooks }) =>
+    hooks.map(() => ({ ...input, toolInput: structuredClone(toolInput) }))
+  );
+}
+
+/** A call that its `final` hooks could not be shown must not run without their answer. */
+function refuseUnseen(matcher: HookMatcher, error: unknown): HookOutcome[] {
+  const refusal: PreToolUseHookOutput = {
+    decision: 'deny',
+    reason: 'The final arguments could not be checked',
+  };
+  return [
+    { matcher, output: null, error: describeError(error), timedOut: false },
+    { matcher, output: refusal, error: null, timedOut: false },
+  ];
+}
+
+function withoutRewrite(outcome: HookOutcome): HookOutcome {
+  if (outcome.output == null || !('updatedInput' in outcome.output)) {
+    return outcome;
+  }
+  return { ...outcome, output: { ...outcome.output, updatedInput: undefined } };
+}
+
+/**
  * Fires every matcher registered against `input.hook_event_name`, folding
  * their results per `deny > ask > allow` precedence and accumulating
  * context/errors.
@@ -516,30 +545,6 @@ function fold(outcomes: readonly HookOutcome[]): {
  * retry semantics should register a normal matcher and self-unregister
  * via the `unregister` callback returned from `registry.register`.
  */
-/** What the `final` matchers of an event are given, once the other hooks have answered. */
-function createFinalInput(
-  input: HookInput,
-  outcomes: readonly HookOutcome[],
-  pendingApproval: AggregatedHookResult | undefined,
-  prepareInput: ExecuteHooksOptions['prepareInput']
-): HookInput {
-  if (input.hook_event_name !== 'PreToolUse') {
-    return input;
-  }
-  const updatedInput =
-    fold(outcomes).aggregated.updatedInput ?? pendingApproval?.updatedInput;
-  const toolInput =
-    prepareInput?.(updatedInput) ?? updatedInput ?? input.toolInput;
-  return { ...input, toolInput };
-}
-
-function withoutRewrite(outcome: HookOutcome): HookOutcome {
-  if (outcome.output == null || !('updatedInput' in outcome.output)) {
-    return outcome;
-  }
-  return { ...outcome, output: { ...outcome.output, updatedInput: undefined } };
-}
-
 export async function executeHooks(
   opts: ExecuteHooksOptions
 ): Promise<AggregatedHookResult> {
@@ -572,12 +577,13 @@ export async function executeHooks(
   const finalMatchers: HookMatcher[] = [];
   const dispatch = (
     matcher: HookMatcher,
-    hookInput: HookInput
+    copies?: readonly HookInput[]
   ): Promise<HookOutcome[]> =>
     runMatcherHooks(
       matcher,
-      hookInput,
-      combineSignals(signal, matcher.timeout ?? timeoutMs)
+      input,
+      combineSignals(signal, matcher.timeout ?? timeoutMs),
+      copies
     );
   for (const matcher of matchers) {
     if (!matchesQuery(matcher.pattern, matchQuery)) {
@@ -596,29 +602,48 @@ export async function executeHooks(
       finalMatchers.push(matcher);
       continue;
     }
-    tasks.push(dispatch(matcher, input));
+    tasks.push(dispatch(matcher));
   }
   // --- END SYNC CRITICAL SECTION ---
   if (tasks.length === 0 && finalMatchers.length === 0) {
     return pendingApproval ?? freshResult();
   }
 
-  const outcomes = (await Promise.all(tasks)).flat();
+  let outcomes = (await Promise.all(tasks)).flat();
+  let unseen = false;
   if (finalMatchers.length > 0) {
-    const finalInput = createFinalInput(
-      input,
-      outcomes,
-      pendingApproval,
-      prepareInput
-    );
+    let answers: HookOutcome[] = [];
+    let inputs: HookInput[][] = [];
+    try {
+      const updatedInput =
+        event === 'PreToolUse'
+          ? (fold(outcomes).aggregated.updatedInput ??
+            pendingApproval?.updatedInput)
+          : undefined;
+      answers = outcomes;
+      inputs = createFinalInputs(
+        finalMatchers,
+        input,
+        updatedInput,
+        prepareInput
+      );
+    } catch (error) {
+      unseen = true;
+      /** Answers that cannot be read are left out, so that the refusal stands. */
+      outcomes = [...answers, ...refuseUnseen(finalMatchers[0], error)];
+    }
     const finalOutcomes = await Promise.all(
-      finalMatchers.map((matcher) => dispatch(matcher, finalInput))
+      inputs.map((copies, index) => dispatch(finalMatchers[index], copies))
     );
     outcomes.push(...finalOutcomes.flat().map(withoutRewrite));
   }
   reportErrors(outcomes, event, logger);
   const { aggregated: liveResult, onceReplayContribution } = fold(outcomes);
   const aggregated = combineAggregatedResults(pendingApproval, liveResult);
+  if (unseen) {
+    /** Callers prepare a rewrite again, even for a refused call. */
+    delete aggregated.updatedInput;
+  }
   if (
     event === 'PreToolUse' &&
     aggregated.decision === 'ask' &&

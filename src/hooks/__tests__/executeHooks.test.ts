@@ -647,6 +647,48 @@ describe('executeHooks', () => {
       expect(hook).toHaveBeenCalledTimes(1);
     });
 
+    it.each<[string, () => unknown, boolean]>([
+      ['preparing the input throws', (): unknown => ({}), true],
+      [
+        'the input cannot be copied',
+        (): unknown => ({ updatedInput: { cmd: (): void => undefined } }),
+        false,
+      ],
+      [
+        'another hook gives no readable answer',
+        (): unknown => undefined,
+        false,
+      ],
+    ])('refuse the call when %s', async (_name, answer, failing) => {
+      const warning = jest
+        .spyOn(console, 'warn')
+        .mockImplementation(() => undefined);
+      const registry = new HookRegistry();
+      const guard = jest.fn(preToolHook(async () => ({})));
+      registry.register('PreToolUse', { final: true, hooks: [guard] });
+      registry.register('PreToolUse', {
+        hooks: [preToolHook(async () => answer() as PreToolUseHookOutput)],
+      });
+      const result = await executeHooks({
+        registry,
+        input: preToolUseInput('Bash'),
+        ...(failing && {
+          prepareInput: (): never => {
+            throw new Error('not resolvable');
+          },
+        }),
+      });
+      expect(guard).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        decision: 'deny',
+        reason: 'The final arguments could not be checked',
+        hasHookFailures: true,
+      });
+      expect(result.updatedInput).toBeUndefined();
+      expect(warning).toHaveBeenCalledTimes(1);
+      warning.mockRestore();
+    });
+
     it('can be run apart from the others', async () => {
       const registry = new HookRegistry();
       const ordinary = jest.fn(preToolHook(async () => ({})));

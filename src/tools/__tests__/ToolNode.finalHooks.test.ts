@@ -39,7 +39,8 @@ function recordRuns(): unknown[] {
 function createNode(
   direct: boolean,
   ran: unknown[],
-  hookRegistry: HookRegistry
+  hookRegistry: HookRegistry,
+  approvals = true
 ): ToolNode {
   return new ToolNode({
     tools: [
@@ -59,7 +60,7 @@ function createNode(
       ['b', 'step_b'],
     ]),
     toolOutputReferences: { enabled: true },
-    humanInTheLoop: { enabled: true },
+    humanInTheLoop: { enabled: approvals },
     hookRegistry,
   });
 }
@@ -149,4 +150,61 @@ describe.each([
     expect(new Set(seen)).toEqual(new Set(['ORIGINAL', 'EDITED']));
     expect(ran).toEqual([]);
   });
+
+  const unprepared = (): Record<string, unknown> => ({
+    get command(): string {
+      throw new Error('not readable');
+    },
+  });
+  const uncopied = (): Record<string, unknown> => ({
+    command: 'rewritten',
+    extra: (): void => undefined,
+  });
+
+  it.each([
+    ['prepared', false, unprepared],
+    ['prepared', true, unprepared],
+    ['copied', false, uncopied],
+    ['copied', true, uncopied],
+  ])(
+    'refuse a call that cannot be %s for them (edited by a person: %s)',
+    async (_name, edited, rewrite) => {
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const ran = recordRuns();
+      const guard = jest.fn(async (): Promise<PreToolUseHookOutput> => ({}));
+      const hooks = new HookRegistry();
+      hooks.register('PreToolUse', { final: true, hooks: [guard] });
+      hooks.register('PreToolUse', {
+        hooks: [
+          async ({ toolInput }): Promise<PreToolUseHookOutput> =>
+            edited && toolInput.command === 'original'
+              ? { decision: 'ask' }
+              : { updatedInput: rewrite() },
+        ],
+      });
+      const graph = new StateGraph(MessagesAnnotation)
+        .addNode('agent', () => ({ messages: [callMessage('a', 'original')] }))
+        .addNode('tools', createNode(direct, ran, hooks, edited))
+        .addEdge(START, 'agent')
+        .addEdge('agent', 'tools')
+        .addEdge('tools', END)
+        .compile({ checkpointer: new MemorySaver() });
+      const config = { configurable: { thread_id: 'refused' } };
+      let state = await graph.invoke({ messages: [] }, config);
+      const asked = guard.mock.calls.length;
+      if (edited) {
+        state = await graph.invoke(
+          new Command({
+            resume: [{ type: 'edit', updatedInput: { command: 'edited' } }],
+          }),
+          config
+        );
+      }
+      expect(state.messages.at(-1)?.content).toContain(
+        'The final arguments could not be checked'
+      );
+      expect(asked).toBe(edited ? 1 : 0);
+      expect(ran).toEqual([]);
+    }
+  );
 });
