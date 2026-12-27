@@ -160,6 +160,8 @@ describe('a model that thinks without being asked to', () => {
     [Providers.OPENROUTER, 'anthropic/claude-fable-5.2'],
     [Providers.OPENAI, 'gpt-5.6-luna'],
     [Providers.GOOGLE, 'gemini-2.5-flash'],
+    [Providers.GOOGLE, 'gemini-helium'],
+    [Providers.OPENROUTER, 'google/gemini-helium'],
   ])(
     'gets room to think on top of the summary: %s %s',
     async (provider, model) => {

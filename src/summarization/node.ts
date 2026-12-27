@@ -81,6 +81,7 @@ import { settleLazyToolCalls } from '@/graphs/acceptedModelResponse';
 import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
 import { attemptInvoke, tryFallbackProviders } from '@/llm/invoke';
 import { serializeToolContentBounded } from '@/utils/toolContent';
+import { isGemini3PlusModel } from '@/llm/google/utils/versions';
 import { hasReasoningKwargs } from '@/llm/stream/chunkAdapters';
 import { makeIsDeferred } from '@/messages/anthropicToolCache';
 import { countSummarizationToolTokens } from './toolBudget';
@@ -318,7 +319,8 @@ function thinksByDefault(model?: string): boolean {
     claudeThinksByDefault(model) ||
     (isReasoningModel(model) &&
       !GPT_WITHOUT_DEFAULT_REASONING_PATTERN.test(model ?? '')) ||
-    GEMINI_THINKING_PATTERN.test(model ?? '')
+    GEMINI_THINKING_PATTERN.test(model ?? '') ||
+    isGemini3PlusModel(model)
   );
 }
 
@@ -2674,11 +2676,12 @@ async function summarizeWithCacheHit({
       ),
       provider,
       shrink: attempt > 0 || shrinkInput === true,
-      onOmit: allowOmission === true
-        ? (count: number): void => {
-          omitted = count;
-        }
-        : undefined,
+      onOmit:
+        allowOmission === true
+          ? (count: number): void => {
+            omitted = count;
+          }
+          : undefined,
     });
     const windowWithCache =
       provider === Providers.BEDROCK
