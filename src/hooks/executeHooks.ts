@@ -86,18 +86,20 @@ function combineSignals(
   return AbortSignal.any([parent, timeoutSignal]);
 }
 
-function isTimeout(err: unknown): boolean {
-  if (err instanceof Error) {
-    return err.name === 'TimeoutError' || err.name === 'AbortError';
+/** Never throws: a hook may throw any value, and reading that value may throw as well. */
+function describeError(err: unknown): { error: string; timedOut: boolean } {
+  try {
+    if (!(err instanceof Error)) {
+      return { error: String(err), timedOut: false };
+    }
+    const { name, message } = err;
+    return {
+      error: String(message !== '' ? message : name),
+      timedOut: name === 'TimeoutError' || name === 'AbortError',
+    };
+  } catch {
+    return { error: 'Unreadable error', timedOut: false };
   }
-  return false;
-}
-
-function describeError(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message !== '' ? err.message : err.name;
-  }
-  return String(err);
 }
 
 function makeAbortPromise(signal: AbortSignal): {
@@ -140,12 +142,7 @@ async function runHook(
     const output = await Promise.race([hookPromise, abortPromise]);
     return { matcher, output, error: null, timedOut: false };
   } catch (err) {
-    return {
-      matcher,
-      output: null,
-      error: describeError(err),
-      timedOut: isTimeout(err),
-    };
+    return { matcher, output: null, ...describeError(err) };
   }
 }
 
@@ -477,7 +474,7 @@ function refuseUnseen(matcher: HookMatcher, error: unknown): HookOutcome[] {
     reason: 'The final arguments could not be checked',
   };
   return [
-    { matcher, output: null, error: describeError(error), timedOut: false },
+    { matcher, output: null, ...describeError(error) },
     { matcher, output: refusal, error: null, timedOut: false },
   ];
 }
