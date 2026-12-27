@@ -51,6 +51,7 @@ import {
   jsonSchemaToGeminiParameters,
   schemaToGenerativeAIParameters,
 } from './zod_to_genai_parameters';
+import { isGemini3PlusModel, rejectsModelTurnPrefill } from './versions';
 import { toLangChainContent } from '@/messages/langchain';
 import { GoogleGenerativeAIToolType } from '../types';
 
@@ -117,15 +118,6 @@ function createGoogleFunctionResponsePart({
  * @returns The result of invoking fn.
  */
 export const iife = <T>(fn: () => T): T => fn();
-
-/** `gemini-3`, `gemini-3.8-flash`, `gemini-4-argon`, and any later major version. */
-const GEMINI_3_PLUS_PATTERN = /^gemini-(?:[3-9]|[1-9]\d+)(?:[.-]|$)/;
-
-/** Whether `model` (optionally `models/` or provider prefixed) is Gemini 3 or later. */
-export function isGemini3PlusModel(model?: string): boolean {
-  const modelId = model?.toLowerCase().split('/').pop() ?? '';
-  return GEMINI_3_PLUS_PATTERN.test(modelId);
-}
 
 export function getMessageAuthor(message: BaseMessage): string {
   const type = message._getType();
@@ -737,73 +729,6 @@ export function convertBaseMessagesToContent(
     },
     { content: [], mergeWithPreviousContent: false }
   ).content;
-}
-
-/**
- * Gemini Flash generation from which Google rejects a request whose `contents`
- * end with a `model`-role turn (a "prefill"). Every Flash release from 3.6
- * onward enforces it, so the cutoff is derived from the model id rather than
- * enumerated - a new Flash model is covered on release with no change here.
- *
- * Scoped to Flash deliberately: dropping the turn silently degrades a working
- * prefill into a fresh generation, so the rule only widens where Google
- * documents the restriction. Lines that reject it without matching the cutoff
- * are listed in {@link NO_PREFILL_GEMINI_MODELS}.
- * @see https://ai.google.dev/gemini-api/docs/latest-model#api-changes-and-parameter-updates
- */
-const NO_PREFILL_FLASH_MIN_VERSION = { major: 3, minor: 6 } as const;
-
-/**
- * `gemini-<major>[.<minor>]-flash`, with optional suffixes (`-latest`, `-lite`).
- * Google ships both forms — `gemini-3.7-flash` and the major-only
- * `gemini-3-flash-preview` — so the minor component is optional and an omitted
- * one reads as `.0`.
- */
-const GEMINI_FLASH_VERSION_PATTERN = /^gemini-(\d+)(?:\.(\d+))?-flash(?:$|-)/;
-
-/**
- * Models that reject prefill outside the Flash version cutoff
- * ({@link NO_PREFILL_FLASH_MIN_VERSION}). Gemini 3.5 Flash-Lite enforces the
- * restriction while its sibling Gemini 3.5 Flash still accepts a trailing model
- * turn, so the 3.5 generation cannot be expressed as a version cutoff. The
- * Gemini 4 models listed here are not Flash models; Google's guide for each one
- * says a history cannot end with a `model` turn. They are enumerated rather
- * than matched as a `gemini-4-` family so a later model keeps its prefill until
- * Google documents the restriction for it.
- * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-argon
- * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-carbon
- * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-hydrogen
- * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-neon
- */
-const NO_PREFILL_GEMINI_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-4-argon',
-  'gemini-4-carbon',
-  'gemini-4-hydrogen',
-  'gemini-4-neon',
-] as const;
-
-export function rejectsModelTurnPrefill(model?: string): boolean {
-  if (model == null || model === '') {
-    return false;
-  }
-  const modelId = model.toLowerCase().split('/').pop() ?? '';
-  const listed = NO_PREFILL_GEMINI_MODELS.some(
-    (id) => modelId === id || modelId.startsWith(`${id}-`)
-  );
-  if (listed) {
-    return true;
-  }
-  const match = GEMINI_FLASH_VERSION_PATTERN.exec(modelId);
-  if (!match) {
-    return false;
-  }
-  const major = Number(match[1]);
-  const minor = Number(match[2] || '0');
-  if (major !== NO_PREFILL_FLASH_MIN_VERSION.major) {
-    return major > NO_PREFILL_FLASH_MIN_VERSION.major;
-  }
-  return minor >= NO_PREFILL_FLASH_MIN_VERSION.minor;
 }
 
 /**

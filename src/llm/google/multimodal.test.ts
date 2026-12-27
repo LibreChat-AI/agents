@@ -1,4 +1,6 @@
 import { describe, expect, test } from '@jest/globals';
+import { HumanMessage } from '@langchain/core/messages';
+import { convertBaseMessagesToContent } from './utils/common';
 import { CustomChatGoogleGenerativeAI } from './index';
 
 const isMultimodal = (model: string): boolean =>
@@ -13,6 +15,29 @@ describe('CustomChatGoogleGenerativeAI._isMultimodalModel', () => {
     expect(isMultimodal('models/gemini-4-argon')).toBe(true);
     expect(isMultimodal('gemini-4-argon-cyber-permissive')).toBe(true);
     expect(isMultimodal('gemini-10-pro')).toBe(true);
+  });
+
+  test('accepts Gemini Helium, whose id has no version number', () => {
+    expect(isMultimodal('gemini-helium')).toBe(true);
+    expect(isMultimodal('models/gemini-helium')).toBe(true);
+  });
+
+  test('sends an image to Gemini Helium', () => {
+    const image = 'data:image/png;base64,iVBORw0KGgo=';
+    const [content] =
+      convertBaseMessagesToContent(
+        [
+          new HumanMessage({
+            content: [{ type: 'image_url', image_url: { url: image } }],
+          }),
+        ],
+        isMultimodal('gemini-helium'),
+        false,
+        'gemini-helium'
+      ) ?? [];
+    expect(content.parts).toEqual([
+      { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } },
+    ]);
   });
 
   test('keeps the earlier generations and text-only models as they were', () => {

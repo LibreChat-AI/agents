@@ -22,12 +22,12 @@ import type { GoogleClientOptions } from '@/types';
 import {
   convertResponseContentToChatGenerationChunk,
   convertBaseMessagesToContent,
-  isGemini3PlusModel,
   dropUnsupportedModelTurnPrefill,
   mapGenerateContentResultToChatResult,
 } from './utils/common';
 import { smoothGenerationChunks } from '@/llm/stream/chunkAdapters';
 import { resolveStreamDelay } from '@/llm/stream/smoother';
+import { isGemini3PlusModel } from './utils/versions';
 import { GoogleTransport } from './transport';
 import { retryGoogleFailure } from './retry';
 
