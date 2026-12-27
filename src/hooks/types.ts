@@ -595,6 +595,9 @@ export interface HookMatcher<E extends HookEvent = HookEvent> {
   final?: boolean;
 }
 
+/** The matchers of an event run in two phases: ordinary ones, then those marked `final`. */
+export type HookPhase = 'ordinary' | 'final';
+
 /**
  * Storage shape for matchers keyed by event. Each event's matcher list is
  * a generic array parameterized by that event type, so lookup via

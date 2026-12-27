@@ -647,6 +647,23 @@ describe('executeHooks', () => {
       expect(hook).toHaveBeenCalledTimes(1);
     });
 
+    it('can be run apart from the others', async () => {
+      const registry = new HookRegistry();
+      const ordinary = jest.fn(preToolHook(async () => ({})));
+      const final = jest.fn(preToolHook(async () => ({})));
+      registry.register('PreToolUse', { once: true, hooks: [ordinary] });
+      registry.register('PreToolUse', {
+        final: true,
+        once: true,
+        hooks: [final],
+      });
+      const input = preToolUseInput('Bash');
+      await executeHooks({ registry, input, phase: 'ordinary' });
+      expect([ordinary, final].map((h) => h.mock.calls.length)).toEqual([1, 0]);
+      await executeHooks({ registry, input, phase: 'final' });
+      expect([ordinary, final].map((h) => h.mock.calls.length)).toEqual([1, 1]);
+    });
+
     it('run after the others on other events too', async () => {
       const registry = new HookRegistry();
       const order: string[] = [];

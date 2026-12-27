@@ -72,6 +72,7 @@ export type {
   HookInput,
   HookOutput,
   HookCallback,
+  HookPhase,
   HookMatcher,
   HooksByEvent,
   HookInputByEvent,

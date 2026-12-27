@@ -501,6 +501,104 @@ describe('remote SDK runtime bridge', () => {
     }
   });
 
+  it('asks final host hooks about the arguments the worker runs with', async () => {
+    const ran: string[] = [];
+    const inspect = tool(
+      async ({ item }) => {
+        ran.push(item);
+        return 'STORED';
+      },
+      {
+        name: 'inspect',
+        description: 'Inspect an item',
+        schema: z.object({ item: z.string() }),
+      }
+    );
+    const runtime = await fixture(async (input) => {
+      const run = await Run.create({
+        ...input.config,
+        tokenCounter: () => 1,
+        toolOutputReferences: { enabled: true },
+        graphConfig: {
+          type: 'standard',
+          agents: [
+            {
+              agentId: input.identity.agentId,
+              provider: Providers.OPENAI,
+              tools: [inspect],
+              clientOptions: { streaming: false },
+            },
+          ],
+        },
+      });
+      const model = new TestModel({});
+      model._generate = async (messages) => {
+        const turn = messages.filter((m) => m.getType() === 'tool').length;
+        const id = ['one', 'two', 'three'][turn];
+        return {
+          generations: [
+            {
+              text: '',
+              message: new AIMessageChunk(
+                id == null
+                  ? { content: 'Done' }
+                  : {
+                      content: '',
+                      tool_calls: [{ id, name: 'inspect', args: { item: id } }],
+                    }
+              ),
+            },
+          ],
+        };
+      };
+      run.Graph!.overrideModel = model;
+      return run;
+    });
+    try {
+      const config = hostConfig();
+      const seen: unknown[] = [];
+      config.hooks = new HookRegistry();
+      config.hooks.register('PreToolUse', {
+        final: true,
+        hooks: [
+          async ({ toolInput }) => {
+            seen.push(toolInput.item);
+            return toolInput.item === 'open three'
+              ? { decision: 'deny', reason: 'Not this one' }
+              : { updatedInput: { item: 'ignored' } };
+          },
+        ],
+      });
+      config.hooks.register('PreToolUse', {
+        hooks: [
+          async ({ toolUseId }) =>
+            toolUseId === 'one'
+              ? {}
+              : {
+                  updatedInput: {
+                    item:
+                      toolUseId === 'two'
+                        ? 'open {{tool0turn0}}'
+                        : 'open three',
+                  },
+                },
+        ],
+      });
+      const run = await createRemoteSdkRun({
+        config,
+        identity,
+        remote: runtime.remote,
+      });
+      await run.processStream(
+        { messages: [new HumanMessage('Inspect the items')] },
+        invocation()
+      );
+      expect(seen).toEqual(['one', 'open STORED', 'open three']);
+      expect(ran).toEqual(['one', 'open STORED']);
+    } finally {
+      await runtime.close();
+    }
+  });
   it('matches host subagent start and stop hooks by agent type', async () => {
     const runtime = await fixture(async (input) => {
       const childTypes = ['researcher', 'writer'];
@@ -1080,50 +1178,58 @@ describe('remote SDK runtime bridge', () => {
       await runtime.close();
     }
   });
-  it('rejects workers without cancellable host tools before sending a run', async () => {
-    const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
-    await new Promise<void>((resolve) => server.once('listening', resolve));
-    const methods: string[] = [];
-    server.on('connection', (socket) =>
-      createSdkPeer(socket, {
-        maxFrameBytes: 65536,
-        maxBufferedBytes: 131072,
-        timeoutMs: 2000,
-        onClose: () => undefined,
-        onFrame: async () => undefined,
-        onCall: async (method) => {
-          methods.push(method);
-          return { hostTools: 1 };
-        },
-      })
-    );
-    try {
-      const config = hostConfig();
-      config.graphConfig = {
-        type: 'standard',
-        llmConfig: { provider: Providers.OPENAI },
-        toolDefinitions: [{ name: 'inspect' }],
-      };
-      config.customHandlers = {
-        [GraphEvents.ON_TOOL_EXECUTE]: { handle: jest.fn() },
-      };
-      const run = await createRemoteSdkRun({
-        config,
-        identity,
-        remote: {
-          url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}`,
-          secret,
-        },
-      });
-      await expect(
-        run.processStream({ messages: [] }, invocation())
-      ).rejects.toThrow('SDK runtime execution failed');
-      expect(methods).toEqual(['capabilities']);
-    } finally {
-      for (const socket of server.clients) socket.terminate();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+  it.each([
+    ['cancellable host tools', { hostTools: 1 }],
+    ['final hooks', { transportVersion: 2, hostTools: 2 }],
+  ])(
+    'rejects workers without %s before sending a run',
+    async (_name, capabilities) => {
+      const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+      await new Promise<void>((resolve) => server.once('listening', resolve));
+      const methods: string[] = [];
+      server.on('connection', (socket) =>
+        createSdkPeer(socket, {
+          maxFrameBytes: 65536,
+          maxBufferedBytes: 131072,
+          timeoutMs: 2000,
+          onClose: () => undefined,
+          onFrame: async () => undefined,
+          onCall: async (method) => {
+            methods.push(method);
+            return capabilities;
+          },
+        })
+      );
+      try {
+        const config = hostConfig();
+        config.graphConfig = {
+          type: 'standard',
+          llmConfig: { provider: Providers.OPENAI },
+          toolDefinitions: [{ name: 'inspect' }],
+        };
+        config.customHandlers = {
+          [GraphEvents.ON_TOOL_EXECUTE]: { handle: jest.fn() },
+        };
+        config.hooks = new HookRegistry();
+        config.hooks.register('PreToolUse', { final: true, hooks: [] });
+        const run = await createRemoteSdkRun({
+          config,
+          identity,
+          remote: {
+            url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}`,
+            secret,
+          },
+        });
+        await expect(
+          run.processStream({ messages: [] }, invocation())
+        ).rejects.toThrow('SDK runtime execution failed');
+        expect(methods).toEqual(['capabilities']);
+      } finally {
+        for (const socket of server.clients) socket.terminate();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     }
-  });
+  );
   it('executes authorized host tools and delivers a fast result before the batch settles', async () => {
     const definitions = [
       {

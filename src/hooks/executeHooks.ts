@@ -3,6 +3,7 @@ import type { Logger } from 'winston';
 import type {
   HookInput,
   HookEvent,
+  HookPhase,
   HookOutput,
   HookMatcher,
   ToolDecision,
@@ -42,6 +43,8 @@ export interface ExecuteHooksOptions {
   prepareInput?: (
     updatedInput: Record<string, unknown> | undefined
   ) => Record<string, unknown>;
+  /** Runs only the matchers of this phase, for a caller that runs the phases itself. */
+  phase?: HookPhase;
   /** Default per-hook timeout; overridden by `matcher.timeout` when present. */
   timeoutMs?: number;
   /** Optional winston logger for non-internal hook errors. */
@@ -548,6 +551,7 @@ export async function executeHooks(
     onceReplayKey,
     onceReplaySessionId,
     prepareInput,
+    phase,
     signal,
     timeoutMs = DEFAULT_HOOK_TIMEOUT_MS,
     logger,
@@ -577,6 +581,9 @@ export async function executeHooks(
     );
   for (const matcher of matchers) {
     if (!matchesQuery(matcher.pattern, matchQuery)) {
+      continue;
+    }
+    if (phase != null && (matcher.final === true) !== (phase === 'final')) {
       continue;
     }
     if (matcher.once === true) {

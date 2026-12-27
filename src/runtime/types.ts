@@ -115,6 +115,8 @@ export interface RemoteSdkStart {
   options: Pick<SdkRunOptions, 'recursionLimit' | 'configurable'>;
   handlers: string[];
   hooks: HookEvent[];
+  /** Events with `final` hooks, which the worker asks for after the ordinary ones. */
+  finalHooks?: HookEvent[];
   checkpoint: boolean;
   humanInTheLoop?: RunConfig['humanInTheLoop'];
   streamLimits?: RunConfig['streamLimits'];
