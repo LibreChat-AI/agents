@@ -29,6 +29,7 @@ import {
 import { smoothGenerationChunks } from '@/llm/stream/chunkAdapters';
 import { resolveStreamDelay } from '@/llm/stream/smoother';
 import { GoogleTransport } from './transport';
+import { retryGoogleFailure } from './retry';
 
 type GoogleToolConfigWithServerSideInvocations = ToolConfig & {
   includeServerSideToolInvocations?: boolean;
@@ -66,7 +67,11 @@ export class CustomChatGoogleGenerativeAI extends ChatGoogleGenerativeAI {
     // The upstream type omits Hydrogen's XHIGH level; the API accepts it unchanged.
     const thinkingConfig =
       fields.thinkingConfig as ChatGoogleGenerativeAI['thinkingConfig'];
-    super({ ...fields, thinkingConfig });
+    super({
+      ...fields,
+      thinkingConfig,
+      onFailedAttempt: fields.onFailedAttempt ?? retryGoogleFailure,
+    });
 
     this._lc_stream_delay = resolveStreamDelay(fields._lc_stream_delay);
     this.model = fields.model.replace(/^models\//, '');

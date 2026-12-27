@@ -33,6 +33,7 @@ import {
 import { dropUnsupportedModelTurnPrefill } from '@/llm/google/utils/common';
 import { smoothGenerationChunks } from '@/llm/stream/chunkAdapters';
 import { resolveStreamDelay } from '@/llm/stream/smoother';
+import { retryVertexFailure } from './retry';
 
 /**
  * `@langchain/google-common`'s `_streamResponseChunks` emits usage on TWO
@@ -690,6 +691,7 @@ export class ChatVertexAI extends ChatGoogle {
       ...fields,
       ...(apiVersion != null ? { apiVersion } : {}),
       platformType: 'gcp',
+      onFailedAttempt: fields?.onFailedAttempt ?? retryVertexFailure,
     });
     this.dynamicThinkingBudget = dynamicThinkingBudget;
     this.thinkingConfig = fields?.thinkingConfig;
