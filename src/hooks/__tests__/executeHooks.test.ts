@@ -524,6 +524,130 @@ describe('executeHooks', () => {
     });
   });
 
+  describe('final matchers', () => {
+    const rewriteHook = (cmd: string): HookCallback<'PreToolUse'> =>
+      preToolHook(async () => ({ updatedInput: { cmd } }));
+
+    it('run after the others and receive the rewritten input', async () => {
+      const registry = new HookRegistry();
+      const order: string[] = [];
+      registry.register('PreToolUse', {
+        final: true,
+        hooks: [
+          preToolHook(async ({ toolInput }) => {
+            order.push(`final ${toolInput.cmd}`);
+            return { decision: 'deny', reason: 'no' };
+          }),
+        ],
+      });
+      registry.register('PreToolUse', {
+        hooks: [
+          preToolHook(async ({ toolInput }) => {
+            order.push(`first ${toolInput.cmd}`);
+            return { decision: 'allow' };
+          }),
+          rewriteHook('rewritten'),
+        ],
+      });
+      const input = preToolUseInput('Bash');
+      const result = await executeHooks({ registry, input });
+      expect(order).toEqual(['first ls', 'final rewritten']);
+      expect(result).toMatchObject({
+        decision: 'deny',
+        reason: 'no',
+        updatedInput: { cmd: 'rewritten' },
+      });
+      expect(input.toolInput).toEqual({ cmd: 'ls' });
+    });
+
+    it('receive what prepareInput makes of the rewrite', async () => {
+      const registry = new HookRegistry();
+      const seen: unknown[] = [];
+      registry.register('PreToolUse', {
+        final: true,
+        hooks: [
+          preToolHook(async ({ toolInput }) => {
+            seen.push(toolInput);
+            return {};
+          }),
+        ],
+      });
+      const prepareInput = jest.fn(
+        (updated: Record<string, unknown> | undefined) => ({
+          cmd: `prepared ${updated?.cmd}`,
+        })
+      );
+      const input = preToolUseInput('Bash');
+      await executeHooks({ registry, input, prepareInput });
+      registry.register('PreToolUse', { hooks: [rewriteHook('new')] });
+      const result = await executeHooks({ registry, input, prepareInput });
+      expect(seen).toEqual([
+        { cmd: 'prepared undefined' },
+        { cmd: 'prepared new' },
+      ]);
+      expect(result.updatedInput).toEqual({ cmd: 'new' });
+    });
+
+    it('cannot rewrite the input', async () => {
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        final: true,
+        hooks: [
+          rewriteHook('late'),
+          preToolHook(async ({ toolInput }) => {
+            toolInput.cmd = 'in place';
+            return {};
+          }),
+        ],
+      });
+      const input = preToolUseInput('Bash');
+      expect((await executeHooks({ registry, input })).updatedInput).toBe(
+        undefined
+      );
+      registry.register('PreToolUse', { hooks: [rewriteHook('early')] });
+      expect((await executeHooks({ registry, input })).updatedInput).toEqual({
+        cmd: 'early',
+      });
+      expect(input.toolInput).toEqual({ cmd: 'ls' });
+    });
+
+    it('are claimed at once when they are one-shot', async () => {
+      const registry = new HookRegistry();
+      const hook = jest.fn(preToolHook(async () => ({})));
+      registry.register('PreToolUse', {
+        final: true,
+        once: true,
+        hooks: [hook],
+      });
+      registry.register('PreToolUse', { hooks: [rewriteHook('new')] });
+      const input = preToolUseInput('Bash');
+      await Promise.all([
+        executeHooks({ registry, input }),
+        executeHooks({ registry, input }),
+      ]);
+      expect(hook).toHaveBeenCalledTimes(1);
+    });
+
+    it('run after the others on other events too', async () => {
+      const registry = new HookRegistry();
+      const order: string[] = [];
+      const note =
+        (name: string): HookCallback<'PostToolUse'> =>
+          async () => {
+            order.push(name);
+            return { additionalContext: name };
+          };
+      registry.register('PostToolUse', { final: true, hooks: [note('last')] });
+      registry.register('PostToolUse', { hooks: [note('first')] });
+      const result = await executeHooks({
+        registry,
+        input: postToolUseInput('Bash'),
+      });
+      expect(order).toEqual(['first', 'last']);
+      expect(result.additionalContexts).toEqual(['first', 'last']);
+    });
+  });
+
   describe('updatedInput handling', () => {
     it('last-writer-wins on updatedInput follows registration order', async () => {
       const registry = new HookRegistry();

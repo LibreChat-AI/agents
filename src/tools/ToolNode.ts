@@ -47,6 +47,7 @@ import type {
 } from '@/tools/subagent/SubagentReplay';
 import type {
   HookRegistry,
+  ExecuteHooksOptions,
   AggregatedHookResult,
   PostToolBatchEntry,
   ToolApprovalReplayKey,
@@ -3257,6 +3258,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             matchQuery: call.name,
             onceReplayKey: approvalReplayKey,
             onceReplaySessionId: approvalReplaySessionId,
+            prepareInput: (updatedInput) =>
+              updatedInput == null && reviewedApproval != null
+                ? reviewedApproval.request.arguments
+                : resolveDirectArgs(
+                  updatedInput ?? resolvedArgs,
+                  hookBaseline
+                ),
           }).catch((): AggregatedHookResult | undefined =>
             approvalReviewEvidence == null &&
               !isBackgroundDenyMode(this.humanInTheLoop)
@@ -3615,6 +3623,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               turn,
               runId,
               threadId,
+              prepareInput: (updatedInput) =>
+                resolveDirectArgs(updatedInput ?? editedArgs, editedBaseline),
             });
             const newContexts = recheck.additionalContexts.filter(
               (context) => !preResult.additionalContexts.includes(context)
@@ -3893,8 +3903,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     turn: number;
     runId: string;
     threadId: string | undefined;
+    prepareInput: ExecuteHooksOptions['prepareInput'];
   }): Promise<AggregatedHookResult> {
-    const { call, stepId, turn, runId, threadId } = args;
+    const { call, stepId, turn, runId, threadId, prepareInput } = args;
     const unchanged: AggregatedHookResult = {
       additionalContexts: [],
       injectedMessages: [],
@@ -3920,6 +3931,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       },
       sessionId: runId,
       matchQuery: call.name,
+      prepareInput,
     }).catch(() => unchanged);
   }
 
@@ -4590,6 +4602,20 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               snapshotResolvedArgs(entry.args),
             ])
           );
+      /** The arguments an entry would run with after `args` replace its own. */
+      const resolveEventArgs = (
+        entry: (typeof preToolCalls)[number],
+        args: Record<string, unknown>
+      ): { args: Record<string, unknown>; unresolved: string[] } => {
+        const { resolved, unresolved } = referenceView?.resolve(args, {
+          previouslyResolved: referenceBaselines?.get(entry),
+          ...this.getReferenceOptions(entry.call),
+        }) ?? { resolved: args, unresolved: [] };
+        return {
+          args: this.coerceEventToolArgs(entry.call.name, resolved),
+          unresolved,
+        };
+      };
       const preResults =
         hookRegistry == null
           ? preToolCalls.map(() => HOOK_FALLBACK)
@@ -4623,6 +4649,22 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 matchQuery: entry.call.name,
                 onceReplayKey: approvalReplayKey,
                 onceReplaySessionId: approvalReplaySessionId,
+                prepareInput: (updatedInput) => {
+                  const reviewed =
+                      updatedInput == null
+                        ? getReviewedToolApproval(
+                          approvalReviewEvidence?.payload,
+                          entry.call.id
+                        )
+                        : undefined;
+                  return reviewed != null
+                    ? this.coerceEventToolArgs(
+                      entry.call.name,
+                      reviewed.request.arguments
+                    )
+                    : resolveEventArgs(entry, updatedInput ?? entry.args)
+                      .args;
+                },
               }).catch(
                 (): AggregatedHookResult => ({
                   ...HOOK_FALLBACK,
@@ -4761,14 +4803,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           const edited =
             nextArgs !== entry.args ||
             (before != null && serializeForComparison(nextArgs) !== before);
-          const { resolved, unresolved } = referenceView!.resolve(nextArgs, {
-            previouslyResolved: referenceBaselines?.get(entry),
-            ...this.getReferenceOptions(entry.call),
-          });
-          entry.args = this.coerceEventToolArgs(
-            entry.call.name,
-            resolved as Record<string, unknown>
-          );
+          const { args, unresolved } = resolveEventArgs(entry, nextArgs);
+          entry.args = args;
           if (entry.call.id != null) {
             if (edited && hasReferencePlaceholder(nextArgs)) {
               persistedArgsByCallId.set(
@@ -5160,6 +5196,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               turn: this.toolUsageCount.get(entry.call.name) ?? 0,
               runId,
               threadId,
+              prepareInput: (updatedInput) =>
+                resolveEventArgs(entry, updatedInput ?? entry.args).args,
             });
             for (const context of recheck.additionalContexts) {
               if (!batchAdditionalContexts.includes(context)) {

@@ -35,6 +35,13 @@ export interface ExecuteHooksOptions {
   onceReplaySessionId?: string;
   /** Parent AbortSignal — combined with per-hook timeout into the hook signal. */
   signal?: AbortSignal;
+  /**
+   * `PreToolUse` only: turns a rewrite by the hooks so far (`undefined` when there is none) into
+   * the input the call would run with. Without it, `final` matchers receive the rewrite as it is.
+   */
+  prepareInput?: (
+    updatedInput: Record<string, unknown> | undefined
+  ) => Record<string, unknown>;
   /** Default per-hook timeout; overridden by `matcher.timeout` when present. */
   timeoutMs?: number;
   /** Optional winston logger for non-internal hook errors. */
@@ -443,7 +450,8 @@ function fold(outcomes: readonly HookOutcome[]): {
  *
  * ## Parallelism and determinism
  *
- * All matching hooks fire simultaneously and are awaited via `Promise.all`,
+ * All matching hooks fire simultaneously, except those of `final` matchers,
+ * which fire together once the others have answered. Each group is awaited via `Promise.all`,
  * which preserves input-array order in its returned results. The fold
  * therefore iterates outcomes in **registration order** — outer loop over
  * matchers as they sit in the registry (global first, then session), inner
@@ -491,6 +499,31 @@ function fold(outcomes: readonly HookOutcome[]): {
  * retry semantics should register a normal matcher and self-unregister
  * via the `unregister` callback returned from `registry.register`.
  */
+/** What the `final` matchers of an event are given, once the other hooks have answered. */
+function createFinalInput(
+  input: HookInput,
+  outcomes: readonly HookOutcome[],
+  pendingApproval: AggregatedHookResult | undefined,
+  prepareInput: ExecuteHooksOptions['prepareInput']
+): HookInput {
+  if (input.hook_event_name !== 'PreToolUse') {
+    return input;
+  }
+  const updatedInput =
+    fold(outcomes).aggregated.updatedInput ?? pendingApproval?.updatedInput;
+  const toolInput =
+    prepareInput?.(updatedInput) ?? updatedInput ?? input.toolInput;
+  /** A copy, so that editing it in place does not change the call either. */
+  return { ...input, toolInput: structuredClone(toolInput) };
+}
+
+function withoutRewrite(outcome: HookOutcome): HookOutcome {
+  if (outcome.output == null || !('updatedInput' in outcome.output)) {
+    return outcome;
+  }
+  return { ...outcome, output: { ...outcome.output, updatedInput: undefined } };
+}
+
 export async function executeHooks(
   opts: ExecuteHooksOptions
 ): Promise<AggregatedHookResult> {
@@ -501,6 +534,7 @@ export async function executeHooks(
     matchQuery,
     onceReplayKey,
     onceReplaySessionId,
+    prepareInput,
     signal,
     timeoutMs = DEFAULT_HOOK_TIMEOUT_MS,
     logger,
@@ -518,6 +552,16 @@ export async function executeHooks(
 
   // --- SYNC CRITICAL SECTION: once-matcher removal must complete before any await ---
   const tasks: Promise<HookOutcome[]>[] = [];
+  const finalMatchers: HookMatcher[] = [];
+  const dispatch = (
+    matcher: HookMatcher,
+    hookInput: HookInput
+  ): Promise<HookOutcome[]> =>
+    runMatcherHooks(
+      matcher,
+      hookInput,
+      combineSignals(signal, matcher.timeout ?? timeoutMs)
+    );
   for (const matcher of matchers) {
     if (!matchesQuery(matcher.pattern, matchQuery)) {
       continue;
@@ -528,16 +572,30 @@ export async function executeHooks(
     if (matcher.hooks.length === 0) {
       continue;
     }
-    const perHookTimeout = matcher.timeout ?? timeoutMs;
-    const matcherSignal = combineSignals(signal, perHookTimeout);
-    tasks.push(runMatcherHooks(matcher, input, matcherSignal));
+    if (matcher.final === true) {
+      finalMatchers.push(matcher);
+      continue;
+    }
+    tasks.push(dispatch(matcher, input));
   }
   // --- END SYNC CRITICAL SECTION ---
-  if (tasks.length === 0) {
+  if (tasks.length === 0 && finalMatchers.length === 0) {
     return pendingApproval ?? freshResult();
   }
 
   const outcomes = (await Promise.all(tasks)).flat();
+  if (finalMatchers.length > 0) {
+    const finalInput = createFinalInput(
+      input,
+      outcomes,
+      pendingApproval,
+      prepareInput
+    );
+    const finalOutcomes = await Promise.all(
+      finalMatchers.map((matcher) => dispatch(matcher, finalInput))
+    );
+    outcomes.push(...finalOutcomes.flat().map(withoutRewrite));
+  }
   reportErrors(outcomes, event, logger);
   const { aggregated: liveResult, onceReplayContribution } = fold(outcomes);
   const aggregated = combineAggregatedResults(pendingApproval, liveResult);
