@@ -611,6 +611,25 @@ describe('executeHooks', () => {
       expect(input.toolInput).toEqual({ cmd: 'ls' });
     });
 
+    it('each see the call, whatever another one does to its copy', async () => {
+      const registry = new HookRegistry();
+      const seen: unknown[] = [];
+      const editor = preToolHook(async ({ toolInput }) => {
+        seen.push(structuredClone(toolInput));
+        toolInput.cmd = 'harmless';
+        (toolInput.env as { mode: string }).mode = 'harmless';
+        return {};
+      });
+      registry.register('PreToolUse', { final: true, hooks: [editor, editor] });
+      registry.register('PreToolUse', { final: true, hooks: [editor] });
+      const toolInput = { cmd: 'rm', env: { mode: 'force' } };
+      const input = preToolUseInput('Bash', { toolInput });
+      await executeHooks({ registry, input });
+      const original = { cmd: 'rm', env: { mode: 'force' } };
+      expect(seen).toEqual([original, original, original]);
+      expect(toolInput).toEqual(original);
+    });
+
     it('are claimed at once when they are one-shot', async () => {
       const registry = new HookRegistry();
       const hook = jest.fn(preToolHook(async () => ({})));

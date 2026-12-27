@@ -145,6 +145,14 @@ async function runHook(
   }
 }
 
+/** `final` hooks judge the same call, so an edit in place by one must not reach another or the call. */
+function isolateInput(matcher: WideMatcher, input: HookInput): HookInput {
+  if (matcher.final !== true || input.hook_event_name !== 'PreToolUse') {
+    return input;
+  }
+  return { ...input, toolInput: structuredClone(input.toolInput) };
+}
+
 async function runMatcherHooks(
   matcher: WideMatcher,
   input: HookInput,
@@ -152,7 +160,13 @@ async function runMatcherHooks(
 ): Promise<HookOutcome[]> {
   const abortRace: AbortRace = makeAbortPromise(signal);
   const tasks = matcher.hooks.map((hook) =>
-    runHook(hook, input, signal, abortRace.promise, matcher)
+    runHook(
+      hook,
+      isolateInput(matcher, input),
+      signal,
+      abortRace.promise,
+      matcher
+    )
   );
   try {
     return await Promise.all(tasks);
@@ -513,8 +527,7 @@ function createFinalInput(
     fold(outcomes).aggregated.updatedInput ?? pendingApproval?.updatedInput;
   const toolInput =
     prepareInput?.(updatedInput) ?? updatedInput ?? input.toolInput;
-  /** A copy, so that editing it in place does not change the call either. */
-  return { ...input, toolInput: structuredClone(toolInput) };
+  return { ...input, toolInput };
 }
 
 function withoutRewrite(outcome: HookOutcome): HookOutcome {
