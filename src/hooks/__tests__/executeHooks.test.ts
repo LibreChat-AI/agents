@@ -1347,6 +1347,60 @@ describe('executeHooks', () => {
   });
 
   describe('error non-fatality', () => {
+    it.each<[string, unknown, string]>([
+      [
+        'an object without a prototype',
+        Object.create(null),
+        'Unreadable error',
+      ],
+      [
+        'an error with an unreadable message',
+        Object.defineProperty(new Error(), 'message', {
+          get: () => {
+            throw new Error('not readable');
+          },
+        }),
+        'Unreadable error',
+      ],
+      [
+        'an error without a message text',
+        Object.assign(new Error(), { message: null }),
+        'null',
+      ],
+      ['nothing', undefined, 'undefined'],
+    ])(
+      'records %s and still asks the other hooks',
+      async (_name, thrown, text) => {
+        const warning = jest
+          .spyOn(console, 'warn')
+          .mockImplementation(() => undefined);
+        const registry = new HookRegistry();
+        const guard = jest.fn(
+          preToolHook(async () => ({ decision: 'deny', reason: 'no' }))
+        );
+        registry.register('PreToolUse', { final: true, hooks: [guard] });
+        registry.register('PreToolUse', {
+          hooks: [
+            preToolHook(async () => {
+              throw thrown;
+            }),
+          ],
+        });
+        const result = await executeHooks({
+          registry,
+          input: preToolUseInput('Bash'),
+        });
+        expect(guard).toHaveBeenCalledTimes(1);
+        expect(result).toMatchObject({
+          decision: 'deny',
+          reason: 'no',
+          hasHookFailures: true,
+          errors: [text],
+        });
+        warning.mockRestore();
+      }
+    );
+
     it('swallows synchronous throws into the errors array and keeps going', async () => {
       const registry = new HookRegistry();
       let otherRan = false;
