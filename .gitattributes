@@ -63,4 +63,3 @@ Makefile text eol=lf
 package-lock.json binary
 yarn.lock binary
 pnpm-lock.yaml binary
-bun.lockb binary
