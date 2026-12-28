@@ -100,18 +100,33 @@ import { toResponsesFile } from './toolFiles';
 import { emitAgentLog } from '@/utils/events';
 
 interface MediaMessageParams {
-  message: {
-    role: string;
-    content: string;
-    name?: string;
-    [key: string]: any;
-  };
+  message: FormattedMessage;
   mediaParts: MessageContentComplex[];
   endpoint?: Providers;
 }
 
+/** An empty text part next to media adds nothing, and strict providers reject
+ *  the whole request over it (e.g. HTTP 422 "text cannot be empty"). */
+function getPartsBesideMedia(
+  content: string | MessageContentComplex[]
+): MessageContentComplex[] {
+  if (typeof content !== 'string') {
+    return content.filter(
+      (part) =>
+        part.type !== ContentTypes.TEXT ||
+        !('text' in part) ||
+        typeof part.text !== 'string' ||
+        part.text.trim() !== ''
+    );
+  }
+  return content.trim() !== ''
+    ? [{ type: ContentTypes.TEXT, text: content }]
+    : [];
+}
+
 /**
  * Formats a message with media content (images, documents, videos, audios) to API payload format.
+ * The message's own content, one string or a list of parts, stays beside the media.
  *
  * @param params - The parameters for formatting.
  * @returns - The formatted message.
@@ -137,19 +152,14 @@ export const formatMediaMessage = ({
     content: [] as MessageContentComplex[],
   };
 
-  // An empty text part next to media adds nothing, and strict providers reject
-  // the whole request over it (e.g. HTTP 422 "text cannot be empty").
-  const textPart: MessageContentComplex[] =
-    typeof message.content === 'string' && message.content.trim() !== ''
-      ? [{ type: ContentTypes.TEXT, text: message.content }]
-      : [];
+  const ownParts = getPartsBesideMedia(message.content);
 
   if (endpoint === Providers.ANTHROPIC) {
-    result.content = [...mediaParts, ...textPart] as MessageContentComplex[];
+    result.content = [...mediaParts, ...ownParts] as MessageContentComplex[];
     return result;
   }
 
-  result.content = [...textPart, ...mediaParts] as MessageContentComplex[];
+  result.content = [...ownParts, ...mediaParts] as MessageContentComplex[];
 
   return result;
 };
@@ -303,13 +313,7 @@ export const formatMessage = ({
 
   if (mediaParts.length > 0 && role === 'user') {
     const mediaMessage = formatMediaMessage({
-      message: {
-        ...formattedMessage,
-        content:
-          typeof formattedMessage.content === 'string'
-            ? formattedMessage.content
-            : '',
-      },
+      message: formattedMessage,
       mediaParts,
       endpoint,
     });

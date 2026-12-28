@@ -580,6 +580,58 @@ describe('formatMessage with media', () => {
     });
   });
 
+  describe('when the content is a list of parts', () => {
+    const image = {
+      type: 'image_url' as const,
+      image_url: { url: 'https://example.com/image.jpg' },
+    };
+    const words = { type: 'text' as const, text: 'What is in this picture?' };
+    const more = { type: 'text' as const, text: 'Answer briefly.' };
+
+    it.each([
+      ['no provider', undefined, [words, more, image]],
+      [Providers.OPENAI, Providers.OPENAI, [words, more, image]],
+      [Providers.BEDROCK, Providers.BEDROCK, [words, more, image]],
+      [Providers.GOOGLE, Providers.GOOGLE, [words, more, image]],
+      [Providers.VERTEXAI, Providers.VERTEXAI, [words, more, image]],
+      [Providers.ANTHROPIC, Providers.ANTHROPIC, [image, words, more]],
+    ])(
+      'keeps the text and the image in the order for %s',
+      (_, endpoint, expected) => {
+        const result = formatMessage({
+          message: {
+            role: 'user',
+            content: [words, more],
+            image_urls: [image],
+          },
+          endpoint,
+        });
+
+        expect(result.content).toEqual(expected);
+      }
+    );
+
+    it('keeps both with the langChain flag', () => {
+      const result = formatMessage({
+        message: { role: 'user', content: [words], image_urls: [image] },
+        langChain: true,
+      });
+
+      expect(result).toBeInstanceOf(HumanMessage);
+      expect(result.content).toEqual([words, image]);
+    });
+
+    it('omits empty text parts and leaves the input as it was', () => {
+      const content = [{ type: 'text' as const, text: ' ' }, words];
+      const result = formatMessage({
+        message: { role: 'user', content, image_urls: [image] },
+      });
+
+      expect(result.content).toEqual([words, image]);
+      expect(content).toHaveLength(2);
+    });
+  });
+
   it('formats media with langChain flag', () => {
     const input = {
       message: {
