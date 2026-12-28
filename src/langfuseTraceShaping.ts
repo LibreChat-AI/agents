@@ -331,8 +331,8 @@ function getMessageToolCalls(
  * keeps the full serialized graph state as its input, and a mixed dispatch
  * silently omits the malformed call. `args` stays the raw unparsed string.
  */
-/** Tool-result ids present in the serialized state — ToolNode's
- *  `!toolMessageIds.has(id)` execution filter, mirrored for the span. */
+/** Tool-result ids present in the serialized messages. Given those after the
+ *  assistant turn, this mirrors ToolNode's `!toolMessageIds.has(id)` filter. */
 function getToolResultIds(messages: Record<string, unknown>[]): Set<string> {
   const ids = new Set<string>();
   for (const message of messages) {
@@ -416,9 +416,6 @@ function findPendingToolCalls(value: unknown): SerializedToolCall[] {
    * `canPromoteInvalidCalls` so the span never reports skipped calls.
    */
   const invalidCallsApply = !Array.isArray(value);
-  const answeredIds = invalidCallsApply
-    ? getToolResultIds(messages)
-    : undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
     if (getMessageRole(messages[i]) !== 'assistant') {
       continue;
@@ -426,7 +423,10 @@ function findPendingToolCalls(value: unknown): SerializedToolCall[] {
     const calls = [
       ...getMessageToolCalls(messages[i]),
       ...(invalidCallsApply && getSerializedMessageId(messages[i]) != null
-        ? getMessageInvalidToolCalls(messages[i], answeredIds!)
+        ? getMessageInvalidToolCalls(
+          messages[i],
+          getToolResultIds(messages.slice(i + 1))
+        )
         : []),
     ];
     if (calls.length > 0) {

@@ -18,6 +18,12 @@ type TextPart = { type: 'text'; text?: string };
  */
 type ContentPart = TextPart | { type: 'thinking'; thinking?: TextPart[] };
 type TypedText = { text: string; reasoning: string };
+type ResponseFormat = NonNullable<
+  OpenAIClient.Chat.Completions.ChatCompletionCreateParams['response_format']
+> & {
+  /** Read by the SDK's `parse()` in place of `JSON.parse`. */
+  $parseRaw?: (content: string) => object | null;
+};
 
 function readTypedContent(content: ContentPart[]): TypedText {
   let text = '';
@@ -107,4 +113,28 @@ export function flattenTypedMessageContent(completion: Completion): Completion {
     choices[i] = { ...choice, message };
   }
   return choices == null ? completion : { ...completion, choices };
+}
+
+/**
+ * Lets the SDK's `parse()` read a typed `message.content` list. It parses the
+ * reply to a `json_schema` request before `flattenTypedMessageContent` can
+ * rewrite it, and `JSON.parse` rejects a list. Without answer text the result
+ * is `null`, as it is for an empty string.
+ */
+export function acceptTypedJsonContent<
+  T extends { response_format?: ResponseFormat | null },
+>(request: T): T {
+  const format = request.response_format;
+  if (format?.type !== 'json_schema') {
+    return request;
+  }
+  const parse = format.$parseRaw ?? JSON.parse;
+  const $parseRaw = (content: string | ContentPart[]): object | null => {
+    if (!Array.isArray(content)) {
+      return parse(content);
+    }
+    const { text } = readTypedContent(content);
+    return text === '' ? null : parse(text);
+  };
+  return { ...request, response_format: { ...format, $parseRaw } };
 }

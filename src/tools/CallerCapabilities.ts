@@ -39,6 +39,49 @@ export function mergeCallerCapabilityDefinitions(
 }
 
 /**
+ * Merges runtime `toolRegistry` policy overrides (`allowed_callers`,
+ * `defer_loading`, `disabled`) onto a schema `LCTool` definition.
+ *
+ * Single rule for `disabled`: an own `'disabled'` key on `registryDef` always
+ * wins (even when its value is `undefined`, which explicitly clears
+ * `schemaDef.disabled`); an omitted `'disabled'` key preserves
+ * `schemaDef.disabled`.
+ */
+export function resolveEffectiveToolDefinition(
+  schemaDef: t.LCTool | undefined,
+  registryDef: t.LCTool | undefined
+): t.LCTool | undefined {
+  if (schemaDef == null) {
+    return registryDef;
+  }
+  if (registryDef == null) {
+    return schemaDef;
+  }
+  return {
+    ...schemaDef,
+    allowed_callers: registryDef.allowed_callers,
+    defer_loading: registryDef.defer_loading,
+    ...(Object.prototype.hasOwnProperty.call(registryDef, 'disabled') && {
+      disabled: registryDef.disabled,
+    }),
+  };
+}
+
+/** Formats the pre-execution refusal error when a tool definition is marked `disabled`. */
+export function formatDisabledToolError(
+  name: string,
+  tool: t.LCTool
+): string | undefined {
+  if (tool.disabled == null) {
+    return undefined;
+  }
+  const reason = tool.disabled.reason;
+  return `Tool "${name}" is disabled in this conversation${
+    reason != null && reason !== '' ? `: ${reason}` : '.'
+  }`;
+}
+
+/**
  * Applies runtime caller metadata to schema-only event definitions without
  * adding registry-only tools or replacing their model-facing schemas.
  */
@@ -50,17 +93,14 @@ export function applyCallerCapabilityDefinitionOverrides(
   for (const override of overrides ?? []) {
     overridesByName.set(override.name, override);
   }
-  return Array.from(toolDefs, (toolDef) => {
-    const override = overridesByName.get(toolDef.name);
-    if (override == null) {
-      return toolDef;
-    }
-    return {
-      ...toolDef,
-      allowed_callers: override.allowed_callers,
-      defer_loading: override.defer_loading,
-    };
-  });
+  return Array.from(
+    toolDefs,
+    (toolDef) =>
+      resolveEffectiveToolDefinition(
+        toolDef,
+        overridesByName.get(toolDef.name)
+      )!
+  );
 }
 
 /** Converts the live projection into the versioned event transport shape. */
@@ -122,7 +162,8 @@ export function resolveCallerCapabilityProjection(
       continue;
     }
     const allowsDirect = allowsToolCaller(toolDef, 'direct');
-    const allowsCodeExecution = allowsToolCaller(toolDef, 'code_execution');
+    const allowsCodeExecution =
+      allowsToolCaller(toolDef, 'code_execution') && toolDef.disabled == null;
     if (allowsDirect) {
       directTools.push(toolDef);
     }

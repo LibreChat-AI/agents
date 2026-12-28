@@ -1,5 +1,8 @@
+import { MemorySaver } from '@langchain/langgraph';
 import { AIMessageChunk } from '@langchain/core/messages';
+import type { SerializerProtocol } from '@langchain/langgraph-checkpoint';
 import {
+  settleLazyToolCalls,
   snapshotValidatedModelChunk,
   detachValidatedModelToolCalls,
   snapshotAcceptedModelResponse,
@@ -289,6 +292,145 @@ describe('stream chunk envelope snapshots', () => {
         'Invalid model response metadata'
       );
     }
+    expect(getter).not.toHaveBeenCalled();
+  });
+});
+
+describe('tool calls that LangChain works out on first read', () => {
+  const chunk = (args: string, id?: string) =>
+    new AIMessageChunk({
+      content: '',
+      tool_call_chunks: [
+        { type: 'tool_call_chunk', index: 0, id, name: id && 'lookup', args },
+      ],
+    });
+  const fields = ['tool_calls', 'invalid_tool_calls'] as const;
+
+  it('gives the snapshot and its kwargs plain fields and leaves the original lazy', () => {
+    const original = chunk('{"city":"Paris"}', 'provider');
+    const copy = snapshotValidatedModelChunk(original);
+    const calls = [
+      {
+        id: 'provider',
+        name: 'lookup',
+        args: { city: 'Paris' },
+        type: 'tool_call',
+      },
+    ];
+    expect(copy.tool_calls).toEqual(calls);
+    expect(copy.lc_kwargs.tool_calls).toEqual(calls);
+    for (const field of fields) {
+      for (const owner of [copy, copy.lc_kwargs]) {
+        expect(Object.getOwnPropertyDescriptor(owner, field)).toMatchObject({
+          value: expect.any(Array),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+      expect(
+        Object.getOwnPropertyDescriptor(original, field)?.get
+      ).toBeDefined();
+    }
+  });
+
+  it('keeps fragments that are not valid JSON as invalid calls until they are complete', () => {
+    const first = snapshotValidatedModelChunk(chunk('{"city":', 'provider'));
+    const second = snapshotValidatedModelChunk(chunk('"Paris"}'));
+    expect(second.tool_calls).toEqual([]);
+    expect(second.invalid_tool_calls).toMatchObject([{ args: '"Paris"}' }]);
+
+    const final = first.concat(second);
+    detachValidatedModelToolCalls(final);
+    expect(
+      snapshotAcceptedModelResponse(final, 'accepted', 'agent').toolCalls
+    ).toMatchObject([
+      { id: 'provider', name: 'lookup', args: { city: 'Paris' } },
+    ]);
+  });
+
+  it('never runs an accessor of the same shape that something else defined', () => {
+    const getter = jest.fn(() => [
+      { id: 'other', name: 'other', args: {}, type: 'tool_call' },
+    ]);
+    const message = chunk('{}', 'provider');
+    for (const field of fields) {
+      for (const owner of [message, message.lc_kwargs]) {
+        Object.defineProperty(owner, field, {
+          enumerable: true,
+          configurable: true,
+          get: getter,
+          set: getter,
+        });
+      }
+    }
+    const copy = snapshotValidatedModelChunk(message);
+    expect(copy.tool_calls).toMatchObject([{ id: 'provider' }]);
+    detachValidatedModelToolCalls(message);
+    expect(message.tool_calls).toMatchObject([{ id: 'provider' }]);
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('accepts a message where only some of the fields were set', () => {
+    const calls = [
+      { id: 'set', name: 'set', args: {}, type: 'tool_call' as const },
+    ];
+    const message = chunk('{}', 'provider');
+    message.tool_calls = calls;
+    message.lc_kwargs.invalid_tool_calls = [];
+    const copy = snapshotValidatedModelChunk(message);
+    expect(copy.tool_calls).toEqual(calls);
+    expect(copy.lc_kwargs.tool_calls).toMatchObject([{ id: 'provider' }]);
+  });
+
+  it('gives messages restored from a checkpoint plain fields', async () => {
+    const { serde } = new MemorySaver() as unknown as {
+      serde: SerializerProtocol;
+    };
+    const [type, data] = await serde.dumpsTyped([
+      chunk('{"city":"Paris"}', 'provider'),
+    ]);
+    const [restored] = (await serde.loadsTyped(type, data)) as AIMessageChunk[];
+    expect(
+      Object.getOwnPropertyDescriptor(restored, 'tool_calls')?.get
+    ).toBeDefined();
+
+    settleLazyToolCalls([restored]);
+    for (const owner of [restored, restored.lc_kwargs]) {
+      expect(
+        Object.getOwnPropertyDescriptor(owner, 'tool_calls')?.value
+      ).toMatchObject([{ id: 'provider', args: { city: 'Paris' } }]);
+      expect(
+        Object.getOwnPropertyDescriptor(owner, 'invalid_tool_calls')?.value
+      ).toEqual([]);
+    }
+  });
+
+  it('leaves a message from state alone when it cannot be trusted', () => {
+    const getter = jest.fn(() => []);
+    const message = chunk('{}', 'provider');
+    Object.defineProperty(message, 'tool_call_chunks', { get: getter });
+    const trap = jest.fn(() => undefined);
+    const proxied = new Proxy(chunk('{}', 'provider'), {
+      getOwnPropertyDescriptor: trap,
+    });
+    expect(() => settleLazyToolCalls([message, proxied])).not.toThrow();
+    expect(
+      Object.getOwnPropertyDescriptor(message, 'tool_calls')?.get
+    ).toBeDefined();
+    expect(trap).not.toHaveBeenCalled();
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('still rejects accessors when there are no chunks to work the calls out from', () => {
+    const getter = jest.fn(() => []);
+    const message = new AIMessageChunk('Text');
+    for (const field of fields) {
+      Object.defineProperty(message, field, { get: getter, set: getter });
+    }
+    expect(() => snapshotValidatedModelChunk(message)).toThrow(
+      'non-serializable tool calls'
+    );
     expect(getter).not.toHaveBeenCalled();
   });
 });

@@ -56,8 +56,8 @@ import {
   projectToolCallInputs,
   serializeToolCallInput,
 } from '@/messages/prune';
-import { toLangChainContent } from '@/messages/langchain';
 import { isAnthropicThinkingContentBlock } from '@/messages/reasoningTypes';
+import { toLangChainContent } from '@/messages/langchain';
 
 export type { OpenAICallOptions, OpenAIChatInput };
 
@@ -1084,7 +1084,8 @@ export function _convertOpenAIResponsesDeltaToBaseMessageChunk(
     };
     tool_call_chunks.push({
       type: 'tool_call_chunk',
-      name: chunk.name,
+      // Sent by some endpoints, though the SDK no longer types it.
+      name: (chunk as { name?: string }).name,
       args: chunk.arguments,
       index: chunk.output_index,
     });

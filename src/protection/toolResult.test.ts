@@ -363,6 +363,18 @@ describe('inspectToolExecuteResult', () => {
     });
   });
 
+  it('drops a question, which nobody inspected', async () => {
+    const inspected = await inspectToolExecuteResult(gate, call, {
+      toolCallId: 'call-1',
+      status: 'error',
+      content: '',
+      errorMessage: RAW,
+      inputRequired: { request: { message: RAW } },
+    });
+    expect(inspected.inputRequired).toBeUndefined();
+    expect(inspected.errorMessage).toBe(SAFE);
+  });
+
   it('drops error content when the host gave no error message', async () => {
     await expect(
       inspectToolExecuteResult(gate, call, {

@@ -184,6 +184,32 @@ function collectToolCallNames(message: AIMessageChunk | BaseMessage): string[] {
   return [...new Set(names)];
 }
 
+/** Raised when Claude could not match a strict tool or output schema. */
+export class SchemaEnforcementError extends Error {
+  constructor() {
+    super(
+      'The model could not produce output that matches the required schema, so its response was discarded. Try again, or simplify the strict schema.'
+    );
+    this.name = 'SchemaEnforcementError';
+  }
+}
+
+/**
+ * Throws {@link SchemaEnforcementError} for `schema_enforcement_failed`. The
+ * whole response is discarded: complete tool calls before the failed one can
+ * still be on it and must not run.
+ */
+export function assertSchemaEnforced(
+  message:
+    | Pick<BaseMessage, 'response_metadata' | 'additional_kwargs'>
+    | undefined
+    | null
+): void {
+  if (getProviderStopReasons(message).includes('schema_enforcement_failed')) {
+    throw new SchemaEnforcementError();
+  }
+}
+
 /**
  * Throws {@link OutputTruncationError} when `message` was truncated by the
  * output token limit AND still carries a tool call. For providers that stream

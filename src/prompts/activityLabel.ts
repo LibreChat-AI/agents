@@ -3,7 +3,57 @@ import type {
   ActivityPhaseEntry,
 } from '@/types/activityLabel';
 import type { ResolvedLangfuseToolOutputTracingConfig } from '@/langfuseRuntimeContext';
+import {
+  TOOL_DISPATCHER_NAME,
+  extractDispatchedToolName,
+} from '@/tools/toolDispatch';
 import { shouldRedactTool } from '@/langfuseToolOutputTracing';
+
+function isUnparseableSerializedInput(value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    return false;
+  }
+  try {
+    JSON.parse(trimmed);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function shouldRedactActivityEntry(
+  entry: ActivityLabelToolEntry,
+  redaction: ResolvedLangfuseToolOutputTracingConfig
+): boolean {
+  if (shouldRedactTool(entry.toolName, redaction)) {
+    return true;
+  }
+  const explicitTarget =
+    typeof entry.dispatchedToolName === 'string'
+      ? entry.dispatchedToolName.trim()
+      : '';
+  if (explicitTarget !== '') {
+    return shouldRedactTool(explicitTarget, redaction);
+  }
+  if (entry.toolName === TOOL_DISPATCHER_NAME) {
+    const dispatchedTarget = extractDispatchedToolName(entry.toolInput);
+    if (dispatchedTarget != null) {
+      return shouldRedactTool(dispatchedTarget, redaction);
+    }
+    /** Fail closed when a dispatcher entry's serialized input was truncated/unparseable under active redaction. */
+    if (
+      isUnparseableSerializedInput(entry.toolInput) &&
+      redaction.redactedToolNames.size > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Default system prompt for fast-model activity labeling.
@@ -244,7 +294,7 @@ export function buildActivityLabelPrompt({
               charLimit
             );
             const redacted =
-              redaction != null && shouldRedactTool(entry.toolName, redaction);
+              redaction != null && shouldRedactActivityEntry(entry, redaction);
             let outcome: string;
             if (redacted) {
               outcome = redaction.redactionText;
@@ -353,7 +403,7 @@ export function buildActivityPhaseLabelPrompt({
         evidence.push(
           ...activity.entries.slice(0, MAX_PHASE_TOOL_ENTRIES).map((entry) => {
             const entryRedacted =
-              redaction != null && shouldRedactTool(entry.toolName, redaction);
+              redaction != null && shouldRedactActivityEntry(entry, redaction);
             const input = truncateForLabel(
               serializeForLabel(entry.toolInput, charLimit),
               charLimit

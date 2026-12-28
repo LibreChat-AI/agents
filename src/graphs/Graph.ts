@@ -44,7 +44,10 @@ import type {
   GraphFactoryDependencies,
   GraphFactoryRequest,
 } from '@/graphs/graphFactory';
-import type { OverflowRecoveryPlan } from '@/llm/contextOverflowRecovery';
+import type {
+  OverflowRecoveryPlan,
+  FormattingOverflow,
+} from '@/llm/contextOverflowRecovery';
 import type { GoogleGroundingMetadata } from '@/tools/search/types';
 import type { FallbackErrorContext } from '@/llm/invoke';
 import type { HandoffRouting } from './handoff';
@@ -115,6 +118,12 @@ import {
   RUN_BREAKER_SCOPE_CONFIG_KEY,
 } from '@/llm/streamLimits';
 import {
+  getBlindRecoveryBudget,
+  translateRecoveryBudget,
+  planContextOverflowRecovery,
+  planFormattingOverflowRecovery,
+} from '@/llm/contextOverflowRecovery';
+import {
   DEFAULT_SUBAGENT_DESCRIPTION,
   SubagentExecutor,
   isGraphSubagentConfig,
@@ -127,21 +136,26 @@ import {
   isLangfuseCallbackHandler,
 } from '@/langfuse';
 import {
-  getBlindRecoveryBudget,
-  planContextOverflowRecovery,
-  translateRecoveryBudget,
-} from '@/llm/contextOverflowRecovery';
-import {
   attemptInvoke,
   tryFallbackProviders,
   getFallbackErrorContext,
   getFallbackOverflowCandidates,
 } from '@/llm/invoke';
 import {
+  InvalidModelToolCallError,
+  settleLazyToolCalls,
+  snapshotAcceptedModelResponse,
+} from './acceptedModelResponse';
+import {
   hasToolOutputTracingConfig,
   resolveLangfuseConfig,
   resolveToolOutputTracingConfig,
 } from '@/langfuseConfig';
+import {
+  isThinkingEnabled,
+  resolveClientOptionsModel,
+  getConfiguredCompletionTokens,
+} from '@/llm/request';
 import {
   ProviderTextProtectionError,
   validateProviderTextProtection,
@@ -150,10 +164,6 @@ import {
   annotateMessagesForLLM,
   ToolOutputReferenceRegistry,
 } from '@/tools/toolOutputReferences';
-import {
-  InvalidModelToolCallError,
-  snapshotAcceptedModelResponse,
-} from './acceptedModelResponse';
 import {
   collectSubagentHostArgNames,
   pickSubagentHostArgInput,
@@ -171,7 +181,7 @@ import {
   shouldTriggerSummarization,
 } from '@/summarization';
 import {
-  getToolContentCharLength,
+  getToolResultCharLength,
   serializeToolContentBounded,
 } from '@/utils/toolContent';
 import {
@@ -192,28 +202,30 @@ import {
   PreparedSubagentError,
 } from '@/tools/preparedSubagents';
 import {
+  projectToolFiles,
+  resolveToolFileDestination,
+} from '@/messages/toolFiles';
+import {
   createRemoveAllMessage,
   messagesStateReducer,
 } from '@/messages/reducer';
-import {
-  isThinkingEnabled,
-  resolveClientOptionsModel,
-  getConfiguredCompletionTokens,
-} from '@/llm/request';
 import { handleNativeSearchCitations, handleToolCalls } from '@/tools/handlers';
 import { createToolHistoryPreparation } from '@/messages/toolHistoryProjection';
 import { ToolNode as CustomToolNode, toolsCondition } from '@/tools/ToolNode';
 import { shouldTraceToolNodeForLangfuse } from '@/langfuseToolOutputTracing';
 import { createLocalCodingToolBundle } from '@/tools/local/LocalCodingTools';
 import { SUBAGENT_REPLAY_CONTROLLER } from '@/tools/subagent/SubagentReplay';
+import { resolveEffectiveToolDefinition } from '@/tools/CallerCapabilities';
 import { applyGraphRuntimeConfig } from '@/graphs/applyGraphRuntimeConfig';
 import { isFadingTier, isInformativeFadingTier } from '@/messages/fading';
 import { createContextPressureMeter } from '@/llm/contextPressureMeter';
 import { safeDispatchCustomEvent, emitAgentLog } from '@/utils/events';
 import { createCloudflareCodingToolBundle } from '@/tools/cloudflare';
+import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { calculateMaxToolCallInputChars } from '@/utils/truncation';
 import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
 import { providerRequiresStrictAlternation } from '@/llm/providers';
+import { stripSignedReasoning } from '@/llm/bedrock/reasoningRetry';
 import { buildSubagentToolParams } from '@/tools/SubagentTool';
 import { initializeLangfuseTracing } from '@/instrumentation';
 import { isRunStepResumeState } from '@/tools/runStepResume';
@@ -224,7 +236,6 @@ import { createSchemaOnlyTools } from '@/tools/schema';
 import { AgentContext } from '@/agents/AgentContext';
 import { createFakeStreamingLLM } from '@/llm/fake';
 import { handoffStateAnnotation } from './handoff';
-import { stripSignedReasoning } from '@/llm/bedrock/reasoningRetry';
 import { resolveMaxSeals } from '@/llm/preempt';
 import { initializeModel } from '@/llm/init';
 import { HandlerRegistry } from '@/events';
@@ -247,6 +258,14 @@ const EMPTY_PREEMPT_BOUNDARY: PreemptBoundaryResult = {
 
 /** Minimum relative variance before calibrated toolSchemaTokens overrides current value. */
 const CALIBRATION_VARIANCE_THRESHOLD = 0.15;
+
+/** What the local pre-invoke measurement recorded about a payload it rejected. */
+type LocalOverflowMeasurement = {
+  contextBudget: number;
+  estimatedPromptTokens: number;
+  /** Set only for the primary payload, which the agent's own pruner packed. */
+  formatting?: FormattingOverflow;
+};
 
 function parseSubagentToolNodeStateKey(stateKey: string): string[] | undefined {
   try {
@@ -783,6 +802,10 @@ export abstract class Graph<
     metadata: Record<string, unknown> | undefined
   ): string;
   abstract getStepKey(metadata: Record<string, unknown> | undefined): string;
+  abstract hasToolCallStep(
+    toolCallId: string,
+    metadata?: Record<string, unknown>
+  ): boolean;
   abstract checkKeyList(keyList: (string | number | undefined)[]): boolean;
   abstract getStepIdByKey(stepKey: string, index?: number): string;
   abstract getRunStep(stepId: string): t.RunStep | undefined;
@@ -830,6 +853,8 @@ export abstract class Graph<
   toolCallStepIds: Map<string, string> = new Map();
   /** Model-call step base key -> round id stamped on its tool-calls steps. */
   toolRoundIds: Map<string, string> = new Map();
+  /** Model call (see `getModelCallKey`) that opened each tool call step. */
+  protected toolStepModelCalls: Map<string, string> = new Map();
   /** Step ID -> tool call IDs whose completions have not yet arrived. */
   pendingToolCallsByStep: Map<string, Set<string>> = new Map();
   /**
@@ -967,6 +992,7 @@ export abstract class Graph<
     this.contentIndexMap = new Map();
     this.stepKeyIds = new Map();
     this.toolRoundIds = new Map();
+    this.toolStepModelCalls = new Map();
     this.toolCallStepIds.clear();
     this.pendingToolCallsByStep.clear();
     this.latestCompletionByStep.clear();
@@ -1407,6 +1433,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
   readonly runName: string = STANDARD_GRAPH_RUN_NAME;
   overrideModel?: t.ChatModel;
   private subagentModelOverride?: t.ChatModel;
+  /** Models that agents supplied themselves, one per agent of this graph. */
+  private suppliedModels = new WeakMap<AgentContext, t.ChatModelInstance>();
   private readonly graphFactory: GraphFactory;
   private readonly supportsMultiAgentChildren: boolean;
   /** Optional compile options passed into workflow.compile() */
@@ -1741,6 +1769,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       if (agents.length !== 1) {
         throw new Error('Client tool delegation requires a single-agent graph');
       }
+      if (agents[0].toolDispatch != null && agents[0].toolDispatch !== false) {
+        throw new Error(
+          'Client tool delegation cannot be combined with toolDispatch'
+        );
+      }
       if (clientDelegatedToolNames.some((name) => !name.trim())) {
         throw new Error('Client delegated tool names must be nonempty');
       }
@@ -1819,6 +1852,40 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     };
   }
 
+  private isAgentToolDisabled(
+    agent:
+      | Pick<t.AgentInputs, 'toolDefinitions' | 'toolRegistry'>
+      | AgentContext
+      | undefined,
+    name: string
+  ): boolean {
+    if (agent == null) {
+      return false;
+    }
+    const schemaDef = agent.toolDefinitions?.find((def) => def.name === name);
+    const registryDef = agent.toolRegistry?.get(name);
+    return (
+      resolveEffectiveToolDefinition(schemaDef, registryDef)?.disabled != null
+    );
+  }
+
+  private getEffectiveClientDelegatedToolNames(
+    agentContext: AgentContext | undefined
+  ): ReadonlySet<string> | undefined {
+    const delegated = this.clientDelegatedToolNames;
+    if (delegated == null || delegated.size === 0) {
+      return undefined;
+    }
+    let filtered: Set<string> | undefined;
+    for (const name of delegated) {
+      if (this.isAgentToolDisabled(agentContext, name)) {
+        filtered ??= new Set(delegated);
+        filtered.delete(name);
+      }
+    }
+    return filtered ?? delegated;
+  }
+
   /** Rotates the Langfuse identities that must never cross fresh executions. */
   startFreshLangfuseExecution(): void {
     this.langfuseTraceAnchor = {};
@@ -1849,6 +1916,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
     this.stepKeyIds = resetIfNotEmpty(this.stepKeyIds, new Map());
     this.toolRoundIds = resetIfNotEmpty(this.toolRoundIds, new Map());
+    this.toolStepModelCalls = resetIfNotEmpty(
+      this.toolStepModelCalls,
+      new Map()
+    );
     /**
      * Clear in-place instead of replacing with a new Map to preserve the
      * shared reference held by ToolNode (passed at construction time).
@@ -2726,7 +2797,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     const handler = this.handlerRegistry?.getHandler(
       GraphEvents.ON_PROVIDER_OUTPUT_ITEMS
     );
-    const toolCalls = handler != null ? sliceResponsesToolRound(message) : undefined;
+    const toolCalls =
+      handler != null ? sliceResponsesToolRound(message) : undefined;
     if (handler == null || toolCalls == null) {
       return;
     }
@@ -2759,6 +2831,38 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
     this.toolRoundIds.set(baseKey, stepId);
     return stepId;
+  }
+
+  private getModelCallKey(metadata: Record<string, unknown>): string {
+    return joinKeys(this.getBaseKeyList(metadata));
+  }
+
+  /**
+   * Whether this model call already has a step for the tool call. Providers may
+   * repeat a call id in a later round; once the earlier step is closed, the
+   * repeated id is a new call and needs a step of its own.
+   */
+  hasToolCallStep(
+    toolCallId: string,
+    metadata?: Record<string, unknown>
+  ): boolean {
+    const stepId = this.toolCallStepIds.get(toolCallId);
+    if (stepId == null) {
+      return false;
+    }
+    if (metadata == null) {
+      return true;
+    }
+    const runStep = this.getRunStep(stepId);
+    if (
+      runStep != null &&
+      (runStep.status == null || runStep.status === 'in_progress')
+    ) {
+      return true;
+    }
+    return (
+      this.toolStepModelCalls.get(stepId) === this.getModelCallKey(metadata)
+    );
   }
 
   getStepIdByKey(stepKey: string, index?: number): string {
@@ -2798,10 +2902,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
 
     const keyList = this.getInvocationKeyList(metadata);
     const agentContext = this.getAgentContext(metadata);
-    if (
-      agentContext.currentTokenType === ContentTypes.THINK ||
-      agentContext.currentTokenType === 'think_and_text'
-    ) {
+    if (agentContext.currentTokenType === ContentTypes.THINK) {
       // Reasoning resumed after text keeps its own part, so replayed blocks stay in order
       keyList.push(
         agentContext.providerReasoningReplay &&
@@ -3208,8 +3309,17 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         rootAgentName: this.agentContexts.get(this.defaultAgentId)?.name,
         toolCallStepIds: this.toolCallStepIds,
         toolRegistry: agentContext?.toolRegistry,
+        getToolRegistry: (): t.LCToolRegistry | undefined =>
+          agentContext?.toolRegistry,
         getDiscoveredToolNames: (): readonly string[] =>
           agentContext?.getDiscoveredTools() ?? [],
+        ...(agentContext != null && {
+          openToolAdditions: (): ((definitions: readonly t.LCTool[]) => void) =>
+            agentContext.openToolAdditions(),
+          getToolAdditions: (): ReadonlyMap<string, t.LCTool> =>
+            agentContext.getToolAdditions(),
+        }),
+        toolDispatch: agentContext?.toolDispatch,
         hookRegistry: this.hookRegistry,
         humanInTheLoop: this.humanInTheLoop,
         eagerEventToolExecution: this.eagerEventToolExecution,
@@ -3298,8 +3408,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       errorHandler: (data, metadata): Promise<boolean> =>
         StandardGraph.handleToolCallErrorStatic(this, data, metadata),
       toolRegistry: agentContext?.toolRegistry,
+      getToolRegistry: (): t.LCToolRegistry | undefined =>
+        agentContext?.toolRegistry,
       getDiscoveredToolNames: (): readonly string[] =>
         agentContext?.getDiscoveredTools() ?? [],
+      toolDispatch: agentContext?.toolDispatch,
       sessions: this.sessions,
       codeSessionKey: agentContext?.codeSessionKey,
       toolExecution: this.toolExecution,
@@ -3373,6 +3486,21 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
   }
 
+  /** The model to use for the agent, instead of building one. */
+  private getSuppliedModel(
+    agentContext: AgentContext
+  ): t.ChatModel | undefined {
+    if (this.overrideModel != null || agentContext.createModel == null) {
+      return this.overrideModel;
+    }
+    let model = this.suppliedModels.get(agentContext);
+    if (model == null) {
+      model = agentContext.createModel(this);
+      this.suppliedModels.set(agentContext, model);
+    }
+    return model;
+  }
+
   cleanupSignalListener(currentModel?: t.ChatModel): void {
     if (!this.signal) {
       return;
@@ -3427,6 +3555,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     const allowSummarization = agentContext.shouldSummarizeOverflow();
 
     agentContext.preserveOriginalToolContent(originalToolContent);
+    if (recovery.formattingReserveTokens != null) {
+      agentContext.reserveFormattingTokens(recovery.formattingReserveTokens);
+    }
     agentContext.applyContextBudgetCorrection(
       recovery.budgetTokens,
       estimatedPromptTokens
@@ -3451,6 +3582,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         observedCalibrationRatio: recovery.observedCalibrationRatio,
         detectedBy: recovery.info.source,
         attempt: agentContext.overflowRecoveryAttempts,
+        formattingReserveTokens: recovery.formattingReserveTokens,
         compaction: allowSummarization ? 'summarize' : 'compress',
       },
       { runId: this.runId, agentId },
@@ -3473,17 +3605,27 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     provider: t.ProviderName = agentContext.provider,
     clientOptions: t.ClientOptions | undefined = agentContext.clientOptions
   ): t.GraphTools | undefined {
-    const tools = resolveLocalToolsForBinding({
-      tools: agentContext.getToolsForBinding(),
-      toolExecution: this.toolExecution,
-      toolRegistry: agentContext.toolRegistry,
-      discoveredToolNames: new Set(agentContext.getDiscoveredTools()),
-    });
+    const tools = agentContext.orderToolAdditionsLast(
+      resolveLocalToolsForBinding({
+        tools: agentContext.getToolsForBinding(),
+        toolExecution: this.toolExecution,
+        toolRegistry: agentContext.toolRegistry,
+        discoveredToolNames:
+          agentContext.toolDispatch !== false
+            ? new Set()
+            : new Set(agentContext.getDiscoveredTools()),
+      })
+    );
+    const isDeferred = makeIsDeferred(
+      agentContext.getEffectiveToolDefinitions()
+    );
+    const additions = agentContext.getToolAdditions();
     return prepareToolsForPromptCache({
       provider,
       clientOptions,
       tools,
-      isDeferred: makeIsDeferred(agentContext.getEffectiveToolDefinitions()),
+      /** Tools added mid-run stay behind the cache marker, like discovered deferred ones. */
+      isDeferred: (name) => additions.has(name) || isDeferred(name),
     });
   }
 
@@ -3678,6 +3820,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       }
 
       const { messages } = state;
+      settleLazyToolCalls(messages);
 
       const discoveredNames = extractToolDiscoveries(messages);
       if (discoveredNames.length > 0) {
@@ -3732,6 +3875,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           reserveRatio: agentContext.summarizationConfig?.reserveRatio,
           calibrationRatio: agentContext.calibrationRatio,
           fadingTier: agentContext.fadingTier,
+          formattingReserveTokens: agentContext.formattingReserveTokens,
           getInstructionTokens: () => agentContext.instructionTokens,
           log: (level, message, data) => {
             emitAgentLog(config, level, 'prune', message, data, {
@@ -3756,6 +3900,14 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           effectiveInstructionTokens,
         } = agentContext.pruneMessages({
           messages: providerMessages,
+          toolFiles: resolveServingToolFiles({
+            messages: providerMessages,
+            provider: agentContext.provider,
+            clientOptions: agentContext.clientOptions,
+            getOverride: () => this.getSuppliedModel(agentContext),
+            getTools: () => this.getPreparedToolsForBinding(agentContext),
+            config,
+          }),
           canonicalMessages:
             agentContext.getProviderCanonicalMessages(messages),
           canonicalPrefixStable: true,
@@ -3945,11 +4097,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
        * it never invokes.
        */
       const toolsForBinding = this.getPreparedToolsForBinding(agentContext);
+      const toolNameAliases = agentContext.getToolNameAliases();
 
       let model =
-        this.overrideModel ??
+        this.getSuppliedModel(agentContext) ??
         initializeModel({
           tools: toolsForBinding,
+          toolNameAliases,
           provider: agentContext.provider,
           clientOptions: agentContext.clientOptions,
         });
@@ -3974,7 +4128,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         provider: agentContext.provider,
         tokenCounter: agentContext.tokenCounter,
         tokenCountCache: agentContext.contextPressureTokenCounts,
-        sourceMessages: messages,
+        // The pruner indexes its mutable provider projection, not graph state.
+        // Replacements in that projection already carry the pruner's counts.
+        sourceMessages: providerMessages,
         retainedMessages: messagesToUse,
         indexTokenCountMap: agentContext.indexTokenCountMap,
         contextUsage,
@@ -4037,10 +4193,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
 
       const localProviderOverflowMeasurements = new WeakMap<
         object,
-        {
-          contextBudget: number;
-          estimatedPromptTokens: number;
-        }
+        LocalOverflowMeasurement
       >();
       const measureProviderPayload = contextPressure.measure;
 
@@ -4048,10 +4201,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         projection,
         provider,
         info,
+        primary = false,
       }: {
         projection: ReturnType<typeof measureProviderPayload>;
         provider?: t.ProviderName;
         info: string;
+        /** Measured against the primary pruner's own budget and window. */
+        primary?: boolean;
       }): ContextOverflowError => {
         const error = new ContextOverflowError(
           JSON.stringify({
@@ -4072,6 +4228,19 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             estimatedPromptTokens:
               projection.projectedMessageTokens +
               projection.effectiveInstructionTokens,
+            formatting:
+              primary && projection.availableMessageTokens != null
+                ? {
+                  formattingTokens:
+                      projection.projectedMessageTokens -
+                      projection.availableMessageTokens +
+                      Math.min(
+                        projection.availableMessageTokens,
+                        Math.max(0, contextUsage?.remainingContextTokens ?? 0)
+                      ),
+                  availableMessageTokens: projection.availableMessageTokens,
+                }
+                : undefined,
           });
         }
         return error;
@@ -4094,7 +4263,16 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         const history = serving?.history ?? toolHistory;
         const servingModel =
           serving?.model ?? ((this.overrideModel ?? model) as t.ChatModel);
-        let transformed = candidate;
+        let transformed = trackProviderMessageOrigins(
+          candidate,
+          projectToolFiles(
+            candidate,
+            resolveToolFileDestination(
+              provider,
+              usesNativeOpenAIResponses(servingModel, provider, callConfig)
+            )
+          )
+        );
         if (isThinkingEnabled(provider, clientOptions)) {
           /**
            * Current-run AI messages may validly omit a thinking block. The
@@ -4193,7 +4371,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           synthetic.push({
             index: i,
             message,
-            chars: getToolContentCharLength(content),
+            chars: getToolResultCharLength(content),
           });
         }
         if (synthetic.length === 0) {
@@ -4544,6 +4722,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           projection: finalProjection,
           provider: agentContext.provider,
           info: 'Provider message formatting exceeded the context budget and no safe synthetic-context compaction could make it fit.',
+          primary: true,
         })
         : undefined;
 
@@ -4848,12 +5027,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
 
         const getLocalProviderOverflowMeasurement = (
           error: unknown
-        ):
-          | {
-              contextBudget: number;
-              estimatedPromptTokens: number;
-            }
-          | undefined =>
+        ): LocalOverflowMeasurement | undefined =>
           typeof error === 'object' && error !== null
             ? localProviderOverflowMeasurements.get(error)
             : undefined;
@@ -4894,8 +5068,30 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
            * projection when one exists so unlike provider formats are never
            * compared through the primary's cheaper pre-projection estimate.
            */
-          if (agentContext.overflowRecoveryStalled(recoveryPromptEstimate)) {
+          const stalled = agentContext.overflowRecoveryStalled(
+            recoveryPromptEstimate
+          );
+          /** Headroom that freed nothing still leaves the budget correction untried. */
+          const headroomStalled =
+            stalled &&
+            agentContext.formattingReserveTokens > 0 &&
+            !agentContext.contextBudgetCorrected;
+          if (stalled && !headroomStalled) {
             return null;
+          }
+          const formatting =
+            fallbackContext == null ? localMeasurement?.formatting : undefined;
+          const formattingRecovery =
+            !stalled && formatting != null && agentContext.tokenCounter != null
+              ? planFormattingOverflowRecovery({
+                provider: agentContext.provider,
+                formatting,
+                reserveTokens: agentContext.formattingReserveTokens,
+                attemptsSoFar: agentContext.overflowRecoveryAttempts,
+              })
+              : null;
+          if (formattingRecovery != null) {
+            return formattingRecovery;
           }
           const recovery = planContextOverflowRecovery({
             error,
@@ -4973,7 +5169,16 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             () =>
               tryFallbackProviders({
                 fallbacks,
-                tools: agentContext.tools,
+                toolNameMaxLength: (
+                  agentContext.clientOptions as t.ToolNameOptions | undefined
+                )?.toolNameMaxLength,
+                toolNameAliases,
+                getTools: (fallback) =>
+                  this.getPreparedToolsForBinding(
+                    agentContext,
+                    fallback.provider,
+                    fallback.clientOptions
+                  ),
                 messages: fallbackBaseMessages,
                 config: invokeConfig,
                 primaryError,
@@ -5478,7 +5683,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             v4(),
             agentId,
             this.invokedToolIds,
-            this.clientDelegatedToolNames
+            this.getEffectiveClientDelegatedToolNames(agentContext)
           );
           // Awaited, registry-only: no trace replay, usage recording or side effects.
           // Detached calls prevent a consumer from changing tools about to execute.
@@ -5984,7 +6189,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       if (this.summarizeOnlyAgentId != null) {
         return END;
       }
-      const delegatedNames = this.clientDelegatedToolNames;
+      const delegatedNames =
+        this.getEffectiveClientDelegatedToolNames(agentContext);
       if (delegatedNames != null && delegatedNames.size > 0) {
         const { messages } = state as t.BaseGraphState;
         const last = messages[messages.length - 1] as
@@ -6590,11 +6796,14 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     }
 
     const [stepId, stepIndex] = this.generateStepId(stepKey);
+    if (stepDetails.type === StepTypes.TOOL_CALLS && metadata != null) {
+      this.toolStepModelCalls.set(stepId, this.getModelCallKey(metadata));
+    }
     if (stepDetails.type === StepTypes.TOOL_CALLS && stepDetails.tool_calls) {
       let pendingToolCalls: Set<string> | undefined;
       for (const tool_call of stepDetails.tool_calls) {
         const toolCallId = tool_call.id ?? '';
-        if (!toolCallId || this.toolCallStepIds.has(toolCallId)) {
+        if (!toolCallId || this.hasToolCallStep(toolCallId, metadata)) {
           continue;
         }
         this.toolCallStepIds.set(toolCallId, stepId);

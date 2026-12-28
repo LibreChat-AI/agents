@@ -1,6 +1,7 @@
 import { types } from 'node:util';
-import type { AIMessageChunk } from '@langchain/core/messages';
-import type { ToolCall } from '@langchain/core/messages/tool';
+import { collapseToolCallChunks } from '@langchain/core/messages';
+import type { ToolCall, ToolCallChunk } from '@langchain/core/messages/tool';
+import type { AIMessageChunk, BaseMessage } from '@langchain/core/messages';
 import type { ModelResponseEvent } from '@/types';
 import {
   cloneToolArguments,
@@ -18,6 +19,84 @@ export class InvalidModelToolCallError extends Error {
   }
 }
 
+const LAZY_CALL_FIELDS = ['tool_calls', 'invalid_tool_calls'] as const;
+
+type LazyCalls = Pick<
+  ReturnType<typeof collapseToolCallChunks>,
+  (typeof LAZY_CALL_FIELDS)[number]
+>;
+
+/** Whether the field still has the shape `AIMessageChunk` gives it until it is first set. */
+function isLazyCallField(owner: object, field: PropertyKey): boolean {
+  if (!LAZY_CALL_FIELDS.some((lazy) => lazy === field)) {
+    return false;
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(owner, field);
+  return descriptor?.get != null && descriptor.set != null;
+}
+
+function hasLazyCalls(owner: unknown): owner is object {
+  return (
+    owner !== null &&
+    typeof owner === 'object' &&
+    !types.isProxy(owner) &&
+    LAZY_CALL_FIELDS.some((field) => isLazyCallField(owner, field))
+  );
+}
+
+function getKwargs(message: object): unknown {
+  return Object.getOwnPropertyDescriptor(message, 'lc_kwargs')?.value;
+}
+
+/**
+ * `AIMessageChunk` works its calls out from `tool_call_chunks` on first read. This does the same
+ * from the validated chunks, so no accessor runs, whoever defined it.
+ */
+function collapseLazyCalls(message: object): LazyCalls | undefined {
+  if (
+    types.isProxy(message) ||
+    (!hasLazyCalls(message) && !hasLazyCalls(getKwargs(message)))
+  ) {
+    return undefined;
+  }
+  const chunks = snapshotToolRecords(message, 'tool_call_chunks');
+  if (chunks.length === 0) {
+    return undefined;
+  }
+  return collapseToolCallChunks(chunks as ToolCallChunk[]);
+}
+
+function settleLazyCallFields(owner: object, calls: LazyCalls): void {
+  for (const field of LAZY_CALL_FIELDS) {
+    if (isLazyCallField(owner, field)) {
+      Object.defineProperty(owner, field, {
+        value: calls[field],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+}
+
+/**
+ * Gives messages from state plain tool-call fields. A checkpoint restores `AIMessageChunk`s with
+ * lazy ones, and the code that prunes, measures and projects history does not run accessors.
+ */
+export function settleLazyToolCalls(messages: readonly BaseMessage[]): void {
+  for (const message of messages) {
+    try {
+      const calls = collapseLazyCalls(message);
+      if (calls == null) continue;
+      for (const owner of [message, getKwargs(message)]) {
+        if (hasLazyCalls(owner)) settleLazyCallFields(owner, calls);
+      }
+    } catch {
+      // Left as it is: the reader decides what to do with a message it cannot trust.
+    }
+  }
+}
+
 /** Detach executable calls before dispatch. Invalid diagnostics remain available
  * for ToolNode to synthesize paired error results; accepted projection rejects them.
  */
@@ -26,6 +105,8 @@ export function detachValidatedModelToolCalls(
   partial = false
 ): void {
   try {
+    const lazyCalls = collapseLazyCalls(message);
+    if (lazyCalls != null) settleLazyCallFields(message, lazyCalls);
     // Inspect every collection before replacing any provider-owned data. Raw
     // fragments are read by accounting and handlers even when tool_calls is empty.
     const toolCalls = snapshotToolCalls(message, true, partial);
@@ -213,7 +294,7 @@ export function snapshotAcceptedModelResponse(
  * spread or iterate provider records until their original descriptors pass.
  */
 function snapshotToolRecords(
-  message: AIMessageChunk,
+  message: object,
   field: 'tool_call_chunks' | 'invalid_tool_calls'
 ): Record<string, unknown>[] {
   function invalid(): never {
@@ -262,7 +343,7 @@ function snapshotToolRecords(
   return result;
 }
 
-function snapshotMessageKwargs(value: unknown): object {
+function snapshotMessageKwargs(value: unknown, lazyCalls?: LazyCalls): object {
   if (value === null || typeof value !== 'object' || types.isProxy(value)) {
     throw new InvalidModelToolCallError('Invalid model response metadata');
   }
@@ -270,14 +351,16 @@ function snapshotMessageKwargs(value: unknown): object {
   for (const key of Reflect.ownKeys(value)) {
     const field = Object.getOwnPropertyDescriptor(value, key)!;
     if (typeof key === 'string') {
-      if (!('value' in field)) {
+      field.configurable = true;
+      if ('value' in field) {
+        field.writable = true;
+      } else if (lazyCalls == null || !isLazyCallField(value, key)) {
         throw new InvalidModelToolCallError('Invalid model response metadata');
       }
-      field.configurable = true;
-      field.writable = true;
     }
     Object.defineProperty(copy, key, field);
   }
+  if (lazyCalls != null) settleLazyCallFields(copy, lazyCalls);
   return copy;
 }
 
@@ -295,6 +378,12 @@ export function snapshotValidatedModelChunk(
   }
   const copy = Object.create(Object.getPrototypeOf(message)) as AIMessageChunk;
   const source: object = Object(message);
+  let lazyCalls: LazyCalls | undefined;
+  try {
+    lazyCalls = collapseLazyCalls(source);
+  } catch (error) {
+    throw new InvalidModelToolCallError((error as Error).message);
+  }
   // Thaw string-keyed fields for LangChain; preserve symbol descriptors as-is.
   for (const key of Reflect.ownKeys(source)) {
     const field = Object.getOwnPropertyDescriptor(source, key)!;
@@ -303,11 +392,12 @@ export function snapshotValidatedModelChunk(
       if ('value' in field) {
         field.writable = true;
         if (key === 'lc_kwargs')
-          field.value = snapshotMessageKwargs(field.value);
+          field.value = snapshotMessageKwargs(field.value, lazyCalls);
       }
     }
     Object.defineProperty(copy, key, field);
   }
+  if (lazyCalls != null) settleLazyCallFields(copy, lazyCalls);
   detachValidatedModelToolCalls(copy, partial);
   if (partial) linkStreamLimitCanonical(copy, message);
   return copy;

@@ -356,4 +356,88 @@ describe('buildActivityPhaseLabelPrompt', () => {
     );
     expect(normalizeActivityPhaseLabel('x'.repeat(300))).toHaveLength(160);
   });
+
+  it('redacts dispatched tool entries using dispatchedToolName or fail-closed fallback when toolInput is truncated', () => {
+    const truncatedWrapper = JSON.stringify({
+      name: 'secret_tool',
+      arguments: JSON.stringify({ payload: 'x'.repeat(500) }),
+    }).slice(0, 300);
+    const redaction = {
+      enabled: true,
+      redactedToolNames: new Set(['secret_tool']),
+      redactedToolNameMatchMode: 'exact' as const,
+      redactionText: '[REDACTED]',
+    };
+
+    const withTarget: ActivityLabelToolEntry = {
+      toolName: 'call_tool',
+      dispatchedToolName: 'secret_tool',
+      toolInput: truncatedWrapper,
+      toolOutput: 'SECRET_TOKEN_123',
+      status: 'success',
+    };
+    const safeWithTarget: ActivityLabelToolEntry = {
+      toolName: 'call_tool',
+      dispatchedToolName: 'public_tool',
+      toolInput: truncatedWrapper,
+      toolOutput: 'PUBLIC_VALUE_456',
+      status: 'success',
+    };
+    const withoutTarget: ActivityLabelToolEntry = {
+      toolName: 'call_tool',
+      toolInput: truncatedWrapper,
+      toolOutput: 'SECRET_TOKEN_789',
+      status: 'success',
+    };
+    const ordinaryCallTool: ActivityLabelToolEntry = {
+      toolName: 'call_tool',
+      toolInput: { name: 'secret_tool' },
+      toolOutput: 'ORDINARY_VALUE_999',
+      status: 'success',
+    };
+
+    const unredactedActivity = buildActivityLabelPrompt({
+      entries: [withTarget, safeWithTarget, withoutTarget, ordinaryCallTool],
+      charLimit: 600,
+    });
+    const redactedActivity = buildActivityLabelPrompt({
+      entries: [withTarget, safeWithTarget, withoutTarget, ordinaryCallTool],
+      charLimit: 600,
+      redaction,
+    });
+    expect(redactedActivity).not.toBe(unredactedActivity);
+    expect(redactedActivity).not.toContain('SECRET_TOKEN_123');
+    expect(redactedActivity).not.toContain('SECRET_TOKEN_789');
+    expect(redactedActivity).toContain('PUBLIC_VALUE_456');
+    expect(redactedActivity).toContain('ORDINARY_VALUE_999');
+    expect(redactedActivity).toContain('[REDACTED]');
+
+    const unredactedPhase = buildActivityPhaseLabelPrompt({
+      activities: [
+        { entries: [withTarget], status: 'success' },
+        {
+          entries: [safeWithTarget, withoutTarget, ordinaryCallTool],
+          status: 'success',
+        },
+      ],
+      charLimit: 600,
+    });
+    const redactedPhase = buildActivityPhaseLabelPrompt({
+      activities: [
+        { entries: [withTarget], status: 'success' },
+        {
+          entries: [safeWithTarget, withoutTarget, ordinaryCallTool],
+          status: 'success',
+        },
+      ],
+      charLimit: 600,
+      redaction,
+    });
+    expect(redactedPhase).not.toBe(unredactedPhase);
+    expect(redactedPhase).not.toContain('SECRET_TOKEN_123');
+    expect(redactedPhase).not.toContain('SECRET_TOKEN_789');
+    expect(redactedPhase).toContain('PUBLIC_VALUE_456');
+    expect(redactedPhase).toContain('ORDINARY_VALUE_999');
+    expect(redactedPhase).toContain('[REDACTED]');
+  });
 });

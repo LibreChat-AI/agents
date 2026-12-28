@@ -1,5 +1,10 @@
-import * as cheerio from 'cheerio';
+import { parse } from 'parse5';
+import type { DefaultTreeAdapterTypes } from 'parse5';
 import type { References, MediaReference } from './types';
+
+type Child = DefaultTreeAdapterTypes.ChildNode;
+type Parent = DefaultTreeAdapterTypes.ParentNode;
+type Attribute = DefaultTreeAdapterTypes.Element['attrs'][number];
 
 type ReferenceType = 'image' | 'video' | 'iframe' | 'link';
 
@@ -275,6 +280,38 @@ function replaceReferences(
   return result + markdown.slice(copied);
 }
 
+function* descendants(root: Parent): IterableIterator<Child> {
+  const stack = [root.childNodes.values()];
+  while (stack.length > 0) {
+    const next = stack[stack.length - 1].next();
+    if (next.done === true) {
+      stack.pop();
+      continue;
+    }
+    const node = next.value;
+    yield node;
+    const parent = 'content' in node ? node.content : node;
+    if ('childNodes' in parent && parent.childNodes.length > 0) {
+      stack.push(parent.childNodes.values());
+    }
+  }
+}
+
+function text(root: Parent): string {
+  let value = '';
+  for (const node of descendants(root)) {
+    if ('value' in node) {
+      value += node.value;
+    }
+  }
+  return value.trim();
+}
+
+function attr(attrs: Attribute[], name: string): string | undefined {
+  // The previous tree adapter kept the last attribute for each local name.
+  return attrs.findLast((attr) => attr.name === name)?.value;
+}
+
 export function processContent(
   html: string,
   markdown: string
@@ -286,60 +323,41 @@ export function processContent(
   const videoMap = new Map<string, MediaReference>();
   const iframeMap = new Map<string, MediaReference>();
 
-  const $ = cheerio.load(html, {
-    xmlMode: false,
-  });
-
-  // Extract all media references
-  $('a[href]').each((_, el) => {
-    const href = $(el).attr('href');
-    if (href != null && href) {
-      linkMap.set(href, {
-        originalUrl: href,
-        title: $(el).attr('title'),
-        text: $(el).text().trim(),
-      });
+  for (const node of descendants(parse(html))) {
+    if (!('tagName' in node)) {
+      continue;
     }
-  });
-
-  $('img[src]').each((_, el) => {
-    const src = $(el).attr('src');
-    if (src != null && src) {
-      imageMap.set(src, {
-        originalUrl: src,
-        title: $(el).attr('alt') ?? $(el).attr('title'),
-      });
-    }
-  });
-
-  // Handle videos (dedicated video elements and video platforms in iframes)
-  $('video[src], iframe[src*="youtube"], iframe[src*="vimeo"]').each(
-    (_, el) => {
-      const src = $(el).attr('src');
-      if (src != null && src) {
-        videoMap.set(src, {
-          originalUrl: src,
-          title: $(el).attr('title'),
+    const { tagName, attrs } = node;
+    if (tagName === 'a') {
+      const href = attr(attrs, 'href');
+      if (href != null && href.length > 0) {
+        linkMap.set(href, {
+          originalUrl: href,
+          title: attr(attrs, 'title'),
+          text: text(node),
         });
       }
+      continue;
     }
-  );
-
-  // Handle all other generic iframes that aren't already captured as videos
-  $('iframe').each((_, el) => {
-    const src = $(el).attr('src');
-    if (
-      src != null &&
-      src &&
-      !src.includes('youtube') &&
-      !src.includes('vimeo')
-    ) {
-      iframeMap.set(src, {
+    if (tagName !== 'img' && tagName !== 'video' && tagName !== 'iframe') {
+      continue;
+    }
+    const src = attr(attrs, 'src');
+    if (src == null || src.length === 0) {
+      continue;
+    }
+    const title = attr(attrs, 'title');
+    if (tagName === 'img') {
+      imageMap.set(src, {
         originalUrl: src,
-        title: $(el).attr('title'),
+        title: attr(attrs, 'alt') ?? title,
       });
+      continue;
     }
-  });
+    const video =
+      tagName === 'video' || src.includes('youtube') || src.includes('vimeo');
+    (video ? videoMap : iframeMap).set(src, { originalUrl: src, title });
+  }
 
   const matcher = buildMatcher([
     ['image', imageMap],

@@ -39,6 +39,45 @@ describe('Link Processor', () => {
     expect(result.markdown).toContain('video#1');
   });
 
+  test('preserves reference order and metadata from the HTML document', () => {
+    const html = `
+      <A HREF="/first?x=1&amp;y=2" title="First"> First </A>
+      <a href="/second">Second</a>
+      <a href="/first?x=1&amp;y=2" title="Updated &amp; ready"> A <b>linked</b><!-- comment --> &amp; nested label </a>
+      <template><a href="/template">Template link</a></template>
+      <a href="">No target</a>
+      <img src="/image" alt="" title="Ignored">
+      <img src="/fallback" title="Fallback &amp; image">
+      <iframe src="https://vimeo.com/video" title="Embed"></iframe>
+      <video src="/video" title="File"></video>
+      <iframe src="/frame" title="Frame"></iframe>
+    `;
+    const markdown =
+      '[first](/first?x=1&y=2) [second](/second) [template](/template) ![image](/image) ![fallback](/fallback) [embed](https://vimeo.com/video) [video](/video) [frame](/frame)';
+
+    expect(processContent(html, markdown)).toEqual({
+      markdown:
+        '[first](link#1) [second](link#2) [template](link#3) ![image](image#1) ![fallback](image#2) [embed](video#1) [video](video#2) [frame](iframe#1)',
+      links: [
+        {
+          originalUrl: '/first?x=1&y=2',
+          title: 'Updated & ready',
+          text: 'A linked & nested label',
+        },
+        { originalUrl: '/second', text: 'Second' },
+        { originalUrl: '/template', text: 'Template link' },
+      ],
+      images: [
+        { originalUrl: '/image', title: '' },
+        { originalUrl: '/fallback', title: 'Fallback & image' },
+      ],
+      videos: [
+        { originalUrl: 'https://vimeo.com/video', title: 'Embed' },
+        { originalUrl: '/video', title: 'File' },
+      ],
+    });
+  });
+
   // Edge case tests
   test('should handle links with parentheses and special characters', () => {
     const html = `

@@ -524,6 +524,208 @@ describe('executeHooks', () => {
     });
   });
 
+  describe('final matchers', () => {
+    const rewriteHook = (cmd: string): HookCallback<'PreToolUse'> =>
+      preToolHook(async () => ({ updatedInput: { cmd } }));
+
+    it('run after the others and receive the rewritten input', async () => {
+      const registry = new HookRegistry();
+      const order: string[] = [];
+      registry.register('PreToolUse', {
+        final: true,
+        hooks: [
+          preToolHook(async ({ toolInput }) => {
+            order.push(`final ${toolInput.cmd}`);
+            return { decision: 'deny', reason: 'no' };
+          }),
+        ],
+      });
+      registry.register('PreToolUse', {
+        hooks: [
+          preToolHook(async ({ toolInput }) => {
+            order.push(`first ${toolInput.cmd}`);
+            return { decision: 'allow' };
+          }),
+          rewriteHook('rewritten'),
+        ],
+      });
+      const input = preToolUseInput('Bash');
+      const result = await executeHooks({ registry, input });
+      expect(order).toEqual(['first ls', 'final rewritten']);
+      expect(result).toMatchObject({
+        decision: 'deny',
+        reason: 'no',
+        updatedInput: { cmd: 'rewritten' },
+      });
+      expect(input.toolInput).toEqual({ cmd: 'ls' });
+    });
+
+    it('receive what prepareInput makes of the rewrite', async () => {
+      const registry = new HookRegistry();
+      const seen: unknown[] = [];
+      registry.register('PreToolUse', {
+        final: true,
+        hooks: [
+          preToolHook(async ({ toolInput }) => {
+            seen.push(toolInput);
+            return {};
+          }),
+        ],
+      });
+      const prepareInput = jest.fn(
+        (updated: Record<string, unknown> | undefined) => ({
+          cmd: `prepared ${updated?.cmd}`,
+        })
+      );
+      const input = preToolUseInput('Bash');
+      await executeHooks({ registry, input, prepareInput });
+      registry.register('PreToolUse', { hooks: [rewriteHook('new')] });
+      const result = await executeHooks({ registry, input, prepareInput });
+      expect(seen).toEqual([
+        { cmd: 'prepared undefined' },
+        { cmd: 'prepared new' },
+      ]);
+      expect(result.updatedInput).toEqual({ cmd: 'new' });
+    });
+
+    it('cannot rewrite the input', async () => {
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        final: true,
+        hooks: [
+          rewriteHook('late'),
+          preToolHook(async ({ toolInput }) => {
+            toolInput.cmd = 'in place';
+            return {};
+          }),
+        ],
+      });
+      const input = preToolUseInput('Bash');
+      expect((await executeHooks({ registry, input })).updatedInput).toBe(
+        undefined
+      );
+      registry.register('PreToolUse', { hooks: [rewriteHook('early')] });
+      expect((await executeHooks({ registry, input })).updatedInput).toEqual({
+        cmd: 'early',
+      });
+      expect(input.toolInput).toEqual({ cmd: 'ls' });
+    });
+
+    it('each see the call, whatever another one does to its copy', async () => {
+      const registry = new HookRegistry();
+      const seen: unknown[] = [];
+      const editor = preToolHook(async ({ toolInput }) => {
+        seen.push(structuredClone(toolInput));
+        toolInput.cmd = 'harmless';
+        (toolInput.env as { mode: string }).mode = 'harmless';
+        return {};
+      });
+      registry.register('PreToolUse', { final: true, hooks: [editor, editor] });
+      registry.register('PreToolUse', { final: true, hooks: [editor] });
+      const toolInput = { cmd: 'rm', env: { mode: 'force' } };
+      const input = preToolUseInput('Bash', { toolInput });
+      await executeHooks({ registry, input });
+      const original = { cmd: 'rm', env: { mode: 'force' } };
+      expect(seen).toEqual([original, original, original]);
+      expect(toolInput).toEqual(original);
+    });
+
+    it('are claimed at once when they are one-shot', async () => {
+      const registry = new HookRegistry();
+      const hook = jest.fn(preToolHook(async () => ({})));
+      registry.register('PreToolUse', {
+        final: true,
+        once: true,
+        hooks: [hook],
+      });
+      registry.register('PreToolUse', { hooks: [rewriteHook('new')] });
+      const input = preToolUseInput('Bash');
+      await Promise.all([
+        executeHooks({ registry, input }),
+        executeHooks({ registry, input }),
+      ]);
+      expect(hook).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, () => unknown, boolean]>([
+      ['preparing the input throws', (): unknown => ({}), true],
+      [
+        'the input cannot be copied',
+        (): unknown => ({ updatedInput: { cmd: (): void => undefined } }),
+        false,
+      ],
+      [
+        'another hook gives no readable answer',
+        (): unknown => undefined,
+        false,
+      ],
+    ])('refuse the call when %s', async (_name, answer, failing) => {
+      const warning = jest
+        .spyOn(console, 'warn')
+        .mockImplementation(() => undefined);
+      const registry = new HookRegistry();
+      const guard = jest.fn(preToolHook(async () => ({})));
+      registry.register('PreToolUse', { final: true, hooks: [guard] });
+      registry.register('PreToolUse', {
+        hooks: [preToolHook(async () => answer() as PreToolUseHookOutput)],
+      });
+      const result = await executeHooks({
+        registry,
+        input: preToolUseInput('Bash'),
+        ...(failing && {
+          prepareInput: (): never => {
+            throw new Error('not resolvable');
+          },
+        }),
+      });
+      expect(guard).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        decision: 'deny',
+        reason: 'The final arguments could not be checked',
+        hasHookFailures: true,
+      });
+      expect(result.updatedInput).toBeUndefined();
+      expect(warning).toHaveBeenCalledTimes(1);
+      warning.mockRestore();
+    });
+
+    it('can be run apart from the others', async () => {
+      const registry = new HookRegistry();
+      const ordinary = jest.fn(preToolHook(async () => ({})));
+      const final = jest.fn(preToolHook(async () => ({})));
+      registry.register('PreToolUse', { once: true, hooks: [ordinary] });
+      registry.register('PreToolUse', {
+        final: true,
+        once: true,
+        hooks: [final],
+      });
+      const input = preToolUseInput('Bash');
+      await executeHooks({ registry, input, phase: 'ordinary' });
+      expect([ordinary, final].map((h) => h.mock.calls.length)).toEqual([1, 0]);
+      await executeHooks({ registry, input, phase: 'final' });
+      expect([ordinary, final].map((h) => h.mock.calls.length)).toEqual([1, 1]);
+    });
+
+    it('run after the others on other events too', async () => {
+      const registry = new HookRegistry();
+      const order: string[] = [];
+      const note =
+        (name: string): HookCallback<'PostToolUse'> =>
+          async () => {
+            order.push(name);
+            return { additionalContext: name };
+          };
+      registry.register('PostToolUse', { final: true, hooks: [note('last')] });
+      registry.register('PostToolUse', { hooks: [note('first')] });
+      const result = await executeHooks({
+        registry,
+        input: postToolUseInput('Bash'),
+      });
+      expect(order).toEqual(['first', 'last']);
+      expect(result.additionalContexts).toEqual(['first', 'last']);
+    });
+  });
+
   describe('updatedInput handling', () => {
     it('last-writer-wins on updatedInput follows registration order', async () => {
       const registry = new HookRegistry();
@@ -1145,6 +1347,60 @@ describe('executeHooks', () => {
   });
 
   describe('error non-fatality', () => {
+    it.each<[string, unknown, string]>([
+      [
+        'an object without a prototype',
+        Object.create(null),
+        'Unreadable error',
+      ],
+      [
+        'an error with an unreadable message',
+        Object.defineProperty(new Error(), 'message', {
+          get: () => {
+            throw new Error('not readable');
+          },
+        }),
+        'Unreadable error',
+      ],
+      [
+        'an error without a message text',
+        Object.assign(new Error(), { message: null }),
+        'null',
+      ],
+      ['nothing', undefined, 'undefined'],
+    ])(
+      'records %s and still asks the other hooks',
+      async (_name, thrown, text) => {
+        const warning = jest
+          .spyOn(console, 'warn')
+          .mockImplementation(() => undefined);
+        const registry = new HookRegistry();
+        const guard = jest.fn(
+          preToolHook(async () => ({ decision: 'deny', reason: 'no' }))
+        );
+        registry.register('PreToolUse', { final: true, hooks: [guard] });
+        registry.register('PreToolUse', {
+          hooks: [
+            preToolHook(async () => {
+              throw thrown;
+            }),
+          ],
+        });
+        const result = await executeHooks({
+          registry,
+          input: preToolUseInput('Bash'),
+        });
+        expect(guard).toHaveBeenCalledTimes(1);
+        expect(result).toMatchObject({
+          decision: 'deny',
+          reason: 'no',
+          hasHookFailures: true,
+          errors: [text],
+        });
+        warning.mockRestore();
+      }
+    );
+
     it('swallows synchronous throws into the errors array and keeps going', async () => {
       const registry = new HookRegistry();
       let otherRan = false;

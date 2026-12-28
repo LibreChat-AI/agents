@@ -691,3 +691,31 @@ describe('formatLangChainMessages', () => {
     });
   });
 });
+
+describe('formatMediaMessage without text', () => {
+  const mediaParts = [
+    {
+      type: 'image_url',
+      image_url: { url: 'https://example.com/image.jpg' },
+    },
+  ];
+
+  it('omits the text part for an image-only message', () => {
+    const result = formatMediaMessage({
+      message: { role: 'user', content: '' },
+      mediaParts,
+    });
+
+    expect(result.content).toEqual(mediaParts);
+  });
+
+  it('omits a whitespace-only text part for Anthropic', () => {
+    const result = formatMediaMessage({
+      message: { role: 'user', content: '  \n' },
+      mediaParts,
+      endpoint: Providers.ANTHROPIC,
+    });
+
+    expect(result.content).toEqual(mediaParts);
+  });
+});

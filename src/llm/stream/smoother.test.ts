@@ -263,6 +263,27 @@ describe('smoothStream', () => {
     expect(Date.now() - start).toBeLessThan(50);
   });
 
+  it('shares ticks across a backlog of whole reasoning deltas', async () => {
+    jest.useFakeTimers();
+    try {
+      const items = Array.from({ length: 100 }, (_, i) =>
+        makeItem(String(i), 'x', true, true)
+      );
+      const result = collect(
+        smoothStream({ source: arraySource(items), delayMs: 25 })
+      );
+      await jest.runAllTimersAsync();
+      const pieces = await result;
+      expect(pieces.map((p) => p.tag)).toEqual(items.map((_, i) => String(i)));
+      expect(pieces.every((p) => p.isFirst && p.isLast && p.text === 'x')).toBe(true);
+      const elapsed = pieces[pieces.length - 1].at - pieces[0].at;
+      expect(elapsed).toBeGreaterThan(0);
+      expect(elapsed).toBeLessThanOrEqual(SMOOTH_TARGET_LATENCY_MS + 25);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('coalesces token-sized items so backlog drains within the target window', async () => {
     const tick = 10;
     const items = Array.from({ length: 400 }, (_, i) =>

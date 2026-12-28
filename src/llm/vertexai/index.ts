@@ -33,6 +33,7 @@ import {
 import { dropUnsupportedModelTurnPrefill } from '@/llm/google/utils/common';
 import { smoothGenerationChunks } from '@/llm/stream/chunkAdapters';
 import { resolveStreamDelay } from '@/llm/stream/smoother';
+import { retryVertexFailure } from './retry';
 
 /**
  * `@langchain/google-common`'s `_streamResponseChunks` emits usage on TWO
@@ -207,6 +208,31 @@ function withContinuationToken(
   return chunk;
 }
 
+/** Gemini omits `cachedContentTokenCount` on a miss; usage that arrived reports zero reads. */
+function withCacheRead(
+  usage: UsageMetadata | undefined
+): UsageMetadata | undefined {
+  if (usage == null || usage.input_token_details?.cache_read != null) {
+    return usage;
+  }
+  return {
+    ...usage,
+    input_token_details: { ...usage.input_token_details, cache_read: 0 },
+  };
+}
+
+function withReportedCacheRead(
+  chunk: ChatGenerationChunk | null
+): ChatGenerationChunk | null {
+  const info = chunk?.generationInfo as ContinuationGenerationInfo | undefined;
+  if (chunk == null || info?.usage_metadata == null) return chunk;
+  chunk.generationInfo = {
+    ...chunk.generationInfo,
+    usage_metadata: withCacheRead(info.usage_metadata),
+  };
+  return chunk;
+}
+
 class CustomChatConnection extends ChatConnection<VertexAIClientOptions> {
   thinkingConfig?: GoogleThinkingConfig;
 
@@ -251,18 +277,23 @@ class CustomChatConnection extends ChatConnection<VertexAIClientOptions> {
         const result = api.responseToChatResult(response);
         const data = response.data as VertexResponseData;
         const message = result.generations[0]?.message;
-        if (result.generations.length > 0)
+        if (result.generations.length > 0) {
           captureGeminiReplayParts(
             message,
             data.candidates?.[0]?.content?.parts ?? [],
             this.model
           );
+          if (isAIMessage(message))
+            message.usage_metadata = withCacheRead(message.usage_metadata);
+        }
         return result;
       },
       responseToChatGeneration: (response) =>
-        withContinuationToken(
-          toChatGeneration(response),
-          response.data as VertexResponseData
+        withReportedCacheRead(
+          withContinuationToken(
+            toChatGeneration(response),
+            response.data as VertexResponseData
+          )
         ),
     };
   }
@@ -660,6 +691,7 @@ export class ChatVertexAI extends ChatGoogle {
       ...fields,
       ...(apiVersion != null ? { apiVersion } : {}),
       platformType: 'gcp',
+      onFailedAttempt: fields?.onFailedAttempt ?? retryVertexFailure,
     });
     this.dynamicThinkingBudget = dynamicThinkingBudget;
     this.thinkingConfig = fields?.thinkingConfig;

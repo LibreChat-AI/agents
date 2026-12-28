@@ -1,10 +1,17 @@
 import { isArrayBuffer, isDate, isProxy } from 'node:util/types';
 import { ToolMessage, type BaseMessage } from '@langchain/core/messages';
+import type { FileLimit } from './toolFile';
 import {
   HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
   truncateToolResultContent,
   sliceWithoutSplittingSurrogates,
 } from './truncation';
+import {
+  readToolFile,
+  readToolFiles,
+  describeOmittedFile,
+  MAX_TOOL_RESULT_FILE_CHARS,
+} from './toolFile';
 
 type ToolContent = BaseMessage['content'];
 type ToolContentBlock = Exclude<ToolContent, string>[number];
@@ -26,6 +33,7 @@ const ATOMIC_CONTENT_TYPES = new Set([
   'video',
   'video_url',
 ]);
+const MAX_OMITTED_FILE_NOTES = 20;
 const MAX_TOOL_CONTENT_TYPE_CHARS = 256;
 const MAX_PROVIDER_IMAGE_URL_CHARS = 16_384;
 const MAX_PROVIDER_FILE_ID_CHARS = 4_096;
@@ -2697,6 +2705,7 @@ export function compactToolContent(
     const preservedAtomicFlags = new Uint8Array(normalizedBlocks.length);
     let omittedAtomicCount = 0;
     const omittedAtomicTypes: string[] = [];
+    const omittedFiles: string[] = [];
     const compactableBlocks: ToolContentBlock[] = [];
     let compactableChars = 0;
     for (let i = 0; i < normalizedBlocks.length; i++) {
@@ -2720,6 +2729,11 @@ export function compactToolContent(
         preservedAtomicCount++;
         atomicChars += blockChars;
       } else {
+        const file = readToolFile(block);
+        if (file != null && omittedFiles.length < MAX_OMITTED_FILE_NOTES) {
+          omittedFiles.push(describeOmittedFile(file, { chars: atomicBudget }));
+          continue;
+        }
         omittedAtomicCount++;
         const typeProperty = isRecord(block)
           ? readOwnEnumerableDataProperty(block, 'type')
@@ -2739,6 +2753,11 @@ export function compactToolContent(
       compactableChars,
       normalizedMaxChars
     );
+    if (omittedFiles.length > 0) {
+      previewSource = [previewSource, ...omittedFiles]
+        .filter((text) => text.length > 0)
+        .join('\n');
+    }
     if (omittedAtomicCount > 0) {
       const undisplayedCount = omittedAtomicCount - omittedAtomicTypes.length;
       const omittedNotice =
@@ -2818,6 +2837,188 @@ export function compactToolContent(
       originalChars: serialized.originalChars,
     };
   }
+}
+
+/** The shared form of a Responses text or image part; any other block as it is. */
+function toSharedBlock(block: ToolContentBlock): ToolContentBlock {
+  if (!isRecord(block) || isProxy(block)) {
+    return block;
+  }
+  const type = readOwnEnumerableDataProperty(block, 'type');
+  const text = readOwnEnumerableDataProperty(block, 'text');
+  if (type.value === 'input_text' && typeof text.value === 'string') {
+    return { type: 'text', text: text.value };
+  }
+  const image = readOwnEnumerableDataProperty(block, 'image_url');
+  return type.value === 'input_image' && typeof image.value === 'string'
+    ? { type: 'image_url', image_url: { url: image.value } }
+    : block;
+}
+
+/** Turns Responses text and image parts into shared blocks, keeping identity without any. */
+export function toSharedBlocks(content: unknown): unknown {
+  if (!Array.isArray(content)) {
+    return content;
+  }
+  const blocks = content.map(toSharedBlock);
+  return blocks.some((block, i) => block !== content[i]) ? blocks : content;
+}
+
+/**
+ * Bounds a tool result whose files are counted apart from its text. Files stay
+ * whole and in place up to `fileChars`; each one past it leaves a note.
+ * Without a file this is `compactToolContent`.
+ */
+export function compactToolResultContent(
+  content: unknown,
+  maxChars: number,
+  fileChars = MAX_TOOL_RESULT_FILE_CHARS,
+  limit: FileLimit = 'result'
+): CompactToolContentResult {
+  const files = readToolFiles(content);
+  if (files == null || !Array.isArray(content)) {
+    return compactToolContent(content, maxChars);
+  }
+  const source: ToolContentBlock[] = content;
+  const compacted: ToolContentBlock[] = [];
+  let fileRoom = fileChars;
+  let textRoom = maxChars;
+  let notes = 0;
+  let originalChars = 0;
+  let changed = false;
+  let run: ToolContentBlock[] = [];
+  const flush = (): void => {
+    if (run.length === 0) {
+      return;
+    }
+    const plain = run.map(toSharedBlock);
+    const bounded = compactToolContent(plain, textRoom);
+    originalChars += bounded.originalChars;
+    textRoom = Math.max(
+      0,
+      textRoom - getToolContentCharLength(bounded.content)
+    );
+    if (!bounded.changed) {
+      compacted.push(...run);
+      run = [];
+      return;
+    }
+    changed = true;
+    if (typeof bounded.content !== 'string') {
+      compacted.push(...bounded.content);
+    } else if (bounded.content !== '') {
+      compacted.push({ type: 'text', text: bounded.content });
+    }
+    run = [];
+  };
+  for (let i = 0; i < source.length; i++) {
+    const file = files.get(i);
+    if (file == null) {
+      run.push(source[i]);
+      continue;
+    }
+    flush();
+    originalChars += file.chars;
+    if (file.chars <= fileRoom) {
+      fileRoom -= file.chars;
+      compacted.push(source[i]);
+      continue;
+    }
+    changed = true;
+    notes++;
+    if (notes <= MAX_OMITTED_FILE_NOTES) {
+      compacted.push({ type: 'text', text: describeOmittedFile(file, limit) });
+    }
+  }
+  flush();
+  if (notes > MAX_OMITTED_FILE_NOTES) {
+    compacted.push({
+      type: 'text',
+      text: `[${notes - MAX_OMITTED_FILE_NOTES} more files left out]`,
+    });
+  }
+  if (!changed) {
+    return { content: source, changed: false, originalChars };
+  }
+  /** Without a file left, every provider reads the result as ordinary text. */
+  return {
+    content: notes === files.size ? compacted.map(toSharedBlock) : compacted,
+    changed: true,
+    originalChars,
+  };
+}
+
+/** The size of a tool result, however large its files are. */
+export function getToolResultCharLength(content: unknown): number {
+  const files = readToolFiles(content);
+  if (files == null || !Array.isArray(content)) {
+    return getToolContentCharLength(content);
+  }
+  let chars = getToolContentCharLength(
+    content.filter((_, index) => !files.has(index))
+  );
+  for (const file of files.values()) {
+    chars += file.chars;
+  }
+  return chars;
+}
+
+/**
+ * Shrinks a tool result to free context. Here a file counts like text: it
+ * stays only where the rest of the result, or half of the cap, leaves room.
+ */
+export function shrinkToolResultContent(
+  content: unknown,
+  maxChars: number,
+  limit: FileLimit = 'context'
+): CompactToolContentResult {
+  const files = readToolFiles(content);
+  if (files == null || !Array.isArray(content)) {
+    return compactToolContent(content, maxChars);
+  }
+  const restChars = getToolContentCharLength(
+    content.filter((_, index) => !files.has(index))
+  );
+  if (getToolResultCharLength(content) <= maxChars) {
+    return compactToolResultContent(content, maxChars);
+  }
+  const half = Math.floor(maxChars / 2);
+  const fileChars = Math.max(half, maxChars - restChars);
+  return compactToolResultContent(
+    content,
+    maxChars - half,
+    fileChars,
+    limit
+  );
+}
+
+/**
+ * The stored JSON of a tool result's blocks. The JSON itself takes room, so a
+ * result that just fit can be cut here; its files then leave a note instead.
+ */
+export function serializeToolResultBlocks(
+  content: unknown,
+  maxChars: number
+): string {
+  const serialized = serializeStructuredValueBounded(content, maxChars);
+  if (serialized.originalChars <= maxChars || readToolFiles(content) == null) {
+    return serialized.content;
+  }
+  return serializeStructuredValueBounded(
+    compactToolResultContent(content, maxChars, 0, { chars: maxChars }).content,
+    maxChars
+  ).content;
+}
+
+/** Tool-result text with a note in place of every file, never its base64. */
+export function serializeToolResultText(
+  content: unknown,
+  maxChars: number
+): string {
+  return serializeToolContentBounded(
+    compactToolResultContent(content, maxChars, 0, 'context').content,
+    maxChars
+  );
 }
 
 /** Clones a ToolMessage while retaining fields omitted by ad-hoc clones. */

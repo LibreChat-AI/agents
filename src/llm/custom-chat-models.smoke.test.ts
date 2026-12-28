@@ -277,6 +277,7 @@ function expectNeutralizedAzureResponsesRequest(request: unknown): void {
 function createCompletedAzureResponse(): OpenAIClient.Responses.Response {
   return {
     id: 'resp_fresh_azure',
+    access_programs: null,
     created_at: 0,
     error: null,
     incomplete_details: null,

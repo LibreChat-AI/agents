@@ -123,6 +123,7 @@ class ResponsesReasoningChatModel extends FakeChatModel {
         sequence_number: 0,
         response: {
           id: 'resp_interrupted',
+          access_programs: null,
           created_at: 0,
           output_text: '',
           error: null,
@@ -688,7 +689,11 @@ describe('cooperative seal (end-to-end via Run)', () => {
       runId: 'seal-openai-responses-multi-reasoning',
       hook: async () => ({
         injectedMessages: [
-          { role: 'user' as const, content: 'what inspired you', source: 'steer' },
+          {
+            role: 'user' as const,
+            content: 'what inspired you',
+            source: 'steer',
+          },
         ],
       }),
       responses: [],

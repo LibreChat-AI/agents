@@ -40,8 +40,10 @@ class UsageCallback extends BaseCallbackHandler {
   name = 'stream-usage-test';
   override awaitHandlers = true;
   message?: BaseMessage;
+  tokenUsage?: unknown;
 
   override handleLLMEnd(output: LLMResult): void {
+    this.tokenUsage = output.llmOutput?.tokenUsage;
     const generation = output.generations.at(0)?.at(0);
     if (generation != null && 'message' in generation) {
       this.message = generation.message as BaseMessage;
@@ -120,6 +122,7 @@ describe('Chat Completions usage', () => {
     ['azure', 'tail'],
     ['azure', 'choice'],
     ['xai', 'tail'],
+    ['xai', 'choice'],
   ] as const)(
     'preserves %s usage on %s through stream concat and handleLLMEnd',
     async (provider, usageLocation) => {
@@ -132,6 +135,13 @@ describe('Chat Completions usage', () => {
       }
       expectUsage(result);
       expectUsage(callback.message);
+      if (provider === 'xai') {
+        expect(callback.tokenUsage).toEqual({
+          promptTokens: 21,
+          completionTokens: 39,
+          totalTokens: 60,
+        });
+      }
     }
   );
 });

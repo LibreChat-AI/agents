@@ -13,6 +13,7 @@ import type {
 } from '@google/generative-ai';
 import type { EventSourceParser } from 'eventsource-parser';
 import { enhanceResponse, formatRequest } from './completion';
+import { retryAfter } from './retry';
 
 type GoogleError = {
   code?: number;
@@ -23,17 +24,28 @@ type GoogleError = {
 
 type GoogleResponse = GenerateContentResponse & { error?: GoogleError };
 
+/**
+ * A 429 is tagged as other providers' are, and carries the one header the
+ * caller reads to wait and repeat. No other header of the response is kept.
+ */
 function providerError(
   error?: GoogleError,
   status = 500,
-  statusText = ''
+  statusText = '',
+  header?: string | null
 ): GoogleGenerativeAIFetchError {
-  return new GoogleGenerativeAIFetchError(
+  const failure = new GoogleGenerativeAIFetchError(
     error?.message ?? `Google request failed: ${status} ${statusText}`,
     status,
     statusText,
     error?.details
   );
+  if (status !== 429) return failure;
+  const wait = retryAfter(error, header);
+  return Object.assign(failure, {
+    lc_error_code: 'MODEL_RATE_LIMIT',
+    ...(wait != null && { headers: { 'retry-after': wait } }),
+  });
 }
 
 function formatSystemInstruction(
@@ -119,10 +131,14 @@ export class GoogleTransport {
       })
     );
     if (!response.ok) {
-      const payload: GoogleResponse | undefined = await response
-        .json()
-        .catch(() => undefined);
-      throw providerError(payload?.error, response.status, response.statusText);
+      const payload: GoogleResponse | GoogleResponse[] | undefined =
+        await response.json().catch(() => undefined);
+      throw providerError(
+        (Array.isArray(payload) ? payload[0] : payload)?.error,
+        response.status,
+        response.statusText,
+        response.headers.get('retry-after')
+      );
     }
     return response;
   }

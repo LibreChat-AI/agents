@@ -82,6 +82,27 @@ describe('host tool harness', () => {
     expect(requests[0].calls[0].reference).toBe('authorized:echo');
     expect(requests[0]).not.toHaveProperty('configurable');
   });
+  it('drops tool additions, which its fixed references could never run', async () => {
+    const [result] = await dispatch(
+      {
+        version: 1,
+        invoke: async () => [
+          {
+            toolCallId: 'one',
+            status: 'success',
+            content: 'ok',
+            toolAdditions: [{ name: 'extra' }],
+          },
+        ],
+      },
+      [{ id: 'one', name: 'echo', args: {} }]
+    );
+    expect(result).toEqual({
+      toolCallId: 'one',
+      status: 'success',
+      content: 'ok',
+    });
+  });
   it.each([
     { calls: [{ id: 'one', name: 'unknown', args: {} }] },
     {

@@ -8,11 +8,11 @@ import {
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
 import { markTokenCounterCacheCompatible } from '@/llm/tokenCounterCacheCompatibility';
-import { buildSummaryCarrierText } from '@/summarization/shared';
 import {
   addBedrockCacheControl,
   addBedrockTailCacheControl,
 } from '@/messages/cache';
+import { buildSummaryCarrierText } from '@/summarization/shared';
 import { createTokenCounter } from '@/utils/tokens';
 import { Constants, Providers } from '@/common';
 import { AgentContext } from '../AgentContext';
@@ -89,7 +89,9 @@ describe('AgentContext', () => {
     });
 
     it('leaves client options alone without the option or for other providers', () => {
-      expect(replayContext(Providers.ANTHROPIC).providerReasoningReplay).toBe(false);
+      expect(replayContext(Providers.ANTHROPIC).providerReasoningReplay).toBe(
+        false
+      );
       expect(replayContext(Providers.ANTHROPIC).clientOptions).toEqual({
         model: 'test-model',
       });
@@ -509,8 +511,9 @@ describe('AgentContext', () => {
 
         const result = await build().systemRunnable!.invoke(history);
 
-        /** The system cache point, the end of the history and the latest message. */
-        expect(cachePoints(result)).toBe(3);
+        /** The system cache point, the previous turn's point, the end of the history and the
+         *  latest message; the tools' point gives way when the request is built. */
+        expect(cachePoints(result)).toBe(4);
         expect(JSON.stringify(result[3].content)).not.toContain('cachePoint');
       });
 
@@ -525,7 +528,10 @@ describe('AgentContext', () => {
                   content: '',
                   tool_calls: [{ id: `r${index}`, name: 'step', args: {} }],
                 })
-                : new ToolMessage({ content: 'Done', tool_call_id: `r${index - 1}` })
+                : new ToolMessage({
+                  content: 'Done',
+                  tool_call_id: `r${index - 1}`,
+                })
             ),
             new AIMessage('Final'),
             new HumanMessage('Latest'),
@@ -539,7 +545,7 @@ describe('AgentContext', () => {
 
         const result = await build().systemRunnable!.invoke(history);
 
-        expect(cachePoints(result)).toBe(3);
+        expect(cachePoints(result)).toBe(4);
         /** Unmarked older messages pass through as they are. */
         expect(result[2]).toBe(history[1]);
         expect(result[10]).toBe(history[9]);
@@ -570,8 +576,8 @@ describe('AgentContext', () => {
 
         const result = await ctx.systemRunnable!.invoke(marked);
 
-        /** The tools take the fourth one when the request is built. */
-        expect(cachePoints(result)).toBe(3);
+        /** The tools' point gives way to these four when the request is built. */
+        expect(cachePoints(result)).toBe(4);
         expect(JSON.stringify(result[result.length - 1].content)).toContain(
           'cachePoint'
         );
@@ -587,7 +593,7 @@ describe('AgentContext', () => {
 
         const result = await build().systemRunnable!.invoke(history);
 
-        expect(cachePoints(result)).toBe(3);
+        expect(cachePoints(result)).toBe(4);
         const anchored = result.findIndex((message) =>
           JSON.stringify(message.content).includes('A19"},{"cachePoint')
         );
@@ -611,16 +617,114 @@ describe('AgentContext', () => {
             )
             .map((message) => message.getType());
 
-        const nova = await build('us.amazon.nova-lite-v1:0')
-          .systemRunnable!.invoke(history);
+        const nova = await build(
+          'us.amazon.nova-lite-v1:0'
+        ).systemRunnable!.invoke(history);
         const claude = await build().systemRunnable!.invoke(history);
 
-        /** The system message, the end of the history and the latest question. */
-        expect(marked(nova)).toEqual(['system', 'ai', 'human']);
-        expect(
-          JSON.stringify(nova[nova.length - 3].content)
-        ).toContain('cachePoint');
-        expect(marked(claude)).toEqual(['system', 'ai', 'tool']);
+        /** The system message, the previous turn's point, the end of the history and the latest question. */
+        expect(marked(nova)).toEqual(['system', 'ai', 'ai', 'human']);
+        expect(JSON.stringify(nova[nova.length - 3].content)).toContain(
+          'cachePoint'
+        );
+        expect(marked(claude)).toEqual(['system', 'ai', 'ai', 'tool']);
+      });
+    });
+
+    describe('Bedrock moved tail across turns', () => {
+      const build = (model: string, instructions?: string): AgentContext =>
+        createBasicContext({
+          agentConfig: {
+            provider: Providers.BEDROCK,
+            clientOptions: { model, promptCache: true },
+            instructions,
+            additional_instructions: 'Per-turn context',
+          },
+        });
+      /** What the request sends up to a message; a cache point does not change the cached prefix. */
+      const prefix = (messages: BaseMessage[], at: number): string[] =>
+        messages.slice(0, at + 1).map((message) => {
+          const text =
+            typeof message.content === 'string'
+              ? message.content
+              : (message.content as { text?: string }[])
+                .map((block) => block.text ?? '')
+                .join('');
+          const calls = (message as AIMessage).tool_calls ?? [];
+          return `${message.getType()}:${text}:${calls.map((call) => call.id).join()}`;
+        });
+      const marks = (messages: BaseMessage[]): number[] =>
+        messages.flatMap((message, index) =>
+          JSON.stringify(message.content).includes('cachePoint') ? [index] : []
+        );
+      const loop = (turn: number, rounds: number): BaseMessage[] =>
+        Array.from({ length: rounds }, (_, round) => [
+          new AIMessage({
+            content: '',
+            tool_calls: [{ id: `c${turn}_${round}`, name: 'step', args: {} }],
+          }),
+          new ToolMessage({
+            content: 'Done',
+            tool_call_id: `c${turn}_${round}`,
+          }),
+        ]).flat();
+      const previous = (): BaseMessage[] => [
+        new HumanMessage('Q0'),
+        new AIMessage('A0'),
+        new HumanMessage('Q1'),
+        ...loop(1, 12),
+        new AIMessage('A1'),
+        new HumanMessage('Q2'),
+      ];
+      const current = (): BaseMessage[] => [
+        ...previous(),
+        ...loop(2, 12),
+        new AIMessage('A2'),
+        new HumanMessage('Q3'),
+      ];
+
+      it.each([
+        ['Nova', 'us.amazon.nova-lite-v1:0', 'Stable instructions'],
+        [
+          'Claude without instructions',
+          'anthropic.claude-sonnet-4-5-20250929-v1:0',
+          undefined,
+        ],
+      ])(
+        'marks the point the previous %s request cached, so it reads that prefix back exactly',
+        async (_label, model, instructions) => {
+          const before = await build(
+            model,
+            instructions
+          ).systemRunnable!.invoke(previous());
+          const after = await build(model, instructions).systemRunnable!.invoke(
+            current()
+          );
+          /** The newest history point of the previous request, before its moved tail. */
+          const history = marks(before)
+            .filter((index) => index < before.length - 2)
+            .pop()!;
+
+          expect(before[history].getType()).toBe('ai');
+          expect(marks(after)).toContain(history);
+          expect(prefix(after, history)).toEqual(prefix(before, history));
+          /** The newer point writes the history for the next turn; the last one the question. */
+          expect(marks(after)).toContain(after.length - 1);
+          expect(after[after.length - 2].content).toBe('Per-turn context');
+        }
+      );
+
+      it('keeps one history point on the second turn, with nothing cached before it', async () => {
+        const result = await build(
+          'us.amazon.nova-lite-v1:0',
+          'Stable instructions'
+        ).systemRunnable!.invoke([
+          new HumanMessage('Q0'),
+          new AIMessage('A0'),
+          new HumanMessage('Q1'),
+        ]);
+
+        expect(marks(result)).toEqual([0, 2, 4]);
       });
     });
 
@@ -655,11 +759,23 @@ describe('AgentContext', () => {
           ]);
 
           expect(result[0].content).toEqual([
-            { type: 'text', text: 'Stable instructions', cache_control: breakpoint },
-            { type: 'text', text: 'Conversation context', cache_control: breakpoint },
+            {
+              type: 'text',
+              text: 'Stable instructions',
+              cache_control: breakpoint,
+            },
+            {
+              type: 'text',
+              text: 'Conversation context',
+              cache_control: breakpoint,
+            },
           ]);
-          expect(result.slice(1).map((m) => m.content)).toContain('Per-turn context');
-          expect(JSON.stringify(result).match(/"cache_control"/g)!.length).toBeLessThanOrEqual(3);
+          expect(result.slice(1).map((m) => m.content)).toContain(
+            'Per-turn context'
+          );
+          expect(
+            JSON.stringify(result).match(/"cache_control"/g)!.length
+          ).toBeLessThanOrEqual(3);
         }
       );
 
@@ -680,7 +796,9 @@ describe('AgentContext', () => {
             JSON.stringify(messages).match(/"cache_control"/g)?.length ?? 0;
 
           /** The moved tail puts one marker before it and one on the last message. */
-          const history = await build('Per-turn context').systemRunnable!.invoke([
+          const history = await build(
+            'Per-turn context'
+          ).systemRunnable!.invoke([
             new HumanMessage('Q1'),
             new AIMessage('A1'),
             new HumanMessage('Q2'),
@@ -710,7 +828,9 @@ describe('AgentContext', () => {
         const count = (messages: BaseMessage[]): number =>
           JSON.stringify(messages).match(/"cachePoint"/g)?.length ?? 0;
 
-        const short = await ctx.systemRunnable!.invoke([new HumanMessage('Q1')]);
+        const short = await ctx.systemRunnable!.invoke([
+          new HumanMessage('Q1'),
+        ]);
         const long = await ctx.systemRunnable!.invoke([
           new HumanMessage('Q1'),
           new AIMessage('A1'),
@@ -766,7 +886,8 @@ describe('AgentContext', () => {
         restored.setInitialSummary('Checkpoint', 13);
         const messages = (): BaseMessage[] => [new HumanMessage('Next')];
 
-        const fromCompaction = await compacted.systemRunnable!.invoke(messages());
+        const fromCompaction =
+          await compacted.systemRunnable!.invoke(messages());
         const fromRestore = await restored.systemRunnable!.invoke(messages());
 
         expect(fromCompaction[1].content).toBe(
@@ -804,9 +925,15 @@ describe('AgentContext', () => {
       expect(first[0].getType()).not.toBe('system');
       expect(first.map((message) => message.content)).toEqual([
         'Q1',
-        [{ type: 'text', text: 'A1' }, { cachePoint: { type: 'default', ttl: '1h' } }],
+        [
+          { type: 'text', text: 'A1' },
+          { cachePoint: { type: 'default', ttl: '1h' } },
+        ],
         'Tail one',
-        [{ type: 'text', text: 'Q2' }, { cachePoint: { type: 'default', ttl: '1h' } }],
+        [
+          { type: 'text', text: 'Q2' },
+          { cachePoint: { type: 'default', ttl: '1h' } },
+        ],
       ]);
       expect(JSON.stringify(second.slice(0, 2))).toBe(
         JSON.stringify(first.slice(0, 2))
@@ -1530,6 +1657,133 @@ describe('AgentContext', () => {
 
       const secondRunnable = ctx.systemRunnable;
       expect(secondRunnable).toBe(firstRunnable);
+    });
+  });
+
+  describe('addToolDefinitions', () => {
+    const definition = (name: string): t.LCTool => ({
+      name,
+      description: `Runs ${name}.`,
+    });
+    const boundNames = (ctx: AgentContext): string[] =>
+      (ctx.getToolsForBinding() as t.GenericTool[]).map(({ name }) => name);
+
+    it('counts an added tool in the budget of the next call', async () => {
+      const ctx = createBasicContext({
+        agentConfig: { toolDefinitions: [definition('configured')] },
+        tokenCounter: () => 10,
+      });
+      await ctx.tokenCalculationPromise;
+      const before = ctx.toolSchemaTokens;
+
+      ctx.addToolDefinitions([definition('extra')]);
+      await ctx.tokenCalculationPromise;
+
+      expect(ctx.toolSchemaTokens).toBe(before * 2);
+      expect(Object.keys(ctx.toolTokenCounts ?? {})).toEqual([
+        'configured',
+        'extra',
+      ]);
+    });
+
+    it('leaves the host registry alone and returns to it on reset', () => {
+      const toolRegistry: t.LCToolRegistry = new Map([
+        ['configured', definition('configured')],
+      ]);
+      const toolDefinitions = [definition('configured')];
+      const ctx = createBasicContext({
+        agentConfig: { toolDefinitions, toolRegistry },
+      });
+      ctx.addToolDefinitions([definition('first')]);
+      ctx.addToolDefinitions([definition('second')]);
+
+      expect([...ctx.toolRegistry!.keys()]).toEqual([
+        'configured',
+        'first',
+        'second',
+      ]);
+      expect([...toolRegistry.keys()]).toEqual(['configured']);
+      expect(toolDefinitions).toHaveLength(1);
+
+      ctx.reset();
+      expect(ctx.toolRegistry).toBe(toolRegistry);
+      expect(ctx.getToolAdditions().size).toBe(0);
+      expect(boundNames(ctx)).toEqual(['configured']);
+    });
+
+    it('accepts a tool the host registered before returning it', () => {
+      const toolRegistry: t.LCToolRegistry = new Map();
+      const ctx = createBasicContext({
+        agentConfig: {
+          toolDefinitions: [definition('configured')],
+          toolRegistry,
+        },
+      });
+      ctx.addToolDefinitions([definition('first')]);
+      toolRegistry.set('extra', {
+        ...definition('extra'),
+        defer_loading: true,
+      });
+      ctx.addToolDefinitions([definition('extra')]);
+
+      expect(boundNames(ctx)).toEqual(['configured', 'first']);
+      ctx.markToolsAsDiscovered(['extra']);
+      expect(boundNames(ctx)).toEqual(['configured', 'first', 'extra']);
+    });
+
+    it('skips names taken by in-process tools', () => {
+      const ctx = createBasicContext({
+        agentConfig: {
+          toolDefinitions: [definition('configured')],
+          tools: [createMockTool('instance')],
+        },
+        toolExecution: { engine: 'local' },
+      });
+      ctx.graphTools = [createMockTool('lc_transfer_to_peer')];
+      ctx.addToolDefinitions(
+        ['instance', 'lc_transfer_to_peer', 'read_file', 'extra'].map(
+          definition
+        )
+      );
+
+      expect([...ctx.getToolAdditions().keys()]).toEqual(['extra']);
+    });
+
+    it.each<[string, unknown]>([
+      ['OpenAI', { type: 'function', function: { name: 'taken' } }],
+      ['Bedrock', { toolSpec: { name: 'taken' } }],
+      [
+        'Google',
+        { functionDeclarations: [{ name: 'other' }, { name: 'taken' }] },
+      ],
+    ])('skips names taken by a tool in the %s shape', (_shape, tool) => {
+      const ctx = createBasicContext({
+        agentConfig: {
+          toolDefinitions: [definition('configured')],
+          tools: [tool] as t.GraphTools,
+        },
+      });
+      ctx.addToolDefinitions(['taken', 'extra'].map(definition));
+
+      expect([...ctx.getToolAdditions().keys()]).toEqual(['extra']);
+    });
+
+    it('does nothing for an agent that is not event-driven', () => {
+      const ctx = createBasicContext({
+        agentConfig: { tools: [createMockTool('instance')] },
+      });
+      ctx.addToolDefinitions([definition('extra')]);
+
+      expect(ctx.toolDefinitions).toBeUndefined();
+      expect(boundNames(ctx)).toEqual(['instance']);
+    });
+
+    it('returns the same list when nothing was added', () => {
+      const ctx = createBasicContext({
+        agentConfig: { toolDefinitions: [definition('configured')] },
+      });
+      const tools = ctx.getToolsForBinding();
+      expect(ctx.orderToolAdditionsLast(tools)).toBe(tools);
     });
   });
 
@@ -3881,6 +4135,87 @@ describe('AgentContext', () => {
       ctx.projectContextUsage([new HumanMessage('hi') as unknown as AIMessage]);
 
       expect(ctx.systemMessageTokens).toBeGreaterThan(systemBefore);
+    });
+  });
+
+  describe('toolDispatch', () => {
+    const boundNames = (ctx: AgentContext): string[] =>
+      (ctx.getToolsForBinding() ?? []).map((tool) =>
+        'name' in tool ? String(tool.name) : ''
+      );
+    const toolDefinitions: t.LCTool[] = [
+      { name: 'bound_tool' },
+      { name: 'late_tool', defer_loading: true },
+    ];
+
+    it('binds call_tool after the other tools and leaves deferred tools unbound', () => {
+      const ctx = createBasicContext({
+        agentConfig: { toolDefinitions, toolDispatch: true },
+      });
+      expect(boundNames(ctx)).toEqual(['bound_tool', 'call_tool']);
+    });
+
+    it('keeps a discovered deferred tool unbound with the dispatcher, bound without it', () => {
+      const bound = (toolDispatch: boolean): string[] => {
+        const ctx = createBasicContext({
+          agentConfig: {
+            toolDefinitions,
+            toolDispatch: toolDispatch || undefined,
+          },
+        });
+        ctx.markToolsAsDiscovered(['late_tool']);
+        return boundNames(ctx);
+      };
+      expect(bound(true)).toEqual(['bound_tool', 'call_tool']);
+      expect(bound(false)).toEqual(['bound_tool', 'late_tool']);
+    });
+
+    it('binds no dispatcher unless the host opts in', () => {
+      const ctx = createBasicContext({ agentConfig: { toolDefinitions } });
+      expect(boundNames(ctx)).toEqual(['bound_tool']);
+    });
+
+    it('counts the dispatcher schema with the other tool schemas', async () => {
+      const tokenCounter = (message: { content: unknown }): number =>
+        String(message.content).includes('call_tool') ? 100 : 1;
+      const toolTokens = async (toolDispatch?: boolean): Promise<number> => {
+        const ctx = createBasicContext({
+          agentConfig: { toolDefinitions, toolDispatch },
+        });
+        await ctx.calculateInstructionTokens(
+          tokenCounter as unknown as t.TokenCounter
+        );
+        return ctx.toolSchemaTokens;
+      };
+
+      expect(
+        (await toolTokens(true)) - (await toolTokens())
+      ).toBeGreaterThanOrEqual(100);
+    });
+
+    it('skips tool additions named call_tool and orders additions after call_tool', () => {
+      const ctx = createBasicContext({
+        agentConfig: { toolDefinitions, toolDispatch: true },
+      });
+      ctx.addToolDefinitions([{ name: 'call_tool' }, { name: 'extra_tool' }]);
+
+      expect([...ctx.getToolAdditions().keys()]).toEqual(['extra_tool']);
+      const ordered =
+        ctx.orderToolAdditionsLast(ctx.getToolsForBinding()) ?? [];
+      expect(
+        ordered.map((tool) => ('name' in tool ? String(tool.name) : ''))
+      ).toEqual(['bound_tool', 'call_tool', 'extra_tool']);
+    });
+
+    it('rejects a configured tool named call_tool when toolDispatch is enabled', () => {
+      expect(() =>
+        createBasicContext({
+          agentConfig: {
+            toolDefinitions: [{ name: 'call_tool' }],
+            toolDispatch: true,
+          },
+        })
+      ).toThrow(/call_tool.*reserved/);
     });
   });
 });

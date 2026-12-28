@@ -3,14 +3,32 @@ import type * as or from '@/llm/openrouter';
 import type * as t from '@/types';
 import { Providers } from '@/common';
 
+/**
+ * The model behind every test that really calls OpenAI. When it is retired,
+ * this is the only line to change.
+ */
+export const OPENAI_LIVE_TEST_MODEL = 'gpt-5.6-luna';
+
 export const llmConfigs: Record<string, t.BuiltInLLMConfig | undefined> = {
   [Providers.OPENAI]: {
     provider: Providers.OPENAI,
-    model: 'gpt-4.1',
+    model: OPENAI_LIVE_TEST_MODEL,
     // temperature: 0.7,
     streaming: true,
     streamUsage: true,
+    useResponsesApi: true,
     // disableStreaming: true,
+  },
+  /**
+   * Chat Completions. Current models reason by default and take function tools
+   * on this API only when the effort is `none`.
+   */
+  openAIChatCompletions: {
+    provider: Providers.OPENAI,
+    model: OPENAI_LIVE_TEST_MODEL,
+    streaming: true,
+    streamUsage: true,
+    reasoning: { effort: 'none' },
   },
   anthropicLITELLM: {
     provider: Providers.OPENAI,
@@ -171,7 +189,7 @@ export const llmConfigs: Record<string, t.BuiltInLLMConfig | undefined> = {
     // model: 'us.anthropic.claude-3-5-sonnet-20241022-v2:0',
     // model: 'us.amazon.nova-pro-v1:0',
     // model: 'us.anthropic.claude-sonnet-4-20250514-v1:0',
-    model: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+    model: 'us.anthropic.claude-haiku-5-5',
     // additionalModelRequestFields: { thinking: { type: 'enabled', budget_tokens: 2000 } },
     region: process.env.BEDROCK_AWS_REGION,
     credentials: {

@@ -9,6 +9,8 @@ import type {
   EventHandler,
   AggregatedHookResult,
   HookOutput,
+  HookEvent,
+  HookPhase,
 } from '@/index';
 import type {
   RemoteSdkFactoryInput,
@@ -102,6 +104,7 @@ const startSchema = z.object({
   }),
   handlers: z.array(z.nativeEnum(GraphEvents)).max(128),
   hooks: z.array(z.enum(HOOK_EVENTS)),
+  finalHooks: z.array(z.enum(HOOK_EVENTS)).optional(),
   checkpoint: z.boolean(),
   streamLimits: z
     .object({
@@ -342,6 +345,7 @@ export function createRemoteSdkServer(options: RemoteSdkServerOptions): {
                 hostModel: 1,
                 builderModel: 1,
                 modelAdmission: 1,
+                finalHooks: 1,
                 ...(supportsModelInvocationContext && {
                   modelAdmissionWithProviderText: 1,
                 }),
@@ -393,11 +397,14 @@ export function createRemoteSdkServer(options: RemoteSdkServerOptions): {
               };
             }
             let hooks: HookRegistry | undefined;
-            if (request.hooks.length) {
-              hooks = new HookRegistry();
-              for (const event of request.hooks)
-                hooks.register(event, {
+            const finalHooks = request.finalHooks ?? [];
+            if (request.hooks.length || finalHooks.length) {
+              const registry = new HookRegistry();
+              hooks = registry;
+              const forward = (event: HookEvent, phase: HookPhase): void => {
+                registry.register(event, {
                   internal: true,
+                  final: phase === 'final',
                   timeout: limits.rpcTimeoutMs,
                   hooks: [
                     async (input, hookSignal): Promise<HookOutput> => {
@@ -423,6 +430,7 @@ export function createRemoteSdkServer(options: RemoteSdkServerOptions): {
                         } = (await peer.call('hook', {
                           input,
                           matchQuery,
+                          phase,
                         })) as AggregatedHookResult;
                         if (errors.length || hasHookFailures)
                           throw new Error('Host hook failed');
@@ -440,6 +448,9 @@ export function createRemoteSdkServer(options: RemoteSdkServerOptions): {
                     },
                   ],
                 });
+              };
+              for (const event of request.hooks) forward(event, 'ordinary');
+              for (const event of finalHooks) forward(event, 'final');
             }
             const hostFiles = request.files
               ? workerFiles.bind(identity, request.files)

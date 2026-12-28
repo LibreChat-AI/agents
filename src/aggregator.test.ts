@@ -132,16 +132,29 @@ describe('ContentAggregator provider reasoning replay', () => {
     ]);
 
     expect(part.provider_replay?.anthropic?.blocks).toEqual([
-      { type: ContentTypes.THINKING, thinking: 'first second', signature: 'sig-abc' },
+      {
+        type: ContentTypes.THINKING,
+        thinking: 'first second',
+        signature: 'sig-abc',
+      },
       { type: 'redacted_thinking', data: 'opaque' },
     ]);
   });
 
   it('merges streamed Bedrock reasoning text and signature into one block', () => {
     const part = aggregate([
-      bedrock({ type: ContentTypes.REASONING_CONTENT, reasoningText: { text: 'first ' } }),
-      bedrock({ type: ContentTypes.REASONING_CONTENT, reasoningText: { text: 'second' } }),
-      bedrock({ type: ContentTypes.REASONING_CONTENT, reasoningText: { signature: 'sig-abc' } }),
+      bedrock({
+        type: ContentTypes.REASONING_CONTENT,
+        reasoningText: { text: 'first ' },
+      }),
+      bedrock({
+        type: ContentTypes.REASONING_CONTENT,
+        reasoningText: { text: 'second' },
+      }),
+      bedrock({
+        type: ContentTypes.REASONING_CONTENT,
+        reasoningText: { signature: 'sig-abc' },
+      }),
     ]);
 
     expect(part.provider_replay?.bedrock?.blocks).toEqual([
@@ -160,7 +173,10 @@ describe('ContentAggregator provider reasoning replay', () => {
     );
     const bedrockPart = aggregate(
       ['sig-first', 'sig-second'].map((signature) =>
-        bedrock({ type: ContentTypes.REASONING_CONTENT, reasoningText: { signature } })
+        bedrock({
+          type: ContentTypes.REASONING_CONTENT,
+          reasoningText: { signature },
+        })
       )
     );
 
@@ -189,7 +205,8 @@ describe('ContentAggregator provider reasoning replay', () => {
       reasoningText: { text: 'first ' },
     });
     delta(first);
-    const snapshot = (contentParts[0] as t.ReasoningContentText).provider_replay;
+    const snapshot = (contentParts[0] as t.ReasoningContentText)
+      .provider_replay;
     delta(
       bedrock({
         type: ContentTypes.REASONING_CONTENT,
@@ -198,11 +215,15 @@ describe('ContentAggregator provider reasoning replay', () => {
     );
 
     expect(snapshot?.bedrock?.blocks).toEqual([
-      { type: ContentTypes.REASONING_CONTENT, reasoningText: { text: 'first ' } },
+      {
+        type: ContentTypes.REASONING_CONTENT,
+        reasoningText: { text: 'first ' },
+      },
     ]);
     expect(first.bedrock.blocks[0].reasoningText).toEqual({ text: 'first ' });
     expect(
-      (contentParts[0] as t.ReasoningContentText).provider_replay?.bedrock?.blocks
+      (contentParts[0] as t.ReasoningContentText).provider_replay?.bedrock
+        ?.blocks
     ).toEqual([
       {
         type: ContentTypes.REASONING_CONTENT,
@@ -1490,6 +1511,52 @@ describe('ContentAggregator citation deltas', () => {
       text: 'Answer.',
       tool_call_ids: ['call_1'],
       citations: [citation('https://a.example', 'quoted a')],
+    });
+  });
+});
+
+describe('ContentAggregator dispatched tool calls', () => {
+  it('keeps the dispatched target on the completed dispatcher call', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    contentParts.push({
+      type: ContentTypes.TOOL_CALL,
+      tool_call: {
+        id: 'call_late',
+        name: 'call_tool',
+        args: '{"name":"late_tool","arguments":"{}"}',
+      },
+    });
+
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_COMPLETED,
+      data: {
+        result: {
+          id: '',
+          index: 0,
+          type: 'tool_call',
+          tool_call: {
+            id: 'call_late',
+            name: 'call_tool',
+            args: '{"name":"late_tool","arguments":"{}"}',
+            output: 'found',
+            progress: 1,
+            dispatched: { name: 'late_tool', args: '{}' },
+          } as t.ProcessedToolCall,
+        },
+      } as { result: t.ToolEndEvent },
+    });
+
+    expect(contentParts[0]).toEqual({
+      type: ContentTypes.TOOL_CALL,
+      tool_call: {
+        id: 'call_late',
+        name: 'call_tool',
+        args: '{"name":"late_tool","arguments":"{}"}',
+        type: 'tool_call',
+        output: 'found',
+        progress: 1,
+        dispatched: { name: 'late_tool', args: '{}' },
+      },
     });
   });
 });

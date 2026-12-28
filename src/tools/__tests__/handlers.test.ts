@@ -29,6 +29,7 @@ type MockGraph = {
   dispatchRunStepDelta: jest.Mock;
   registerPendingToolCall: jest.Mock;
   toolCallStepIds: Map<string, string>;
+  hasToolCallStep: (toolCallId: string) => boolean;
   messageStepHasToolCalls: Map<string, boolean>;
   messageIdsByStepKey: Map<string, string>;
   prelimMessageIdsByStepKey: Map<string, string>;
@@ -43,6 +44,7 @@ type MockGraph = {
 
 function createMockGraph(overrides?: Partial<MockGraph>): MockGraph {
   let stepCounter = 0;
+  const toolCallStepIds = new Map<string, string>();
   return {
     getStepKey: jest.fn<() => string>().mockReturnValue('step-key'),
     getStepIdByKey: jest.fn<() => string>().mockReturnValue('prev-step-id'),
@@ -56,7 +58,8 @@ function createMockGraph(overrides?: Partial<MockGraph>): MockGraph {
       .fn<() => Promise<void>>()
       .mockResolvedValue(undefined),
     registerPendingToolCall: jest.fn<() => void>(),
-    toolCallStepIds: new Map(),
+    toolCallStepIds,
+    hasToolCallStep: (toolCallId) => toolCallStepIds.has(toolCallId),
     messageStepHasToolCalls: new Map(),
     messageIdsByStepKey: new Map(),
     prelimMessageIdsByStepKey: new Map(),

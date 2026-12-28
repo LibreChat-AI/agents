@@ -22,7 +22,7 @@
  */
 
 import { ChatBedrockConverse } from '@langchain/aws';
-import { AIMessageChunk } from '@langchain/core/messages';
+import { AIMessageChunk, HumanMessage } from '@langchain/core/messages';
 import { ChatGenerationChunk, ChatResult } from '@langchain/core/outputs';
 import {
   ConverseCommand,
@@ -45,14 +45,19 @@ import {
   handleConverseStreamMetadata,
 } from './utils';
 import {
+  applyCachePointsToConversePayload,
+  toolCachePointYields,
+  stripUnsupportedConversePrefill,
+} from './cachePoints';
+import {
   resolveBedrockPromptCacheTtl,
   supportsBedrockToolCache,
   type PromptCacheTtl,
 } from '@/messages/cache';
 import {
-  applyCachePointsToConversePayload,
-  stripUnsupportedConversePrefill,
-} from './cachePoints';
+  bindsThinkingByDefault,
+  modelDisallowsAssistantPrefill,
+} from '@/llm/anthropic/utils/versions';
 import {
   smoothStream,
   resolveStreamDelay,
@@ -62,12 +67,11 @@ import {
   isBedrockOpenAIModel,
   replaysBedrockReasoning,
 } from './utils/message_inputs';
-import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/message_inputs';
-import { linkStreamLimitCanonical } from '@/llm/streamLimits';
 import { isReasoningRejection, stripReplayedReasoning } from './reasoningRetry';
-import { Providers } from '@/common';
+import { linkStreamLimitCanonical } from '@/llm/streamLimits';
 import { neutralizeHarmonyToolConfig } from './utils/harmony';
 import { insertBedrockToolCachePoint } from './toolCache';
+import { Providers } from '@/common';
 
 /**
  * A `200 OK` ConverseStream whose event stream closes before a single event: no
@@ -87,6 +91,24 @@ export type ServiceTierType = 'priority' | 'default' | 'flex' | 'reserved';
 
 export type CustomGuardrailConfiguration = GuardrailConfiguration &
   Pick<GuardrailStreamConfiguration, 'streamProcessingMode'>;
+
+const OMITTED_HISTORY_TURN = '[Earlier messages omitted]';
+
+/**
+ * Converse refuses a conversation that opens on an assistant turn, which history trimmed to fit
+ * the context can. A short user turn goes in front so the assistant's content is still sent.
+ */
+function openOnUserTurn(messages: BaseMessage[]): BaseMessage[] {
+  const first = messages.findIndex((message) => message.getType() !== 'system');
+  if (messages[first]?.getType() !== 'ai') {
+    return messages;
+  }
+  return [
+    ...messages.slice(0, first),
+    new HumanMessage(OMITTED_HISTORY_TURN),
+    ...messages.slice(first),
+  ];
+}
 
 type BedrockEmittedChunk = {
   chunk: ChatGenerationChunk;
@@ -138,8 +160,8 @@ export interface CustomChatBedrockConverseInput
 
   /**
    * Retry a request once without signed reasoning blocks when Bedrock rejects
-   * them as not matching the conversation. Set by the SDK for agents that
-   * replay provider reasoning; Bedrock has no way to drop such blocks itself.
+   * them as not matching the conversation. On by default for Claude models
+   * that check this; set by the SDK for agents that replay provider reasoning.
    */
   retryWithoutReasoningOnRejection?: boolean;
 
@@ -178,9 +200,13 @@ export interface CustomChatBedrockConverseInput
 /**
  * Extended call options with serviceTier override support.
  */
+/** Marks a call whose tools' cache point gives way (`toolCachePointYields`). */
+const WITHHOLD_TOOL_CACHE_POINT = Symbol('withholdToolCachePoint');
+
 export interface CustomChatBedrockConverseCallOptions {
   serviceTier?: ServiceTierType;
   guardrailConfig?: CustomGuardrailConfiguration;
+  [WITHHOLD_TOOL_CACHE_POINT]?: true;
 }
 
 export class CustomChatBedrockConverse extends ChatBedrockConverse {
@@ -225,7 +251,8 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
     this.applicationInferenceProfile = fields?.applicationInferenceProfile;
     this.serviceTier = fields?.serviceTier;
     this.retryWithoutReasoningOnRejection =
-      fields?.retryWithoutReasoningOnRejection;
+      fields?.retryWithoutReasoningOnRejection ??
+      (bindsThinkingByDefault(this.model) || undefined);
     // `super(fields)` initializes `this.model` to LangChain's default Claude
     // model when `fields.model` is omitted, so fall back to it rather than ''
     // (which would treat the default Claude model as tool-cache-unsupported).
@@ -259,7 +286,7 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
     const baseToolConfig = isBedrockOpenAIModel(this.model)
       ? neutralizeHarmonyToolConfig(baseParams.toolConfig)
       : baseParams.toolConfig;
-    const toolConfig =
+    const cachedToolConfig =
       this.promptCache === true && supportsBedrockToolCache(this.cacheModelId)
         ? insertBedrockToolCachePoint(
           baseToolConfig,
@@ -267,6 +294,16 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
           resolveBedrockPromptCacheTtl(this.promptCacheTtl, this.cacheModelId)
         )
         : baseToolConfig;
+    /** Inserted first all the same: the insert also strips the tools' cache markers. */
+    const toolConfig =
+      options?.[WITHHOLD_TOOL_CACHE_POINT] === true && cachedToolConfig?.tools
+        ? {
+          ...cachedToolConfig,
+          tools: cachedToolConfig.tools.filter(
+            (tool) => !('cachePoint' in tool && tool.cachePoint != null)
+          ),
+        }
+        : cachedToolConfig;
 
     /** Service tier from options or fall back to class-level setting */
     const serviceTierType = options?.serviceTier ?? this.serviceTier;
@@ -283,10 +320,13 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
    * Uses the same model-swapping pattern as streaming for consistency.
    */
   override async _generateNonStreaming(
-    messages: BaseMessage[],
-    options: this['ParsedCallOptions'] & CustomChatBedrockConverseCallOptions,
+    history: BaseMessage[],
+    callOptions: this['ParsedCallOptions'] &
+      CustomChatBedrockConverseCallOptions,
     runManager?: CallbackManagerForLLMRun
   ): Promise<ChatResult> {
+    const messages = openOnUserTurn(history);
+    const options = this.fitToolCachePoint(messages, callOptions);
     if (
       !replaysBedrockReasoning(this.model) ||
       modelDisallowsAssistantPrefill(this.model)
@@ -383,14 +423,43 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
    * from text and reasoning deltas, making it impossible to merge correctly.
    */
   override _streamResponseChunks(
-    messages: BaseMessage[],
-    options: this['ParsedCallOptions'] & CustomChatBedrockConverseCallOptions,
+    history: BaseMessage[],
+    callOptions: this['ParsedCallOptions'] &
+      CustomChatBedrockConverseCallOptions,
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
+    const messages = openOnUserTurn(history);
+    const options = this.fitToolCachePoint(messages, callOptions);
     // Without the retry the stream is returned as is: an extra generator layer shifts the smoother's pacing
     return this.retryWithoutReasoningOnRejection === true
       ? this.streamWithReasoningRetry(messages, options, runManager)
       : this.streamConverse(messages, options, runManager);
+  }
+
+  /**
+   * The call's options, marked when its tools' cache point gives way to the system one so the
+   * request keeps Bedrock's four. Counts only when a tools point would be sent. A yielding request
+   * already holds four, so `cache_control` is dropped too: it would add the tools point back, or
+   * one on an unmarked last message.
+   */
+  private fitToolCachePoint<T extends CustomChatBedrockConverseCallOptions>(
+    messages: BaseMessage[],
+    options: T
+  ): T {
+    const tools = (options as { tools?: unknown[] }).tools;
+    if (
+      this.promptCache !== true ||
+      tools == null ||
+      tools.length === 0 ||
+      !supportsBedrockToolCache(this.cacheModelId) ||
+      !toolCachePointYields(messages)
+    ) {
+      return options;
+    }
+    const { cache_control: _cacheControl, ...rest } = options as T & {
+      cache_control?: unknown;
+    };
+    return { ...rest, [WITHHOLD_TOOL_CACHE_POINT]: true } as T;
   }
 
   private async *streamWithReasoningRetry(

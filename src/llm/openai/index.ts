@@ -39,6 +39,7 @@ import type * as t from '@langchain/openai';
 import type { SmoothItem, SmoothPiece } from '@/llm/stream/smoother';
 import type { ResponsesReplayPosition } from '@/messages/core';
 import type { SeenScalarMetadata } from './streamMetadata';
+import type { ManagedRequestOptions } from '@/types/llm';
 import type { HeaderValue, HeadersLike } from './types';
 import type { PromptCacheTtl } from '@/messages/cache';
 import {
@@ -58,24 +59,30 @@ import {
   OPENAI_CHAT_SEQUENTIAL_STREAMED_TOOL_CALL_ADAPTER,
 } from '@/tools/streamedToolCallSeals';
 import {
+  getResponsesReplayOrigin,
+  createResponsesOutputGate,
+  OPENAI_RESPONSES_ORIGIN_KEY,
+} from '@/messages/responsesToolRounds';
+import {
+  splitTypedDeltaContent,
+  acceptTypedJsonContent,
+  flattenTypedMessageContent,
+} from './typedContent';
+import {
   hasReasoningKwargs,
   hasToolCallChunks,
   getReasoningKwargsText,
 } from '@/llm/stream/chunkAdapters';
 import {
-  splitTypedDeltaContent,
-  flattenTypedMessageContent,
-} from './typedContent';
-import {
-  getResponsesReplayOrigin,
-  createResponsesOutputGate,
-  OPENAI_RESPONSES_ORIGIN_KEY,
-} from '@/messages/responsesToolRounds';
+  projectStableInstructions,
+  supportsStableBreakpoint,
+} from '@/messages/stableInstructions';
 import { registerProviderTextChunkConstructor } from '@/llm/providerTextChunk';
 import { createResponsesToolArgumentConverter } from './responseToolArguments';
 import { isReasoningModel, _convertMessagesToOpenAIParams } from './utils';
 import { smoothStream, resolveStreamDelay } from '@/llm/stream/smoother';
 import { INTENT_ARG, isIntentLabelProperty } from '@/tools/intentArg';
+import { responsesSummaryText } from '@/messages/reasoningTypes';
 import { dropRepeatedScalarMetadata } from './streamMetadata';
 
 // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
@@ -130,24 +137,21 @@ type OpenAICompletionParam =
 type OpenAIClientConfig = NonNullable<
   ConstructorParameters<typeof OpenAIClient>[0]
 >;
-type LibreChatOpenAIFields = t.ChatOpenAIFields & {
-  _lc_stream_delay?: number;
-  firstPartyEndpoint?: boolean;
-  includeReasoningContent?: boolean;
-  includeReasoningDetails?: boolean;
-  convertReasoningDetailsToContent?: boolean;
-  preserveToolCacheControl?: boolean;
-  responsesPromptCache?: boolean;
-  responsesPromptCacheTtl?: PromptCacheTtl;
-  promptCacheExplicit?: boolean;
-  safety_identifier?: string;
-};
-type LibreChatAzureOpenAIFields = t.AzureOpenAIInput & {
-  _lc_stream_delay?: number;
-  firstPartyEndpoint?: boolean;
-  promptCacheExplicit?: boolean;
-  safety_identifier?: string;
-};
+type LibreChatOpenAIFields = t.ChatOpenAIFields &
+  ManagedRequestOptions & {
+    _lc_stream_delay?: number;
+    includeReasoningContent?: boolean;
+    includeReasoningDetails?: boolean;
+    convertReasoningDetailsToContent?: boolean;
+    preserveToolCacheControl?: boolean;
+    responsesPromptCache?: boolean;
+    responsesPromptCacheTtl?: PromptCacheTtl;
+  };
+type LibreChatAzureOpenAIFields = t.AzureOpenAIInput &
+  ManagedRequestOptions &
+  Partial<Pick<t.ChatOpenAIFields, 'model' | 'completions' | 'responses'>> & {
+    _lc_stream_delay?: number;
+  };
 type ReasoningCallOptions = {
   reasoning?: OpenAIClient.Reasoning;
   reasoningEffort?: OpenAIClient.Reasoning['effort'];
@@ -231,6 +235,7 @@ function stripResponsesToolCacheControl<T>(tools: T): T {
 }
 
 type ResponsesReplayTarget = {
+  stableBreakpoint?: boolean;
   replayOrigin: string;
   zdrEnabled?: boolean;
 };
@@ -239,6 +244,9 @@ function projectOpenAIResponsesProviderMessages(
   messages: BaseMessage[],
   target: ResponsesReplayTarget
 ): BaseMessage[] {
+  if (target.stableBreakpoint === true) {
+    messages = projectStableInstructions(messages);
+  }
   return projectOpenAIResponsesToolMessageContent(
     stripAnthropicCacheControl(
       stripBedrockCacheControl(projectToolStreamContentForProvider(messages))
@@ -347,13 +355,66 @@ function applyManagedRequestParams<T extends object>(
   };
 }
 
-/** Deployment aliases must not determine the logical model's token parameter. */
+/** LangChain 1.5.8 drops scalar choices and only accepts nested function choices. */
+function preserveResponsesToolChoice(
+  params: ReturnType<OriginalChatOpenAIResponses['invocationParams']>,
+  choice: OriginalChatOpenAIResponses['ParsedCallOptions']['tool_choice']
+): ReturnType<OriginalChatOpenAIResponses['invocationParams']> {
+  if (params.tool_choice != null) return params;
+  if (choice === 'any') return { ...params, tool_choice: 'required' };
+  if (choice === 'none' || choice === 'auto' || choice === 'required') {
+    return { ...params, tool_choice: choice };
+  }
+  return params;
+}
+
+function normalizeResponsesToolChoice<
+  T extends { tool_choice?: object | string },
+>(options: T | undefined): T | undefined {
+  const choice = options?.tool_choice;
+  if (
+    options == null ||
+    choice == null ||
+    typeof choice !== 'object' ||
+    !('type' in choice) ||
+    choice.type !== 'function'
+  )
+    return options;
+  const nested = 'function' in choice ? choice.function : undefined;
+  const nestedName =
+    nested != null && typeof nested === 'object' && 'name' in nested
+      ? nested.name
+      : undefined;
+  const name =
+    'name' in choice && typeof choice.name === 'string'
+      ? choice.name
+      : nestedName;
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new Error(
+      'Invalid tool_choice: function name must be a non-empty string.'
+    );
+  }
+  return { ...options, tool_choice: { type: 'function', function: { name } } };
+}
+
+/**
+ * Deployment aliases must not determine the logical model's token parameter.
+ * For reasoning models, LangChain replaces a limit from `modelKwargs` with
+ * `maxTokens`, even when that is unset, so the limit is put back here.
+ */
 function preserveReasoningTokenLimit(
   params: ReturnType<OriginalChatOpenAICompletions['invocationParams']>,
   model: string,
-  maxTokens: number | undefined
+  maxTokens: number | undefined,
+  modelKwargs: OriginalChatOpenAICompletions['modelKwargs']
 ): ReturnType<OriginalChatOpenAICompletions['invocationParams']> {
-  if (!isReasoningModel(model) || isReasoningModel(params.model)) {
+  if (isReasoningModel(params.model)) {
+    const configured = modelKwargs?.max_completion_tokens;
+    return maxTokens == null && configured != null
+      ? { ...params, max_completion_tokens: configured }
+      : params;
+  }
+  if (!isReasoningModel(model)) {
     return params;
   }
   const normalized = {
@@ -588,9 +649,11 @@ export function addResponseCacheBreakpoints(
 }
 
 /**
- * GPT-6 Astra, matched on the model id rather than a `gpt-6` family cutoff.
+ * GPT-6, 6.2 and 6.3 Astra, matched on the model id rather than a `gpt-6`
+ * family cutoff.
  *
- * OpenAI documents these constraints for Astra specifically, and every gate
+ * OpenAI documents these constraints for each of these releases (6.3 by way of
+ * its migration guide, which keeps the 6.2 API settings), and every gate
  * keyed off this helper *removes* capability — it forces the Responses API,
  * drops sampling parameters, and lowers reasoning effort. A false positive
  * therefore silently degrades a sibling model that never needed it, so the
@@ -604,10 +667,11 @@ export function addResponseCacheBreakpoints(
  * `low` there would silently turn reasoning off into reasoning on, and forcing
  * the Responses API would change the endpoint shape a proxy may not serve. Bare
  * ids reach the first-party OpenAI and Azure surfaces these rules describe.
- * @see https://developers.openai.com/api/docs/models/gpt-6-astra
- * @see https://developers.openai.com/api/docs/guides/latest-model
+ * @see https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra
+ * @see https://developers.openai.com/api/docs/guides/latest-model/gpt-6.2-astra
+ * @see https://developers.openai.com/api/docs/guides/latest-model/gpt-6.3-astra
  */
-const GPT_6_ASTRA_PATTERN = /^gpt-6-astra(?:-|$)/i;
+const GPT_6_ASTRA_PATTERN = /^gpt-6(?:\.[23])?-astra(?:-|$)/i;
 
 /** @internal */
 export function isGpt6AstraModel(model?: string): boolean {
@@ -847,6 +911,7 @@ function isResponsesReplayOutputItem(item: unknown): boolean {
 }
 
 type ResponsesReasoningSlot = {
+  summary?: t.ChatOpenAIReasoningSummary['summary'];
   encrypted_content?: string;
   id?: string;
   status?: string;
@@ -1043,30 +1108,42 @@ function remapResponsesTextBlockIndex(
   chunk.message.lc_kwargs.content = content;
 }
 
+/**
+ * Added/summary events already stream id, type, and summary. Only merge
+ * terminal fields here so chunk concatenation does not duplicate summary.
+ * Takes precedence over LangChain's conversion, which leaves `status` out.
+ */
+function convertCompletedReasoning(
+  event: OpenAIClient.Responses.ResponseStreamEvent
+): ChatGenerationChunk | null {
+  if (
+    event.type !== 'response.output_item.done' ||
+    event.item.type !== 'reasoning'
+  ) {
+    return null;
+  }
+  return new ChatGenerationChunk({
+    text: '',
+    message: new AIMessageChunk({
+      content: [],
+      additional_kwargs: {
+        reasoning: {
+          status: event.item.status,
+          ...(typeof event.item.encrypted_content === 'string'
+            ? { encrypted_content: event.item.encrypted_content }
+            : {}),
+        },
+      },
+      response_metadata: { model_provider: 'openai' },
+    }),
+  });
+}
+
 function convertDroppedResponsesReplayOutput(
   event: OpenAIClient.Responses.ResponseStreamEvent
 ): ChatGenerationChunk | null {
   if (event.type !== 'response.output_item.done') {
     return null;
-  }
-  if (event.item.type === 'reasoning') {
-    // Added/summary events already stream id, type, and summary. Only merge
-    // terminal fields here so chunk concatenation does not duplicate summary.
-    return new ChatGenerationChunk({
-      text: '',
-      message: new AIMessageChunk({
-        content: [],
-        additional_kwargs: {
-          reasoning: {
-            status: event.item.status,
-            ...(typeof event.item.encrypted_content === 'string'
-              ? { encrypted_content: event.item.encrypted_content }
-              : {}),
-          },
-        },
-        response_metadata: { model_provider: 'openai' },
-      }),
-    });
   }
   if (!RESPONSES_REPLAY_OUTPUT_ITEM_TYPES.has(event.item.type)) {
     return null;
@@ -1242,6 +1319,8 @@ async function* convertLibreChatResponsesStream(
   const seenReplayPositions = new Set<string>();
   const responsesTextBlockIndices = new Map<string, number>();
   const convertResponseEvent = createResponsesToolArgumentConverter();
+  let previousItem: string | undefined;
+  let previousIndex: number | undefined;
   try {
     for await (const event of stream) {
       options.signal?.throwIfAborted();
@@ -1251,12 +1330,38 @@ async function* convertLibreChatResponsesStream(
       }
       ensureResponsesOutputAnnotations(event);
       const convertedChunk =
+        convertCompletedReasoning(event) ??
         convertResponseEvent(event) ??
         convertDroppedResponsesReplayOutput(event);
       if (convertedChunk == null) {
         continue;
       }
       const chunk = makeResponsesReplayAggregationSafe(convertedChunk);
+      const reasoning = getResponsesReasoningSlot(
+        chunk.message.additional_kwargs.reasoning
+      );
+      const item =
+        reasoning?.id ?? ('item_id' in event ? event.item_id : undefined);
+      if (item != null && reasoning?.summary != null) {
+        let text = '';
+        for (const part of reasoning.summary) {
+          if (typeof part.text !== 'string' || part.text === '') continue;
+          const newItem = previousItem != null && item !== previousItem;
+          const newIndex =
+            previousIndex != null &&
+            part.index != null &&
+            previousIndex !== part.index;
+          if (newItem || newIndex) text += '\n\n';
+          if (newItem || part.index != null) previousIndex = part.index;
+          previousItem = item;
+          text += part.text;
+        }
+        if (text !== '') {
+          Object.defineProperty(chunk.message, responsesSummaryText, {
+            value: text,
+          });
+        }
+      }
       remapResponsesTextBlockIndex(chunk, event, responsesTextBlockIndices);
       attachResponsesReplayPosition(chunk, event, seenReplayPositions);
       attachCacheWriteUsage(chunk.message);
@@ -1456,7 +1561,7 @@ async function completionWithFilteredOpenAIStream(
   if (request.stream !== true) {
     return flattenTypedMessageContent(
       (await completionWithRetry(
-        request,
+        acceptTypedJsonContent(request),
         requestOptions
       )) as OpenAIChatCompletion
     );
@@ -2056,7 +2161,8 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
           preserveReasoningTokenLimit(
             super.invocationParams(options, extra),
             this.model,
-            this.maxTokens
+            this.maxTokens,
+            this.modelKwargs
           ),
           {
             promptCacheExplicit: this.promptCacheExplicit,
@@ -2468,6 +2574,7 @@ class LibreChatOpenAICompletions extends OriginalChatOpenAICompletions {
 
 class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
   protected firstPartyEndpoint?: boolean;
+  readonly stableBreakpoint: boolean;
 
   get replayOrigin(): string {
     return getResponsesReplayOrigin(
@@ -2488,6 +2595,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
 
   constructor(fields?: LibreChatOpenAIFields) {
     super(fields);
+    this.stableBreakpoint = supportsStableBreakpoint(fields);
     this.promptCacheExplicit = fields?.promptCacheExplicit;
     this.firstPartyEndpoint = fields?.firstPartyEndpoint;
     this.responsesPromptCache = fields?.responsesPromptCache;
@@ -2514,7 +2622,10 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
         )
         : undefined;
     const baseParams = applyManagedRequestParams(
-      super.invocationParams(options),
+      preserveResponsesToolChoice(
+        super.invocationParams(normalizeResponsesToolChoice(options)),
+        options?.tool_choice
+      ),
       {
         promptCacheExplicit: this.promptCacheExplicit,
         safetyIdentifier: this.safetyIdentifier,
@@ -2594,7 +2705,10 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
     options: this['ParsedCallOptions'],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    const projectedMessages = projectOpenAIResponsesProviderMessages(messages, this);
+    const projectedMessages = projectOpenAIResponsesProviderMessages(
+      messages,
+      this
+    );
     const stream = await this.completionWithRetry(
       {
         ...this.invocationParams(options),
@@ -2664,7 +2778,8 @@ class LibreChatAzureOpenAICompletions extends OriginalAzureChatOpenAICompletions
           preserveReasoningTokenLimit(
             super.invocationParams(options, extra),
             this.model,
-            this.maxTokens
+            this.maxTokens,
+            this.modelKwargs
           ),
           {
             promptCacheExplicit: this.promptCacheExplicit,
@@ -2799,6 +2914,7 @@ class LibreChatAzureOpenAICompletions extends OriginalAzureChatOpenAICompletions
 
 class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
   protected firstPartyEndpoint?: boolean;
+  readonly stableBreakpoint: boolean;
 
   get replayOrigin(): string {
     return getResponsesReplayOrigin(
@@ -2824,6 +2940,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
 
   constructor(fields?: LibreChatAzureOpenAIFields) {
     super(fields);
+    this.stableBreakpoint = supportsStableBreakpoint(fields);
     this.promptCacheExplicit = fields?.promptCacheExplicit;
     this.firstPartyEndpoint = fields?.firstPartyEndpoint;
     this.safetyIdentifier = fields?.safety_identifier;
@@ -2832,10 +2949,16 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
   invocationParams(
     options?: this['ParsedCallOptions']
   ): ReturnType<OriginalAzureChatOpenAIResponses['invocationParams']> {
-    const params = applyManagedRequestParams(super.invocationParams(options), {
-      promptCacheExplicit: this.promptCacheExplicit,
-      safetyIdentifier: this.safetyIdentifier,
-    });
+    const params = applyManagedRequestParams(
+      preserveResponsesToolChoice(
+        super.invocationParams(normalizeResponsesToolChoice(options)),
+        options?.tool_choice
+      ),
+      {
+        promptCacheExplicit: this.promptCacheExplicit,
+        safetyIdentifier: this.safetyIdentifier,
+      }
+    );
     if (
       shouldIncludeEncryptedReasoning(this.model, params, this.astraRulesApply)
     ) {
@@ -2901,7 +3024,10 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
     options: this['ParsedCallOptions'],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    const projectedMessages = projectOpenAIResponsesProviderMessages(messages, this);
+    const projectedMessages = projectOpenAIResponsesProviderMessages(
+      messages,
+      this
+    );
     const stream = await this.completionWithRetry(
       {
         ...this.invocationParams(options),
@@ -3016,6 +3142,21 @@ function withLibreChatOpenAIFields(
   };
 }
 
+/**
+ * `@langchain/openai` 1.6 sends every model named `gpt-5.6` to the Responses API, even with
+ * `useResponsesApi: false` and on compatible servers that only have Chat Completions. The caller
+ * selects the API here, so this view of the model hides that name from the check. The names that
+ * exist only in the Responses API, such as Codex, still count.
+ */
+function withCallerSelectedApi<T extends { model: string }>(model: T): T {
+  if (!model.model.includes('gpt-5.6')) {
+    return model;
+  }
+  return Object.create(model, {
+    model: { value: model.model.replaceAll('gpt-5.6', 'gpt') },
+  }) as T;
+}
+
 export class ChatOpenAI extends OriginalChatOpenAI<t.ChatOpenAICallOptions> {
   protected firstPartyEndpoint?: boolean;
 
@@ -3032,6 +3173,13 @@ export class ChatOpenAI extends OriginalChatOpenAI<t.ChatOpenAICallOptions> {
     super(withLibreChatOpenAIFields(fields));
     this._lc_stream_delay = resolveStreamDelay(fields?._lc_stream_delay);
     this.firstPartyEndpoint = fields?.firstPartyEndpoint;
+  }
+
+  /** @see {@link withCallerSelectedApi} */
+  protected override _useResponsesApi(
+    options: this['ParsedCallOptions'] | undefined
+  ): boolean {
+    return super._useResponsesApi.call(withCallerSelectedApi(this), options);
   }
 
   public get exposedClient(): CustomOpenAIClient {
@@ -3147,8 +3295,10 @@ export class AzureChatOpenAI extends OriginalAzureChatOpenAI {
 
   constructor(fields?: LibreChatAzureOpenAIFields) {
     super(fields);
-    this.completions = new LibreChatAzureOpenAICompletions(fields);
-    this.responses = new LibreChatAzureOpenAIResponses(fields);
+    this.completions =
+      fields?.completions ?? new LibreChatAzureOpenAICompletions(fields);
+    this.responses =
+      fields?.responses ?? new LibreChatAzureOpenAIResponses(fields);
     this.fields = {
       ...this.fields,
       completions: this.completions,
@@ -3166,9 +3316,29 @@ export class AzureChatOpenAI extends OriginalAzureChatOpenAI {
     ) as CustomOpenAIClient;
   }
 
+  /** @see {@link withCallerSelectedApi} */
+  protected override _useResponsesApi(
+    options: this['ParsedCallOptions'] | undefined
+  ): boolean {
+    return super._useResponsesApi.call(withCallerSelectedApi(this), options);
+  }
+
   static lc_name(): 'LibreChatAzureOpenAI' {
     return 'LibreChatAzureOpenAI';
   }
+
+  /** LangChain's own version returns its plain `ChatOpenAI`, also from `bindTools`. */
+  override withConfig(config: Partial<t.ChatOpenAICallOptions>): this {
+    const Ctor = this.constructor as new (
+      fields?: LibreChatAzureOpenAIFields
+    ) => this;
+    const newModel = new Ctor(this.fields);
+    newModel.defaultOptions = { ...this.defaultOptions, ...config };
+    newModel._lc_stream_delay = this._lc_stream_delay;
+    newModel.firstPartyEndpoint = this.firstPartyEndpoint;
+    return newModel;
+  }
+
   /**
    * Returns backwards compatible reasoning parameters from constructor params and call options
    * @internal
@@ -3795,28 +3965,41 @@ export class ChatXAI extends OriginalChatXAI {
 
   constructor(
     fields?: Partial<ChatXAIInput> & {
-      configuration?: { baseURL?: string };
-      clientConfig?: { baseURL?: string };
+      configuration?: t.ClientOptions;
+      clientConfig?: t.ClientOptions;
       _lc_stream_delay?: number;
     }
   ) {
     super(fields);
     this._lc_stream_delay = resolveStreamDelay(fields?._lc_stream_delay);
-    const customBaseURL =
-      fields?.configuration?.baseURL ?? fields?.clientConfig?.baseURL;
-    if (customBaseURL != null && customBaseURL) {
-      this.clientConfig = {
-        ...this.clientConfig,
-        baseURL: customBaseURL,
-      };
-      // Reset the client to force recreation with new config
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      this.client = undefined as any;
-    }
+    /** LangChain's xAI client replaces `configuration` with its own base URL, so it is applied here. */
+    const baseURL =
+      fields?.configuration?.baseURL ?? fields?.clientConfig?.baseURL ?? '';
+    this.clientConfig = {
+      ...this.clientConfig,
+      ...fields?.clientConfig,
+      ...fields?.configuration,
+      baseURL: baseURL === '' ? this.clientConfig.baseURL : baseURL,
+    };
   }
 
   static lc_name(): 'LibreChatXAI' {
     return 'LibreChatXAI';
+  }
+
+  /**
+   * The stream ends with a chunk that holds the last reported usage. LangChain
+   * also puts it on the chunk with the finish reason, which counts it twice.
+   */
+  protected override _convertCompletionsDeltaToBaseMessageChunk(
+    ...args: Parameters<
+      OriginalChatXAI['_convertCompletionsDeltaToBaseMessageChunk']
+    >
+  ): ReturnType<OriginalChatXAI['_convertCompletionsDeltaToBaseMessageChunk']> {
+    const chunk = super._convertCompletionsDeltaToBaseMessageChunk(...args);
+    delete chunk.response_metadata.usage;
+    delete chunk.usage_metadata;
+    return chunk;
   }
 
   public get exposedClient(): CustomOpenAIClient {

@@ -1,14 +1,14 @@
 import type * as t from '@/types';
 import {
-  createLocalBashProgrammaticToolCallingTool,
-  createLocalProgrammaticToolCallingTool,
-} from './LocalProgrammaticToolCalling';
-import {
   CLOUDFLARE_CODING_TOOL_NAMES,
   createCloudflareCodingToolBundle,
   createCloudflareCodingTools,
   createCloudflareExecutionTool,
 } from '@/tools/cloudflare';
+import {
+  createLocalBashProgrammaticToolCallingTool,
+  createLocalProgrammaticToolCallingTool,
+} from './LocalProgrammaticToolCalling';
 import {
   createLocalCodingToolBundle,
   createLocalCodingToolDefinitions,
@@ -157,16 +157,29 @@ function filterCloudflareCodingToolAllowlist(
     name == null ||
     !LOCAL_CODING_BUNDLE_NAMES.includes(name) ||
     selectedNames.has(name);
+  return filterBindableTools(existingTools as t.GraphTools, keeps);
+}
+
+/**
+ * Filters bindable tools of any provider shape (`{ name }`, OpenAI `{ function: { name } }`,
+ * Bedrock `{ toolSpec: { name } }`, and grouped Google `{ functionDeclarations }`),
+ * pruning disallowed entries inside grouped Google declarations.
+ */
+export function filterBindableTools(
+  tools: t.GraphTools,
+  keeps: (name: string | undefined, tool: unknown) => boolean
+): t.GraphTools {
   const filtered: unknown[] = [];
-  for (const existingTool of existingTools as unknown[]) {
+  for (const existingTool of tools as unknown[]) {
     const declarations = functionDeclarationsOf(existingTool);
     if (declarations == null) {
-      if (keeps(bindableToolName(existingTool))) filtered.push(existingTool);
+      if (keeps(bindableToolName(existingTool), existingTool)) {
+        filtered.push(existingTool);
+      }
       continue;
     }
-    // Google tool objects group several functions; keep the allowed ones.
     const kept = declarations.filter((declaration) =>
-      keeps(bindableToolName(declaration))
+      keeps(bindableToolName(declaration), declaration)
     );
     if (kept.length === declarations.length) {
       filtered.push(existingTool);
@@ -198,6 +211,13 @@ function bindableToolName(tool: unknown): string | undefined {
   if (typeof name === 'string') return name;
   if (typeof fn?.name === 'string') return fn.name;
   return typeof toolSpec?.name === 'string' ? toolSpec.name : undefined;
+}
+
+/** Every function name a bindable tool offers; a Google tool object can group several. */
+export function bindableToolNames(tool: unknown): string[] {
+  return (functionDeclarationsOf(tool) ?? [tool])
+    .map(bindableToolName)
+    .filter((name) => name != null);
 }
 
 /** The `functionDeclarations` of a Google tool object, if it is one. */
@@ -339,9 +359,10 @@ export function resolveLocalToolsForBinding(args: {
           cloudflareTool != null
       );
 
-    const resolvedTools = replacements.length === 0
-      ? args.tools
-      : mergeToolsByName(args.tools, replacements);
+    const resolvedTools =
+      replacements.length === 0
+        ? args.tools
+        : mergeToolsByName(args.tools, replacements);
     return filterToolsForDirectCaller(
       resolvedTools,
       args.toolRegistry,
@@ -376,9 +397,10 @@ export function resolveLocalToolsForBinding(args: {
     )
     .filter((localTool): localTool is t.GenericTool => localTool != null);
 
-  const resolvedTools = replacements.length === 0
-    ? args.tools
-    : mergeToolsByName(args.tools, replacements);
+  const resolvedTools =
+    replacements.length === 0
+      ? args.tools
+      : mergeToolsByName(args.tools, replacements);
   return filterToolsForDirectCaller(
     resolvedTools,
     args.toolRegistry,
@@ -615,21 +637,13 @@ export function resolveLocalExecutionTools(args: {
       for (const localTool of bundle.tools) {
         toolMap.set(localTool.name, localTool);
         localImplementationNames.add(localTool.name);
-        addDirectToolName(
-          directToolNames,
-          localTool.name,
-          args.toolRegistry
-        );
+        addDirectToolName(directToolNames, localTool.name, args.toolRegistry);
       }
     } else {
       for (const localTool of createLocalCodingTools(localConfig)) {
         toolMap.set(localTool.name, localTool);
         localImplementationNames.add(localTool.name);
-        addDirectToolName(
-          directToolNames,
-          localTool.name,
-          args.toolRegistry
-        );
+        addDirectToolName(directToolNames, localTool.name, args.toolRegistry);
       }
     }
   }

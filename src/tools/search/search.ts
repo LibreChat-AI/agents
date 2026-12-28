@@ -331,6 +331,15 @@ const createSerperAPI = (
   return { getSources };
 };
 
+/** SearXNG rows may omit the page URL or give a relative one. */
+const getHostname = (url?: string): string => {
+  try {
+    return new URL(url ?? '').hostname;
+  } catch {
+    return '';
+  }
+};
+
 const createSearXNGAPI = (
   instanceUrl?: string,
   apiKey?: string,
@@ -453,52 +462,42 @@ const createSearXNGAPI = (
       const organicResults = (data.results ?? [])
         .slice(0, numResults)
         .map((result: t.SearXNGResult, index: number) => {
-          let attribution: string;
-          try {
-            attribution = new URL(result.url ?? '').hostname;
-          } catch {
-            attribution = '';
-          }
-
           return {
             position: index + 1,
             title: result.title ?? '',
             link: result.url ?? '',
             snippet: result.content ?? '',
             date: result.publishedDate ?? '',
-            attribution,
+            attribution: getHostname(result.url),
           };
         });
 
       const imageResults = (data.results ?? [])
         .filter((result: t.SearXNGResult) => result.img_src)
         .slice(0, 6)
-        .map((result: t.SearXNGResult, index: number) => ({
-          title: result.title ?? '',
-          imageUrl: result.img_src ?? '',
-          position: index + 1,
-          source: new URL(result.url ?? '').hostname,
-          domain: new URL(result.url ?? '').hostname,
-          link: result.url ?? '',
-        }));
+        .map((result: t.SearXNGResult, index: number) => {
+          const hostname = getHostname(result.url);
+
+          return {
+            title: result.title ?? '',
+            imageUrl: result.img_src ?? '',
+            position: index + 1,
+            source: hostname,
+            domain: hostname,
+            link: result.url ?? '',
+          };
+        });
 
       // Extract news results from organic results
       const newsResults = (data.results ?? [])
         .filter(isNewsResult)
         .map((result: t.SearXNGResult, index: number) => {
-          let attribution: string;
-          try {
-            attribution = new URL(result.url ?? '').hostname;
-          } catch {
-            attribution = '';
-          }
-
           return {
             title: result.title ?? '',
             link: result.url ?? '',
             snippet: result.content ?? '',
             date: result.publishedDate ?? '',
-            source: attribution,
+            source: getHostname(result.url),
             imageUrl: result.img_src ?? '',
             position: index + 1,
           };

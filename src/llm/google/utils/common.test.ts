@@ -13,14 +13,13 @@ import {
   mapGenerateContentResultToChatResult,
   convertMessageContentToParts,
   dropUnsupportedModelTurnPrefill,
-  rejectsModelTurnPrefill,
-  isGemini3PlusModel,
 } from './common';
 import {
   STREAMED_TOOL_CALL_SEAL_METADATA_KEY,
   STREAMED_TOOL_CALL_ADAPTER_METADATA_KEY,
   GOOGLE_STREAMED_TOOL_CALL_ADAPTER,
 } from '@/tools/streamedToolCallSeals';
+import { isGemini3PlusModel, rejectsModelTurnPrefill } from './versions';
 import { GEMINI_PARTS, GEMINI_REPLAY_UNSUPPORTED } from './signatures';
 import { toLangChainContent } from '@/messages/langchain';
 
@@ -29,6 +28,7 @@ describe('convertMessageContentToParts cross-provider tool calls', () => {
     ['gemini-3.5-flash', true],
     ['gemini-4-argon', true],
     ['models/gemini-4-argon-cyber-permissive', true],
+    ['gemini-helium', true],
     ['gemini-2.5-pro', false],
   ])(
     'adds a placeholder thought signature to unsigned tool calls on %s: %s @scenario:gemini-foreign-history',
@@ -425,6 +425,63 @@ describe('rejectsModelTurnPrefill', () => {
     );
   });
 
+  /** Every id form the rule matched before Carbon, Neon and Helium were covered. */
+  const listedBefore = [
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash-lite-latest',
+    'gemini-3.6-flash',
+    'gemini-3.7-flash',
+    'gemini-3.7-flash-latest',
+    'gemini-3.8-flash',
+    'gemini-4-flash',
+    'gemini-4-argon',
+    'gemini-4-argon-cyber-permissive',
+    'gemini-4-hydrogen',
+    'gemini-4-hydrogen-preview',
+  ];
+  const listedNow = [
+    'gemini-4-carbon',
+    'gemini-4-carbon-cyber-permissive',
+    'gemini-4-neon',
+    'gemini-4-neon-cyber-permissive',
+    'gemini-helium',
+    'gemini-helium-preview',
+    'gemini-helium-cyber-permissive',
+  ];
+  const prefixes = [
+    '',
+    'models/',
+    'google/',
+    'openrouter/google/',
+    'publishers/google/models/',
+    'projects/p/locations/global/publishers/google/models/',
+  ];
+  test.each(
+    [...listedBefore, ...listedNow].flatMap((id) =>
+      prefixes.map((prefix) => `${prefix}${id}`)
+    )
+  )('rejects prefill for %s in any case', (model) => {
+    expect(rejectsModelTurnPrefill(model)).toBe(true);
+    expect(rejectsModelTurnPrefill(model.toUpperCase())).toBe(true);
+  });
+
+  test.each([
+    'gemini-3-carbon',
+    'gemini-3.5-flash-lites',
+    'gemini-4o',
+    'gemini-3.8flash',
+    'gemini',
+    'gemini-',
+    'helium',
+    'gemma-4-27b-it',
+    'not-gemini-3.8-flash',
+    'not-gemini-4-neon',
+    'not-gemini-helium',
+    'gemini-4-carbon/other',
+  ])('keeps prefill for the near-miss %s', (model) => {
+    expect(rejectsModelTurnPrefill(model)).toBe(false);
+  });
+
   test('splits the 3.5 generation, where only Flash-Lite rejects prefill', () => {
     expect(rejectsModelTurnPrefill('gemini-3.5-flash')).toBe(false);
     expect(rejectsModelTurnPrefill('gemini-3.5-flash-latest')).toBe(false);
@@ -438,11 +495,57 @@ describe('rejectsModelTurnPrefill', () => {
     expect(rejectsModelTurnPrefill('models/gemini-4-flash-preview')).toBe(true);
   });
 
-  test('does not widen past Flash to other model lines', () => {
-    expect(rejectsModelTurnPrefill('gemini-3.8-pro')).toBe(false);
-    expect(rejectsModelTurnPrefill('gemini-4.0-pro-preview')).toBe(false);
-    expect(rejectsModelTurnPrefill('gemini-3.7-flashy')).toBe(false);
-    expect(rejectsModelTurnPrefill('not-gemini-3.8-flash')).toBe(false);
+  test.each([
+    'gemini-3.6-pro',
+    'gemini-3.8-pro',
+    'gemini-4',
+    'gemini-4-pro',
+    'gemini-4-xenon',
+    'gemini-4.0-pro-preview',
+    'gemini-4.1-carbon',
+    'gemini-10-pro',
+  ])('covers %s, a line from Gemini 3.6 on, without an entry', (model) => {
+    expect(rejectsModelTurnPrefill(model)).toBe(true);
+  });
+
+  test('covers a new model without a version number', () => {
+    expect(rejectsModelTurnPrefill('gemini-xenon')).toBe(true);
+    expect(rejectsModelTurnPrefill('models/gemini-xenon-preview')).toBe(true);
+  });
+
+  test.each([
+    'gemini-pro',
+    'gemini-pro-vision',
+    'gemini-pro-latest',
+    'gemini-flash-latest',
+    'gemini-flash-lite-latest',
+    'gemini-exp-1206',
+  ])('keeps prefill for the earlier unversioned name %s', (model) => {
+    expect(rejectsModelTurnPrefill(model)).toBe(false);
+  });
+
+  /** The Gemini models LibreChat offers by default. */
+  test.each([
+    ['gemini-4-carbon', true],
+    ['gemini-4-neon', true],
+    ['gemini-helium', true],
+    ['gemini-4-hydrogen', true],
+    ['gemini-4-argon', true],
+    ['gemini-3.8-flash', true],
+    ['gemini-3.7-flash', true],
+    ['gemini-3.6-flash', true],
+    ['gemini-3.5-flash', false],
+    ['gemini-3.5-flash-lite', true],
+    ['gemini-3.1-pro-preview', false],
+    ['gemini-3.1-pro-preview-customtools', false],
+    ['gemini-3.1-flash-lite-preview', false],
+    ['gemini-3-pro-preview', false],
+    ['gemini-3-flash-preview', false],
+    ['gemini-2.5-pro', false],
+    ['gemini-2.5-flash', false],
+    ['gemini-2.5-flash-lite', false],
+  ])('answers for the offered model %s: %s', (model, rejects) => {
+    expect(rejectsModelTurnPrefill(model)).toBe(rejects);
   });
 });
 
@@ -514,9 +617,16 @@ describe('isGemini3PlusModel', () => {
     expect(isGemini3PlusModel('google/gemini-10-pro')).toBe(true);
   });
 
+  test('matches Gemini Helium, whose id has no version number', () => {
+    expect(isGemini3PlusModel('gemini-helium')).toBe(true);
+    expect(isGemini3PlusModel('models/gemini-helium')).toBe(true);
+    expect(isGemini3PlusModel('gemini-helium-cyber-permissive')).toBe(true);
+  });
+
   test('rejects earlier generations and missing ids', () => {
     expect(isGemini3PlusModel('gemini-2.5-flash')).toBe(false);
     expect(isGemini3PlusModel('gemini-pro')).toBe(false);
+    expect(isGemini3PlusModel('gemini-exp-1206')).toBe(false);
     expect(isGemini3PlusModel('gemma-3-27b-it')).toBe(false);
     expect(isGemini3PlusModel(undefined)).toBe(false);
   });

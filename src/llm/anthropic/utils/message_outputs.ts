@@ -6,6 +6,11 @@ import type { ChatGeneration } from '@langchain/core/outputs';
 import type Anthropic from '@anthropic-ai/sdk';
 import type { AnthropicMessageResponse } from '../types';
 import type { MessageContentComplex } from '@/types';
+import {
+  DROPPED_THINKING_KEY,
+  FINAL_DROPPED_THINKING_KEY,
+  summarizeDroppedThinking,
+} from '@/llm/droppedThinking';
 import { isAnthropicServerToolResultType } from '@/messages/anthropicServerTools';
 import { toLangChainContent } from '@/messages/langchain';
 import { extractToolCalls } from './output_parsers';
@@ -42,6 +47,38 @@ export function getAnthropicUsageMetadata(
   };
 }
 
+/** Fields the API returns under the thinking-binding beta; the installed SDK has no types for them. */
+type WithInputTransformations = { input_transformations?: unknown };
+
+function withDroppedThinking(
+  kwargs: Record<string, unknown>,
+  transformations: unknown
+): Record<string, unknown> {
+  const dropped = summarizeDroppedThinking(transformations);
+  return dropped == null || dropped.count === 0
+    ? kwargs
+    : { ...kwargs, [DROPPED_THINKING_KEY]: dropped };
+}
+
+/** The list on `message_delta` belongs to the model that finished the response. */
+function getFinalDroppedThinking(
+  data: Anthropic.Beta.Messages.BetaRawMessageDeltaEvent
+): Record<string, unknown> {
+  const dropped = summarizeDroppedThinking(
+    (data as WithInputTransformations).input_transformations
+  );
+  if (dropped == null) {
+    return {};
+  }
+  const model = data.usage.iterations?.findLast(
+    (iteration) => iteration.type === 'fallback_message'
+  )?.model;
+  return {
+    [FINAL_DROPPED_THINKING_KEY]:
+      model == null ? dropped : { ...dropped, model },
+  };
+}
+
 function _isAnthropicCompactionBlock(
   block: unknown
 ): block is Anthropic.Beta.BetaCompactionBlockParam {
@@ -53,7 +90,11 @@ function _isAnthropicCompactionBlock(
   );
 }
 
-const OTHER_REPLAYABLE_BLOCK_TYPES: ReadonlySet<string> = new Set(['tool_use', 'document', 'server_tool_use']);
+const OTHER_REPLAYABLE_BLOCK_TYPES: ReadonlySet<string> = new Set([
+  'tool_use',
+  'document',
+  'server_tool_use',
+]);
 
 export function _makeMessageChunkFromAnthropicEvent(
   data: Anthropic.Beta.Messages.BetaRawMessageStreamEvent,
@@ -67,7 +108,8 @@ export function _makeMessageChunkFromAnthropicEvent(
   const responseMetadata = { model_provider: 'anthropic' };
   if (data.type === 'message_start') {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { content, usage, ...additionalKwargs } = data.message;
+    const { content, usage, input_transformations, ...additionalKwargs } =
+      data.message as typeof data.message & WithInputTransformations;
     const {
       input_tokens: _inputTokens,
       output_tokens: _outputTokens,
@@ -77,7 +119,10 @@ export function _makeMessageChunkFromAnthropicEvent(
     return {
       chunk: new AIMessageChunk({
         content: fields.coerceContentToString ? '' : [],
-        additional_kwargs: additionalKwargs,
+        additional_kwargs: withDroppedThinking(
+          additionalKwargs,
+          input_transformations
+        ),
         usage_metadata: fields.streamUsage ? usageMetadata : undefined,
         response_metadata: {
           ...responseMetadata,
@@ -112,7 +157,10 @@ export function _makeMessageChunkFromAnthropicEvent(
       chunk: new AIMessageChunk({
         content: fields.coerceContentToString ? '' : [],
         response_metadata: messageDeltaResponseMetadata,
-        additional_kwargs: { ...data.delta },
+        additional_kwargs: {
+          ...data.delta,
+          ...getFinalDroppedThinking(data),
+        },
         usage_metadata: fields.streamUsage ? usageMetadata : undefined,
       }),
     };
@@ -284,10 +332,12 @@ export function _makeMessageChunkFromAnthropicEvent(
 
 export function anthropicResponseToChatMessages(
   messages: AnthropicMessageResponse[],
-  additionalKwargs: Record<string, unknown>
+  responseFields: Record<string, unknown>
 ): ChatGeneration[] {
+  const { input_transformations, ...fields } = responseFields;
+  const additionalKwargs = withDroppedThinking(fields, input_transformations);
   const responseMetadata = {
-    ...additionalKwargs,
+    ...fields,
     model_provider: 'anthropic',
   };
   const usage = additionalKwargs.usage as AnthropicUsageData | null | undefined;

@@ -99,7 +99,10 @@ export type ToolApprovalDecisionMap = Record<string, ToolApprovalDecision>;
  * code narrows directly on the literal strings via the type guards
  * below; this type alias is primarily an integration-layer contract.
  */
-export type HumanInterruptType = 'tool_approval' | 'ask_user_question';
+export type HumanInterruptType =
+  | 'tool_approval'
+  | 'ask_user_question'
+  | 'tool_input';
 
 /** Identifies an interrupt that originated inside a checkpointed subagent. */
 export interface SubagentInterruptScope {
@@ -204,12 +207,57 @@ export interface AskUserQuestionInterruptPayload {
    * mislabels cards when a model emits several ask calls in one turn.
    */
   tool_call_id?: string;
+  /** Present when the question was bridged from a child graph. */
+  subagent?: SubagentInterruptScope;
 }
 
 /** Batch-specialized ask payload for hosts that render several questions. */
 export interface AskUserQuestionsInterruptPayload
   extends AskUserQuestionInterruptPayload {
   questions: AskUserQuestionsRequest['questions'];
+}
+
+/** One tool call that waits for input, as shown to whoever answers. */
+export interface ToolInputRequest {
+  tool_call_id: string;
+  /** Tool name. */
+  name: string;
+  /** Arguments the tool was called with, and will be called with again. */
+  arguments: Record<string, unknown>;
+  /** What the tool asks, exactly as the host returned it. */
+  request: Record<string, unknown>;
+  /** 1 for the first question of this call. */
+  round: number;
+}
+
+/**
+ * Structured payload the SDK passes to `interrupt()` when tools the host ran
+ * returned `inputRequired`. All such calls of one batch are in one payload; the
+ * finished calls of the batch are saved with the pause and do not run again.
+ *
+ * Resume value: `ToolInputResolution`.
+ */
+export interface ToolInputInterruptPayload {
+  type: 'tool_input';
+  /** Identifies this pause. The resolution must repeat it. */
+  id: string;
+  requests: ToolInputRequest[];
+  /** Hook-registry session of the run that paused. */
+  hook_session_id?: string;
+  /** Present when the pause was bridged from a child graph. */
+  subagent?: SubagentInterruptScope;
+}
+
+/** Resume value the host returns for a `tool_input` interrupt. */
+export interface ToolInputResolution {
+  type: 'tool_input';
+  /** The `id` of the payload being answered. Any other value pauses the run again. */
+  id: string;
+  /**
+   * Answers keyed by `tool_call_id`, handed to the host as they are. A declined
+   * question is an answer too. A call without one fails and is not sent again.
+   */
+  answers: Record<string, Record<string, unknown>>;
 }
 
 /**
@@ -221,7 +269,8 @@ export interface AskUserQuestionsInterruptPayload
  */
 export type HumanInterruptPayload =
   | ToolApprovalInterruptPayload
-  | AskUserQuestionInterruptPayload;
+  | AskUserQuestionInterruptPayload
+  | ToolInputInterruptPayload;
 
 /** Resume value the host returns for an `ask_user_question` interrupt. */
 export interface AskUserQuestionResolution {
@@ -270,6 +319,20 @@ export function isAskUserQuestionInterrupt(
     typeof payload === 'object' &&
     payload !== null &&
     (payload as { type?: unknown }).type === 'ask_user_question'
+  );
+}
+
+/**
+ * Type guard narrowing an arbitrary value to a `ToolInputInterruptPayload`.
+ * Same `unknown`-tolerant contract as `isToolApprovalInterrupt`.
+ */
+export function isToolInputInterrupt(
+  payload: unknown
+): payload is ToolInputInterruptPayload {
+  return (
+    typeof payload === 'object' &&
+    payload !== null &&
+    (payload as { type?: unknown }).type === 'tool_input'
   );
 }
 
@@ -414,6 +477,11 @@ export interface HumanInTheLoopConfig {
    * Durable deferred approvals require a separate resume implementation.
    */
   backgroundPausePolicy?: 'deny' | 'reject';
+  /**
+   * How many times one tool call may ask for input before it fails. `0` never
+   * pauses for a tool's question. Defaults to `DEFAULT_TOOL_INPUT_ROUNDS`.
+   */
+  maxToolInputRounds?: number;
   /** @internal Set only on detached children and their descendants, never on the parent run. */
   backgroundDeny?: true;
 }

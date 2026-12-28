@@ -442,7 +442,7 @@ describe('MultiAgentGraph.validateEdgeAgents', () => {
       content: 'routing with retained model text',
       tool_calls: [
         transferCall,
-        { id: 'parallel-call', name: 'lookup', args: {} },
+        { id: 'parallel-call', name: 'lc_transfer_to_C', args: {} },
       ],
     });
     setProviderMessageProvenance(assistant, [
@@ -507,7 +507,7 @@ describe('MultiAgentGraph.validateEdgeAgents', () => {
         content: 'retained bytes with unknown authorship',
         tool_calls: [
           transferCall,
-          { id: 'parallel-call', name: 'lookup', args: {} },
+          { id: 'parallel-call', name: 'lc_transfer_to_C', args: {} },
         ],
         additional_kwargs: { provenance: sourceProvenance },
       });
@@ -557,7 +557,7 @@ describe('MultiAgentGraph.validateEdgeAgents', () => {
       content: 'retained model bytes',
       tool_calls: [
         transferCall,
-        { id: 'parallel-call', name: 'lookup', args: {} },
+        { id: 'parallel-call', name: 'lc_transfer_to_C', args: {} },
       ],
       additional_kwargs: {
         sourceMessageId: 'legacy-last',
@@ -614,7 +614,7 @@ describe('MultiAgentGraph.validateEdgeAgents', () => {
       content: 'retained bytes',
       tool_calls: [
         transferCall,
-        { id: 'parallel-call', name: 'lookup', args: {} },
+        { id: 'parallel-call', name: 'lc_transfer_to_C', args: {} },
       ],
       additional_kwargs: { sourceMessageIds },
     });

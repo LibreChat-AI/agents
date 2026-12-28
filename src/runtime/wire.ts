@@ -1,5 +1,5 @@
-import { Send } from '@langchain/langgraph';
 import isPlainObject from 'lodash/isPlainObject.js';
+import { Overwrite, Send } from '@langchain/langgraph';
 import type { StoredMessage } from '@/langchain/messages';
 import {
   BaseMessage,
@@ -9,6 +9,8 @@ import { toStoredMessage } from '@/index';
 
 /** Only data crosses the runtime boundary; never serialize a host RunConfig or request. */
 export function encodeSdkValue(value: unknown): unknown {
+  // LangGraph accepts its own serialized Overwrite marker on both sides of a checkpoint.
+  if (value instanceof Overwrite) return encodeSdkValue(value.toJSON());
   if (value instanceof Send)
     return {
       $sdk: 'send',
@@ -23,7 +25,8 @@ export function encodeSdkValue(value: unknown): unknown {
       $sdk: 'number',
       value: Object.is(value, -0) ? '-0' : String(value),
     };
-  if (value instanceof BaseMessage)
+  // Native provider chunks can spread message branding onto ordinary stored fields.
+  if (value instanceof BaseMessage && typeof value.getType === 'function')
     return { $sdk: 'message', value: encodeSdkValue(toStoredMessage(value)) };
   if (value instanceof Uint8Array)
     return { $sdk: 'bytes', value: Buffer.from(value).toString('base64') };

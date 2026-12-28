@@ -75,10 +75,13 @@ import {
 import { renderCompactionSemanticIndex } from '@/summarization/semanticIndex';
 import { readSummarizationUsage, buildSummarizationStepUsage } from './usage';
 import { ProviderTextProtectionError } from '@/protection/providerText';
+import { claudeThinksByDefault } from '@/llm/anthropic/utils/versions';
 import { safeDispatchCustomEvent, emitAgentLog } from '@/utils/events';
+import { settleLazyToolCalls } from '@/graphs/acceptedModelResponse';
 import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
 import { attemptInvoke, tryFallbackProviders } from '@/llm/invoke';
 import { serializeToolContentBounded } from '@/utils/toolContent';
+import { isGemini3PlusModel } from '@/llm/google/utils/versions';
 import { hasReasoningKwargs } from '@/llm/stream/chunkAdapters';
 import { makeIsDeferred } from '@/messages/anthropicToolCache';
 import { countSummarizationToolTokens } from './toolBudget';
@@ -189,10 +192,16 @@ function buildSummarizationClientConfig(
     separateSummarizationParameters(parameters);
 
   const isSelfSummarize = provider === (agentContext.provider as string);
+  /** The agent's tools are bound here too, whichever provider summarizes. */
+  const toolNameMaxLength = (
+    agentContext.clientOptions as t.ToolNameOptions | undefined
+  )?.toolNameMaxLength;
+  const inheritedOptions: Record<string, unknown> =
+    toolNameMaxLength == null ? {} : { toolNameMaxLength };
   const baseOptions: Record<string, unknown> =
     isSelfSummarize && agentContext.clientOptions
       ? { ...agentContext.clientOptions }
-      : {};
+      : inheritedOptions;
 
   const clientOptions: Record<string, unknown> = withSummarizationRetryOwner(
     provider,
@@ -299,10 +308,32 @@ function clearSummaryOutputLimits(
   options[key] = normalized;
 }
 
+/** Room for thinking whose length the model decides. */
+const DEFAULT_THINKING_TOKENS = 8_192;
+/** These reason only when asked to; the other GPT-5 and GPT-6 models default to `medium`. */
+const GPT_WITHOUT_DEFAULT_REASONING_PATTERN = /\bgpt-5\.[1-4](?!\d)/i;
+const GEMINI_THINKING_PATTERN = /\bgemini-(?:2\.5|[3-9])(?!\d)/i;
+
+function thinksByDefault(model?: string): boolean {
+  return (
+    claudeThinksByDefault(model) ||
+    (isReasoningModel(model) &&
+      !GPT_WITHOUT_DEFAULT_REASONING_PATTERN.test(model ?? '')) ||
+    GEMINI_THINKING_PATTERN.test(model ?? '') ||
+    isGemini3PlusModel(model)
+  );
+}
+
+/** `unset` means that no option turns reasoning on or off, so the model decides. */
 function resolveSummaryReasoning(
   provider: t.ProviderName,
   clientOptions: Record<string, unknown>
-): { enabled: boolean; fixedBudget: number } {
+): {
+  enabled: boolean;
+  fixedBudget: number;
+  adaptive?: boolean;
+  unset?: boolean;
+} {
   type ReasoningOptions = {
     reasoningEffort?: string;
     reasoning_effort?: string;
@@ -332,6 +363,7 @@ function resolveSummaryReasoning(
       budget != null && Number.isFinite(budget) && budget > 0 ? budget : 0;
     return {
       enabled: hasLevel || (budget != null && (budget > 0 || budget === -1)),
+      unset: !hasLevel && budget == null,
       fixedBudget:
         provider === Providers.VERTEXAI && hasLevel ? 0 : fixedBudget,
     };
@@ -357,6 +389,7 @@ function resolveSummaryReasoning(
       budget = thinking.budget_tokens;
     return {
       enabled,
+      adaptive: typeof thinking === 'object' && thinking.type === 'adaptive',
       fixedBudget:
         enabled && budget != null && Number.isFinite(budget) && budget > 0
           ? budget
@@ -383,6 +416,10 @@ function resolveSummaryReasoning(
           options.reasoning == null &&
           options.modelKwargs?.reasoning == null &&
           options.include_reasoning === true)),
+    unset:
+      (effort == null || effort === '') &&
+      reasoning.enabled == null &&
+      reasoning.max_tokens == null,
     fixedBudget: 0,
   };
 }
@@ -404,11 +441,21 @@ function resolveSummaryOutputTokens(
     (inheritedOutputTokens == null || inheritedOutputTokens === -1)
   )
     return undefined;
+  const contextTokens = maxContextTokens ?? 40_960;
+  /** Unused room costs nothing; without it, thinking can leave no summary. */
+  const openEndedThinkingTokens =
+    reasoning.adaptive === true ||
+    (!reasoning.enabled &&
+      reasoning.unset === true &&
+      thinksByDefault(resolveClientOptionsModel(clientOptions)))
+      ? Math.min(DEFAULT_THINKING_TOKENS, Math.floor(contextTokens * 0.25))
+      : 0;
   const defaultOutputTokens =
     reasoning.fixedBudget +
+    openEndedThinkingTokens +
     Math.min(
       DEFAULT_SUMMARY_OUTPUT_TOKENS,
-      Math.max(1, Math.floor((maxContextTokens ?? 40_960) * 0.1))
+      Math.max(1, Math.floor(contextTokens * 0.1))
     );
   const inherited =
     reasoning.enabled &&
@@ -440,6 +487,20 @@ function resolveSummaryOutputReserve(model: t.ChatModel): number {
     candidate = runnable.bound ?? runnable.last;
   }
   throw new SummarizationInputTooLargeError();
+}
+
+/** Says which part of an oversized history a summary was written from. */
+function logOmittedHistory(
+  log: LogFn | undefined,
+  omitted: number,
+  headLength: number
+): void {
+  if (omitted === 0) return;
+  log?.(
+    'warn',
+    'Older messages did not fit one summary request and are not in the summary',
+    { omittedMessages: omitted, summarizedMessages: headLength - omitted }
+  );
 }
 
 /**
@@ -953,6 +1014,10 @@ async function runSummarizationAttempts(
     stepId: string;
     usePromptCache: boolean;
     shrinkInput?: boolean;
+    /** Lets the oldest head messages stay out of a summary request too small for all of them. */
+    allowOmission?: boolean;
+    /** Cleared once offering a larger fallback the whole history has produced nothing. */
+    offerWhole?: boolean;
     semanticIndex: RenderedCompactionSemanticIndex;
     log: LogFn;
     onUsage: (attempt: t.SummarizationAttemptUsage) => void;
@@ -983,6 +1048,7 @@ async function runSummarizationAttempts(
     stepId,
     usePromptCache,
     shrinkInput,
+    allowOmission,
     semanticIndex,
     log,
     graph,
@@ -996,6 +1062,19 @@ async function runSummarizationAttempts(
   let summaryModel = clientConfig.modelName;
   let summaryUsage: Partial<UsageMetadata> | undefined;
   let errorCode: t.SummarizationErrorCode | undefined;
+
+  const rawFallbacks = (
+    clientConfig.clientOptions as unknown as t.LLMConfig | undefined
+  )?.fallbacks;
+  const fallbacks = Array.isArray(rawFallbacks) ? rawFallbacks : [];
+  /** With fallbacks, everyone is offered the whole history before anyone drops from it. */
+  const offerWhole =
+    allowOmission === true &&
+    params.offerWhole !== false &&
+    fallbacks.length > 0;
+  const omits = allowOmission === true && !offerWhole;
+  /** Set when a fallback was refused for size only because it could not yet leave messages out. */
+  const fallbackRefusals = { forSize: false };
 
   try {
     /**
@@ -1042,6 +1121,7 @@ async function runSummarizationAttempts(
               usage,
             }),
           shrinkInput,
+          allowOmission: omits,
           outputTokens: clientConfig.effectiveMaxSummaryTokens,
           clientOptions: clientConfig.clientOptions as t.ClientOptions,
           model: summarizationModel,
@@ -1127,15 +1207,15 @@ async function runSummarizationAttempts(
       clientConfig.provider,
       clientConfig.modelName
     );
-    log('error', `Summarization LLM call failed ${primaryDescribed.suffix}`, {
-      ...primaryDescribed.data,
-      messagesToRefineCount: messages.length,
-    });
+    /** A size refusal that the second round answers is not a failure to report. */
+    const primaryHeldBack =
+      offerWhole && primaryError instanceof SummarizationInputTooLargeError;
+    log(
+      primaryHeldBack ? 'debug' : 'error',
+      `Summarization LLM call failed ${primaryDescribed.suffix}`,
+      { ...primaryDescribed.data, messagesToRefineCount: messages.length }
+    );
 
-    const rawFallbacks = (
-      clientConfig.clientOptions as unknown as t.LLMConfig | undefined
-    )?.fallbacks;
-    const fallbacks = Array.isArray(rawFallbacks) ? rawFallbacks : [];
     if (fallbacks.length > 0) {
       try {
         const boundedFallbacks = fallbacks.map((fallback) => {
@@ -1165,6 +1245,7 @@ async function runSummarizationAttempts(
           } as t.FallbackConfig;
         });
         let fallbackIdentity: { provider: string; model?: string } | undefined;
+        let fallbackOmitted = 0;
         const onChunk = createSummarizationChunkHandler({
           deltas,
           stepId,
@@ -1175,6 +1256,9 @@ async function runSummarizationAttempts(
         const fallbackTools = agentContext.getToolsForBinding();
         const fbResult = await tryFallbackProviders({
           fallbacks: boundedFallbacks,
+          toolNameMaxLength: (
+            clientConfig.clientOptions as t.ToolNameOptions | undefined
+          )?.toolNameMaxLength,
           disableToolCalling: true,
           tools: fallbackTools,
           messages,
@@ -1188,6 +1272,7 @@ async function runSummarizationAttempts(
           }) => {
             config?.signal?.throwIfAborted();
             deltas.abandon();
+            fallbackOmitted = 0;
             const instruction = buildSummarizationInstruction(
               clientConfig.promptText,
               clientConfig.updatePromptText,
@@ -1210,13 +1295,25 @@ async function runSummarizationAttempts(
               tools: fallbackTools,
               config,
             });
-            const bounded = boundSummarizationInput({
-              messages,
-              requiredHeadLength,
-              tokenCounter: count,
-              budget,
-              provider,
-            });
+            let bounded: BaseMessage[];
+            try {
+              bounded = boundSummarizationInput({
+                messages,
+                requiredHeadLength,
+                tokenCounter: count,
+                budget,
+                provider,
+                onOmit: omits
+                  ? (omitted: number): void => {
+                    fallbackOmitted = omitted;
+                  }
+                  : undefined,
+              });
+            } catch (error) {
+              fallbackRefusals.forSize ||=
+                offerWhole && error instanceof SummarizationInputTooLargeError;
+              throw error;
+            }
             const bedrock = clientOptions as
               | t.BedrockAnthropicInput
               | undefined;
@@ -1302,6 +1399,7 @@ async function runSummarizationAttempts(
               });
             summaryProvider = fallbackIdentity.provider;
             summaryModel = fallbackIdentity.model;
+            logOmittedHistory(log, fallbackOmitted, requiredHeadLength);
           }
         }
       } catch (fbErr) {
@@ -1325,6 +1423,10 @@ async function runSummarizationAttempts(
           ...fbDescribed.data,
         });
       }
+    }
+    /** Someone was refused for size: go through them again, each taking what fits. */
+    if (!summaryText && (primaryHeldBack || fallbackRefusals.forSize)) {
+      return runSummarizationAttempts({ ...params, offerWhole: false }, deltas);
     }
     if (!summaryText) {
       log(
@@ -1615,6 +1717,7 @@ export function createSummarizeNode({
     queuedCompactionApplied?: boolean;
     queuedCompactionSummary?: t.AgentSubgraphState['queuedCompactionSummary'];
   }> => {
+    settleLazyToolCalls(state.messages);
     /** The breaker signal is captured at node ENTRY, before dispatchRunStep,
      * ON_SUMMARIZE_START, or PreCompact awaits: a sibling's trip plus a
      * prompt next run can reset the controller during one of those awaits,
@@ -1982,6 +2085,8 @@ export function createSummarizeNode({
       stepId,
       usePromptCache: isSelfSummarizeModel && hasPromptCache,
       shrinkInput: request.reason === 'overflow',
+      /** Only a queued window is the unpruned history, which can outgrow any one request. */
+      allowOmission: queued,
       semanticIndex,
       log,
       graph,
@@ -2442,7 +2547,10 @@ export function applySummarizationHistoryCache(params: {
   if (params.provider === Providers.BEDROCK) {
     return addBedrockTailCacheControl(
       [...params.messages],
-      resolveBedrockPromptCacheTtl(params.promptCacheTtl, params.bedrockModelId),
+      resolveBedrockPromptCacheTtl(
+        params.promptCacheTtl,
+        params.bedrockModelId
+      ),
       { excludeToolTurns: isNovaModelId(params.bedrockModelId) }
     );
   }
@@ -2474,6 +2582,7 @@ async function summarizeWithCacheHit({
   agentContext,
   onUsage,
   shrinkInput,
+  allowOmission,
   outputTokens,
   clientOptions,
   model,
@@ -2497,6 +2606,7 @@ async function summarizeWithCacheHit({
   agentContext: AgentContext;
   onUsage: (usage: Partial<UsageMetadata>) => void;
   shrinkInput?: boolean;
+  allowOmission?: boolean;
   outputTokens: number | undefined;
   clientOptions?: t.ClientOptions;
   model: t.ChatModel;
@@ -2547,6 +2657,7 @@ async function summarizeWithCacheHit({
     0
   );
   let lastError: unknown;
+  let omitted = 0;
   for (let attempt = 0; attempt < scales.length; attempt++) {
     const signalConfig = withBreakerSignal(
       traceConfig(config, 'cache_hit_compaction'),
@@ -2565,6 +2676,12 @@ async function summarizeWithCacheHit({
       ),
       provider,
       shrink: attempt > 0 || shrinkInput === true,
+      onOmit:
+        allowOmission === true
+          ? (count: number): void => {
+            omitted = count;
+          }
+          : undefined,
     });
     const windowWithCache =
       provider === Providers.BEDROCK
@@ -2638,6 +2755,7 @@ async function summarizeWithCacheHit({
     }
   }
   if (result == null) throw lastError;
+  logOmittedHistory(log, omitted, requiredHeadLength);
 
   const responseMsg = result.messages?.[0];
   const text = responseMsg

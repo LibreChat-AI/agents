@@ -8,7 +8,8 @@ import { StreamLimitExceededError } from '@/llm/streamLimits';
 
 export const PROVIDER_TEXT_PROTECTION_VERSION = 1;
 export const PROVIDER_TEXT_BATCHING_VERSION = 1;
-export const BATCHED_PROVIDER_EVENT_OWNER = 'librechat:batched-provider-event-owner';
+export const BATCHED_PROVIDER_EVENT_OWNER =
+  'librechat:batched-provider-event-owner';
 
 /**
  * Opt in only when every rule is substring-local with a certified maximum match width.
@@ -79,6 +80,26 @@ export class ProviderTextProtectionError extends Error {
     this.code = safeCode;
     this.name = 'ProviderTextProtectionError';
   }
+}
+
+const refusedFields = new WeakMap<ProviderTextProtectionError, string>();
+
+/**
+ * Refuses a response field. Its name is kept beside the error, not on it, so it can be logged but
+ * never appears in the message or in a serialized error.
+ */
+export function createRefusedFieldError(
+  field: string
+): ProviderTextProtectionError {
+  const error = new ProviderTextProtectionError('unsupported');
+  refusedFields.set(error, field);
+  return error;
+}
+
+export function getRefusedField(error: unknown): string | undefined {
+  return error instanceof ProviderTextProtectionError
+    ? refusedFields.get(error)
+    : undefined;
 }
 
 const restartCancellations = new WeakSet<ProviderTextProtectionError>();
@@ -324,8 +345,10 @@ export class ProviderTextAttempt {
   }
 
   followSignal(signal?: AbortSignal): (() => void) | undefined {
-    if (signal == null || signal === this.signal || signal === this.parent) return;
-    const abort = (): void => this.controller.abort(protectionAbortError(signal));
+    if (signal == null || signal === this.signal || signal === this.parent)
+      return;
+    const abort = (): void =>
+      this.controller.abort(protectionAbortError(signal));
     if (signal.aborted) {
       abort();
       this.check();

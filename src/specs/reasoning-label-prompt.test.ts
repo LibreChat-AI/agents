@@ -30,7 +30,23 @@ describe('buildReasoningLabelPrompt', () => {
       'During streaming, if a previous title is supplied'
     );
     expect(REASONING_LABEL_PROMPT).toContain(
-      'On completion, always rewrite the title as a past-tense outcome'
+      'On completion, always rewrite the title in the past tense'
+    );
+  });
+
+  it('keeps plans and open questions apart from results', () => {
+    expect(REASONING_LABEL_PROMPT).toContain(
+      'When the text reaches a finding or settles on a choice, the title states it'
+    );
+    expect(REASONING_LABEL_PROMPT).toContain(
+      'Something the text intends to do, check or change next is a plan, not something done'
+    );
+    expect(REASONING_LABEL_PROMPT).not.toContain('past-tense outcome');
+  });
+
+  it('asks for the language of the reasoning', () => {
+    expect(REASONING_LABEL_PROMPT).toContain(
+      'Write the title in the language of the text'
     );
   });
 

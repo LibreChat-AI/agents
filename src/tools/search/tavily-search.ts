@@ -311,7 +311,10 @@ export const createTavilyAPI = (
       ) {
         payload.safe_search = options.safeSearch;
       }
-      if (timeRange != null) {
+      // Tavily parses these operators as explicit dates, which exclude time_range.
+      const hasExplicitDate =
+        /(?:^|\s)(?:after|before):\d{4}-\d{2}-\d{2}(?=\s|$)/i.test(query);
+      if (timeRange != null && !hasExplicitDate) {
         payload.time_range = timeRange;
       }
       const tavilyCountry =

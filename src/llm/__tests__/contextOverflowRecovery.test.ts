@@ -1,9 +1,10 @@
 import { describe, expect, it } from '@jest/globals';
 import {
   getBlindRecoveryBudget,
-  planContextOverflowRecovery,
-  DEFAULT_MAX_OVERFLOW_RECOVERIES,
   translateRecoveryBudget,
+  planContextOverflowRecovery,
+  planFormattingOverflowRecovery,
+  DEFAULT_MAX_OVERFLOW_RECOVERIES,
 } from '@/llm/contextOverflowRecovery';
 import { OVERFLOW_SIGNATURES } from '@/utils/__tests__/fixtures/contextOverflowSignatures';
 import { clampCalibrationRatio } from '@/messages';
@@ -397,5 +398,72 @@ describe('planContextOverflowRecovery', () => {
 
     expect(plan).not.toBeNull();
     expect(plan?.budgetTokens).toBeUndefined();
+  });
+});
+
+describe('planFormattingOverflowRecovery', () => {
+  const formatting = {
+    formattingTokens: 1_200,
+    availableMessageTokens: 170_438,
+  };
+
+  it('keeps the budget and reserves past the measured formatting', () => {
+    const plan = planFormattingOverflowRecovery({
+      provider: Providers.OPENAI,
+      formatting,
+      attemptsSoFar: 0,
+    });
+    expect(plan?.budgetTokens).toBeUndefined();
+    expect(plan?.formattingReserveTokens).toBeGreaterThan(1_200);
+    expect(plan?.info.provider).toBe(Providers.OPENAI);
+  });
+
+  it('declines headroom that would not grow past what the payload already had', () => {
+    const first = planFormattingOverflowRecovery({
+      provider: Providers.OPENAI,
+      formatting,
+      attemptsSoFar: 0,
+    });
+    expect(
+      planFormattingOverflowRecovery({
+        provider: Providers.OPENAI,
+        formatting,
+        reserveTokens: first?.formattingReserveTokens,
+        attemptsSoFar: 1,
+      })
+    ).toBeNull();
+  });
+
+  it('leaves a concentrated cost to the budget correction', () => {
+    expect(
+      planFormattingOverflowRecovery({
+        provider: Providers.OPENAI,
+        formatting: {
+          formattingTokens: 28_714,
+          availableMessageTokens: 18_628,
+        },
+        attemptsSoFar: 0,
+      })
+    ).toBeNull();
+  });
+
+  it('declines once the recovery allowance is spent', () => {
+    expect(
+      planFormattingOverflowRecovery({
+        provider: Providers.OPENAI,
+        formatting,
+        attemptsSoFar: DEFAULT_MAX_OVERFLOW_RECOVERIES,
+      })
+    ).toBeNull();
+  });
+
+  it('declines a measurement without formatting', () => {
+    expect(
+      planFormattingOverflowRecovery({
+        provider: Providers.OPENAI,
+        formatting: { formattingTokens: 0, availableMessageTokens: 170_438 },
+        attemptsSoFar: 0,
+      })
+    ).toBeNull();
   });
 });

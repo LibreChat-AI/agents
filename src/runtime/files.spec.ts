@@ -47,7 +47,8 @@ const source: HostFileDescriptor = {
   mediaType: 'text/plain',
   bytes: 8,
 };
-const bytes = Buffer.from('abcdefgh');
+/** Characters no UUID, digest or base64 text can hold, so finding them in a frame means a leak. */
+const bytes = Buffer.from('~#~#%^%^');
 const digest = (value: Uint8Array) =>
   createHash('sha256').update(value).digest('hex');
 const limits = remoteSdkLimits({ rpcTimeoutMs: 1000, maxRunMs: 5000 });
@@ -229,10 +230,9 @@ it('round trips bounded bytes, private staging, and publication on real WebSocke
       file: staged,
     });
     expect(f.publications.size).toBe(1);
-    expect(f.frames.join('')).not.toContain('abcd');
-    expect(f.frames.join('')).not.toContain(
-      Buffer.from('abcd').toString('base64')
-    );
+    const chunk = bytes.subarray(0, descriptor.maxChunkBytes);
+    expect(f.frames.join('')).not.toContain(chunk.toString());
+    expect(f.frames.join('')).not.toContain(chunk.toString('base64'));
     expect(f.admission.snapshot()).toEqual({ operations: 0, reservedBytes: 0 });
   } finally {
     await f.close();

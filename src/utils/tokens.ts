@@ -1731,6 +1731,8 @@ export function encodingOfTokenCounter(
   return tokenCounterEncodings.get(tokenCounter);
 }
 
+const warnedEncodings = new Set<EncodingName>();
+
 /**
  * Creates a token counter function using the specified encoding.
  * Lazily loads the encoding data on first use via dynamic import.
@@ -1738,8 +1740,21 @@ export function encodingOfTokenCounter(
 export const createTokenCounter = async (
   encoding: EncodingName = 'o200k_base'
 ): Promise<(message: BaseMessage) => number> => {
-  const tok = await getTokenizer(encoding);
-  const countTokens = (text: string): number => tok.count(text);
+  const tok = await getTokenizer(encoding).catch(() => undefined);
+  const countTokens = (text: string): number => {
+    if (tok != null) {
+      try {
+        return tok.encode(text, [], []).length;
+      } catch {
+        // An encoder failure is not a structured-message safety violation.
+      }
+    }
+    if (!warnedEncodings.has(encoding)) {
+      warnedEncodings.add(encoding);
+      process.emitWarning(`[Tokenizer] Using a byte-count estimate for ${encoding}`);
+    }
+    return Buffer.byteLength(text, 'utf8');
+  };
   const isClaude = encoding === 'claude';
   const counter = markTokenCounterCacheCompatible(
     (message: BaseMessage): number => {

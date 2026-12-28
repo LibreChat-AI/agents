@@ -13,6 +13,7 @@ dotenvConfig();
 import { HumanMessage } from '@langchain/core/messages';
 import { describe, expect, it, jest } from '@jest/globals';
 import { Providers } from '@/common';
+import { OPENAI_LIVE_TEST_MODEL } from '@/utils/llmConfig';
 import { Run } from '@/run';
 
 type LangfuseMetadata = {
@@ -197,7 +198,8 @@ describeIfLive('activity label Langfuse export (live)', () => {
     const startedAt = new Date(Date.now() - 5000).toISOString();
     const sourceRunId = `activity-label-live-${Date.now()}`;
     const sessionId = `${sourceRunId}-session`;
-    const model = process.env.ACTIVITY_LABEL_LIVE_MODEL ?? 'gpt-4.1-mini';
+    const model =
+      process.env.ACTIVITY_LABEL_LIVE_MODEL ?? OPENAI_LIVE_TEST_MODEL;
     const run = await Run.create({
       runId: sourceRunId,
       graphConfig: {

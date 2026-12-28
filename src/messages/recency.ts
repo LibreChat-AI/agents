@@ -459,6 +459,60 @@ function inspectPairingBalancedWindow(
   return {starts, hasCompletedToolCalls};
 }
 
+function carriesToolResult(
+  message: BaseMessage,
+  provider?: ProviderName
+): boolean {
+  if (message.getType() === 'tool') return true;
+  if (getProviderToolMessageResultDescriptor(message, provider) != null) {
+    return true;
+  }
+  return (
+    getBoundedProviderPairingArray(message.content)?.some(
+      (part) => getProviderToolResultPartDescriptor(part) != null
+    ) === true
+  );
+}
+
+/**
+ * A user message opens a turn only when no tool result comes between it and the next reply;
+ * otherwise it sits inside a tool round.
+ */
+function opensTurn(
+  messages: BaseMessage[],
+  index: number,
+  provider?: ProviderName
+): boolean {
+  if (carriesToolResult(messages[index], provider)) return false;
+  for (let i = index + 1; i < messages.length; i++) {
+    const message = messages[i];
+    if (getProviderMessageRole(message, provider) === 'assistant') return true;
+    if (carriesToolResult(message, provider)) return false;
+  }
+  return true;
+}
+
+/**
+ * Safe suffix starts found one user turn at a time, so a call left without a result in an old
+ * turn cannot rule out the starts after it.
+ */
+export function getTurnSafeStarts(
+  messages: BaseMessage[],
+  provider?: ProviderName
+): { starts: number[]; turnStarts: Set<number> } {
+  const turnStarts = findTurnStarts(messages, provider).filter((index) =>
+    opensTurn(messages, index, provider)
+  );
+  const bounds = [...new Set([0, ...turnStarts])];
+  const starts = bounds.flatMap((from, index) =>
+    getPairingBalancedSuffixStarts(
+      messages.slice(from, bounds[index + 1] ?? messages.length),
+      provider
+    ).map((start) => from + start)
+  );
+  return { starts, turnStarts: new Set(turnStarts) };
+}
+
 /** Safe suffix starts that keep the newest exchange and its source lineage. */
 export function getPairingBalancedSuffixStarts(
   messages: BaseMessage[],

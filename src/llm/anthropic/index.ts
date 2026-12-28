@@ -1,6 +1,10 @@
 import { AIMessageChunk } from '@langchain/core/messages';
 import { ChatAnthropicMessages } from '@langchain/anthropic';
 import { ChatGenerationChunk } from '@langchain/core/outputs';
+import type {
+  StructuredOutputMethodOptions,
+  BaseLanguageModelInput,
+} from '@langchain/core/language_models/base';
 import type { BaseChatModelParams } from '@langchain/core/language_models/chat_models';
 import type {
   BaseMessage,
@@ -8,8 +12,11 @@ import type {
 } from '@langchain/core/messages';
 import type { ChatModelStreamEvent } from '@langchain/core/language_models/event';
 import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager';
+import type { SerializableSchema } from '@langchain/core/utils/standard_schema';
+import type { InteropZodType } from '@langchain/core/utils/types';
+import type { Anthropic, ClientOptions } from '@anthropic-ai/sdk';
 import type { AnthropicInput } from '@langchain/anthropic';
-import type { Anthropic } from '@anthropic-ai/sdk';
+import type { Runnable } from '@langchain/core/runnables';
 import type {
   AnthropicMessageCreateParams,
   AnthropicStreamingMessageCreateParams,
@@ -24,18 +31,24 @@ import type {
 import type { AnthropicUsageData } from './utils/message_outputs';
 import type { SmoothItem } from '@/llm/stream/smoother';
 import {
+  anthropicResponseToChatMessages,
+  _makeMessageChunkFromAnthropicEvent,
+} from './utils/message_outputs';
+import {
   _convertMessagesToAnthropicPayload,
   stripUnsupportedAssistantPrefill,
 } from './utils/message_inputs';
+import {
+  bindsThinkingByDefault,
+  isAdaptiveOnlyModel,
+  rejectsForcedToolUse,
+} from './utils/versions';
 import {
   smoothStream,
   resolveStreamDelay,
   isSignalAborted,
 } from '@/llm/stream/smoother';
-import {
-  anthropicResponseToChatMessages,
-  _makeMessageChunkFromAnthropicEvent,
-} from './utils/message_outputs';
+import { FINAL_DROPPED_THINKING_KEY } from '@/llm/droppedThinking';
 import { convertAnthropicStream } from './utils/stream_events';
 import { getCurrentClaudeDefaultMaxTokens } from './defaults';
 import { withCurrentTurnContainer } from './utils/container';
@@ -65,7 +78,8 @@ type BoundThinkingConfig = Anthropic.ThinkingConfigParam & {
 };
 
 /** The `block_binding` field is a 400 without this beta header, so they are sent together. */
-const THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01' as AnthropicBeta;
+const THINKING_BINDING_BETA =
+  'thinking-binding-controls-2026-08-01' as AnthropicBeta;
 
 const ANTHROPIC_TOOL_BETAS: Partial<Record<string, AnthropicBeta>> = {
   tool_search_tool_regex_20251119: 'advanced-tool-use-2025-11-20',
@@ -138,10 +152,6 @@ function isThinkingEnabled(thinking: Anthropic.ThinkingConfigParam): boolean {
   return thinking.type === 'enabled' || thinking.type === 'adaptive';
 }
 
-function isOpus47Model(model?: string): boolean {
-  return /^claude-opus-4-7(?:-|$)/.test(model ?? '');
-}
-
 function resolveDefaultMaxTokens(model: string, inherited: number): number {
   const current = getCurrentClaudeDefaultMaxTokens(model);
   return current == null ? inherited : Math.max(inherited, current);
@@ -157,6 +167,34 @@ function combineBetas(
     }
   }
   return [...betas];
+}
+
+/**
+ * Beta names the host set as a client header. The SDK's `betas` replace that
+ * header instead of adding to it, so they have to be sent together.
+ */
+function getHeaderBetas(
+  headers: ClientOptions['defaultHeaders']
+): AnthropicBeta[] {
+  if (headers == null) {
+    return [];
+  }
+  const isIterable = headers instanceof Headers || Array.isArray(headers);
+  const entries: Iterable<readonly unknown[]> = isIterable
+    ? headers
+    : Object.entries(headers);
+  const betas: AnthropicBeta[] = [];
+  for (const [name, value] of entries) {
+    if (String(name).toLowerCase() !== 'anthropic-beta' || value == null) {
+      continue;
+    }
+    for (const beta of String(value).split(',')) {
+      if (beta.trim() !== '') {
+        betas.push(beta.trim());
+      }
+    }
+  }
+  return betas;
 }
 
 function getToolBetas(tools?: ChatAnthropicToolType[]): AnthropicBeta[] {
@@ -187,7 +225,7 @@ function getTaskBudgetBetas(
   model: string,
   outputConfig?: AnthropicOutputConfig
 ): AnthropicBeta[] {
-  return isOpus47Model(model) &&
+  return isAdaptiveOnlyModel(model) &&
     outputConfig != null &&
     'task_budget' in outputConfig &&
     outputConfig.task_budget != null
@@ -216,31 +254,32 @@ function validateInvocationParamCompatibility({
   topP?: number | null;
   temperature?: number;
 }): void {
-  const opus47 = isOpus47Model(model);
-  if (opus47 && thinking.type === 'enabled') {
+  const adaptiveOnly = isAdaptiveOnlyModel(model);
+  if (adaptiveOnly && thinking.type === 'enabled') {
     throw new Error(
-      'thinking.type="enabled" is not supported for claude-opus-4-7; use thinking.type="adaptive" instead'
+      `thinking.type="enabled" is not supported for ${model}; use thinking.type="adaptive" instead`
     );
   }
-  if (opus47 && 'budget_tokens' in thinking) {
+  if (adaptiveOnly && 'budget_tokens' in thinking) {
     throw new Error(
-      'thinking.budget_tokens is not supported for claude-opus-4-7; use outputConfig.effort instead'
+      `thinking.budget_tokens is not supported for ${model}; use outputConfig.effort instead`
     );
   }
-  if (opus47) {
+  if (adaptiveOnly) {
     if (isSetSamplingValue(topK)) {
       throw new Error(
-        'topK is not supported for claude-opus-4-7; omit topK/topP/temperature or use model prompting instead'
+        `topK is not supported for ${model}; omit topK/topP/temperature or use model prompting instead`
       );
     }
-    if (isSetSamplingValue(topP) && topP !== 1) {
+    // The API still takes 0.99 here, so it is omitted like the default.
+    if (isSetSamplingValue(topP) && topP !== 1 && topP !== 0.99) {
       throw new Error(
-        'topP is not supported for claude-opus-4-7 when set to non-default values'
+        `topP is not supported for ${model} when set to non-default values`
       );
     }
     if (isNonDefaultTemperature(temperature)) {
       throw new Error(
-        'temperature is not supported for claude-opus-4-7 when set to non-default values'
+        `temperature is not supported for ${model} when set to non-default values`
       );
     }
   }
@@ -275,7 +314,7 @@ function getSamplingParams({
   top_k?: number;
   top_p?: number;
 } {
-  if (isThinkingEnabled(thinking) || isOpus47Model(model)) {
+  if (isThinkingEnabled(thinking) || isAdaptiveOnlyModel(model)) {
     return {};
   }
   return {
@@ -466,6 +505,11 @@ type CustomAnthropicInvocationParams = {
   output_config?: AnthropicOutputConfig;
 };
 
+type StructuredOutputSchema<RunOutput extends Record<string, unknown>> =
+  | InteropZodType<RunOutput>
+  | SerializableSchema<RunOutput>
+  | Record<string, unknown>;
+
 type AnthropicEmittedChunk = {
   chunk: ChatGenerationChunk;
   token: string;
@@ -479,12 +523,19 @@ export class CustomAnthropic extends ChatAnthropicMessages {
   inferenceGeo?: string;
   contextManagement?: AnthropicContextManagementConfigParam;
   dropMismatchedThinkingBlocks?: boolean;
+  /** A client the host builds itself (Vertex AI) owns its headers. */
+  private readonly hasHostClient: boolean;
   constructor(fields?: CustomAnthropicInput) {
     super(fields);
     if (fields?.maxTokens == null) {
       this.maxTokens = resolveDefaultMaxTokens(this.model, this.maxTokens);
     }
-    this.dropMismatchedThinkingBlocks = fields?.dropMismatchedThinkingBlocks;
+    this.hasHostClient = fields?.createClient != null;
+    // Summaries, pruning and tool changes edit earlier turns, which these
+    // models may answer with a 400 unless told to drop the affected blocks.
+    this.dropMismatchedThinkingBlocks =
+      fields?.dropMismatchedThinkingBlocks ??
+      (!this.hasHostClient && bindsThinkingByDefault(this.model));
     this.resetTokenEvents();
     this.setDirectFields(fields);
     this._lc_stream_delay = resolveStreamDelay(fields?._lc_stream_delay);
@@ -544,10 +595,23 @@ export class CustomAnthropic extends ChatAnthropicMessages {
     const requestedThinking = this.thinkingExplicitlySet
       ? this.thinking
       : undefined;
+    // Omitting `thinking` on these models means adaptive, so the binding can
+    // be sent with it spelled out.
+    const effectiveThinking: Anthropic.ThinkingConfigParam | undefined =
+      requestedThinking ??
+      (bindsThinkingByDefault(this.model) ? { type: 'adaptive' } : undefined);
     const bindsThinking =
       this.dropMismatchedThinkingBlocks === true &&
-      requestedThinking != null &&
-      isThinkingEnabled(requestedThinking);
+      effectiveThinking != null &&
+      isThinkingEnabled(effectiveThinking);
+    const betas = combineBetas(
+      this.betas,
+      callOptions?.betas,
+      toolBetas,
+      compactionBetas,
+      taskBudgetBetas,
+      bindsThinking ? [THINKING_BINDING_BETA] : undefined
+    );
     const sharedParams = {
       tools: formattedTools,
       tool_choice,
@@ -555,21 +619,20 @@ export class CustomAnthropic extends ChatAnthropicMessages {
       // `{ type: 'disabled' }` (an unsupported param on some models) by default.
       thinking: bindsThinking
         ? ({
-          ...requestedThinking,
           block_binding: { prefix_mismatch_behavior: 'drop_block' },
+          ...effectiveThinking,
         } as BoundThinkingConfig)
         : requestedThinking,
       context_management: contextManagement,
       ...this.invocationKwargs,
       container: callOptions?.container,
-      betas: combineBetas(
-        this.betas,
-        callOptions?.betas,
-        toolBetas,
-        compactionBetas,
-        taskBudgetBetas,
-        bindsThinking ? [THINKING_BINDING_BETA] : undefined
-      ),
+      betas:
+        betas.length > 0 && !this.hasHostClient
+          ? combineBetas(
+            betas,
+            getHeaderBetas(this.clientOptions.defaultHeaders)
+          )
+          : betas,
       output_config: mergedOutputConfig,
       inference_geo: inferenceGeo,
       mcp_servers: callOptions?.mcp_servers,
@@ -599,6 +662,52 @@ export class CustomAnthropic extends ChatAnthropicMessages {
       }),
       ...sharedParams,
     };
+  }
+
+  /**
+   * Upstream forces the schema's tool, which these models reject. They use
+   * native JSON output instead, or an unforced tool when the caller asked for
+   * function calling.
+   */
+  override withStructuredOutput<
+    RunOutput extends Record<string, unknown> = Record<string, unknown>,
+  >(
+    outputSchema: StructuredOutputSchema<RunOutput>,
+    config?: StructuredOutputMethodOptions<false>
+  ): Runnable<BaseLanguageModelInput, RunOutput>;
+  override withStructuredOutput<
+    RunOutput extends Record<string, unknown> = Record<string, unknown>,
+  >(
+    outputSchema: StructuredOutputSchema<RunOutput>,
+    config?: StructuredOutputMethodOptions<true>
+  ): Runnable<BaseLanguageModelInput, { raw: BaseMessage; parsed: RunOutput }>;
+  override withStructuredOutput<
+    RunOutput extends Record<string, unknown> = Record<string, unknown>,
+  >(
+    outputSchema: StructuredOutputSchema<RunOutput>,
+    config?: StructuredOutputMethodOptions<boolean>
+  ): Runnable<
+    BaseLanguageModelInput,
+    RunOutput | { raw: BaseMessage; parsed: RunOutput }
+  > {
+    const options = config as StructuredOutputMethodOptions<false> | undefined;
+    if (!rejectsForcedToolUse(this.model)) {
+      return super.withStructuredOutput<RunOutput>(outputSchema, options);
+    }
+    if (options?.method == null && options?.strict == null) {
+      return super.withStructuredOutput<RunOutput>(outputSchema, {
+        ...options,
+        method: 'jsonSchema',
+      });
+    }
+    // Upstream leaves the tool unforced only when it sees thinking turned on.
+    const { thinking } = this;
+    this.thinking = { type: 'adaptive' };
+    try {
+      return super.withStructuredOutput<RunOutput>(outputSchema, options);
+    } finally {
+      this.thinking = thinking;
+    }
   }
 
   resetTokenEvents(): void {
@@ -682,7 +791,14 @@ export class CustomAnthropic extends ChatAnthropicMessages {
       content,
       additionalKwargs
     );
-    const { role: _role, type: _type, ...rest } = additionalKwargs;
+    const {
+      role: _role,
+      type: _type,
+      input_transformations: _transformations,
+      ...rest
+    } = additionalKwargs as typeof additionalKwargs & {
+      input_transformations?: unknown;
+    };
     return { generations, llmOutput: rest };
   }
 
@@ -796,7 +912,8 @@ export class CustomAnthropic extends ChatAnthropicMessages {
           (token === '' &&
             (chunk.usage_metadata != null ||
               chunk.id != null ||
-              chunk.additional_kwargs.container != null))
+              chunk.additional_kwargs.container != null ||
+              chunk.additional_kwargs[FINAL_DROPPED_THINKING_KEY] != null))
         ) {
           yield {
             text: '',

@@ -51,6 +51,7 @@ import {
   jsonSchemaToGeminiParameters,
   schemaToGenerativeAIParameters,
 } from './zod_to_genai_parameters';
+import { isGemini3PlusModel, rejectsModelTurnPrefill } from './versions';
 import { toLangChainContent } from '@/messages/langchain';
 import { GoogleGenerativeAIToolType } from '../types';
 
@@ -117,15 +118,6 @@ function createGoogleFunctionResponsePart({
  * @returns The result of invoking fn.
  */
 export const iife = <T>(fn: () => T): T => fn();
-
-/** `gemini-3`, `gemini-3.8-flash`, `gemini-4-argon`, and any later major version. */
-const GEMINI_3_PLUS_PATTERN = /^gemini-(?:[3-9]|[1-9]\d+)(?:[.-]|$)/;
-
-/** Whether `model` (optionally `models/` or provider prefixed) is Gemini 3 or later. */
-export function isGemini3PlusModel(model?: string): boolean {
-  const modelId = model?.toLowerCase().split('/').pop() ?? '';
-  return GEMINI_3_PLUS_PATTERN.test(modelId);
-}
 
 export function getMessageAuthor(message: BaseMessage): string {
   const type = message._getType();
@@ -606,9 +598,18 @@ export function convertMessageContentToParts(
   if (replayParts != null) return replayParts as Part[];
 
   let functionCalls: GoogleFunctionCallPart[] = [];
-  const storedSignatures = message.additional_kwargs[_FUNCTION_CALL_THOUGHT_SIGNATURES_MAP_KEY] as Record<string, string> | undefined;
-  let functionThoughtSignatures = storedSignatures != null && Object.keys(storedSignatures).length > 0 ? storedSignatures : undefined;
-  if (Object.hasOwn(message.additional_kwargs, GEMINI_PARTS) && message.additional_kwargs[GEMINI_REPLAY_UNSUPPORTED] !== true) functionThoughtSignatures = {};
+  const storedSignatures = message.additional_kwargs[
+    _FUNCTION_CALL_THOUGHT_SIGNATURES_MAP_KEY
+  ] as Record<string, string> | undefined;
+  let functionThoughtSignatures =
+    storedSignatures != null && Object.keys(storedSignatures).length > 0
+      ? storedSignatures
+      : undefined;
+  if (
+    Object.hasOwn(message.additional_kwargs, GEMINI_PARTS) &&
+    message.additional_kwargs[GEMINI_REPLAY_UNSUPPORTED] !== true
+  )
+    functionThoughtSignatures = {};
 
   if (isAIMessage(message) && (message.tool_calls?.length ?? 0) > 0) {
     functionCalls = (message.tool_calls ?? []).map((tc) => {
@@ -731,69 +732,10 @@ export function convertBaseMessagesToContent(
 }
 
 /**
- * Gemini Flash generation from which Google rejects a request whose `contents`
- * end with a `model`-role turn (a "prefill"). Every Flash release from 3.6
- * onward enforces it, so the cutoff is derived from the model id rather than
- * enumerated - a new Flash model is covered on release with no change here.
- *
- * Scoped to Flash deliberately: dropping the turn silently degrades a working
- * prefill into a fresh generation, so the rule only widens where Google
- * documents the restriction. Lines that reject it without matching the cutoff
- * are listed in {@link NO_PREFILL_GEMINI_MODELS}.
- * @see https://ai.google.dev/gemini-api/docs/latest-model#api-changes-and-parameter-updates
- */
-const NO_PREFILL_FLASH_MIN_VERSION = { major: 3, minor: 6 } as const;
-
-/**
- * `gemini-<major>[.<minor>]-flash`, with optional suffixes (`-latest`, `-lite`).
- * Google ships both forms — `gemini-3.7-flash` and the major-only
- * `gemini-3-flash-preview` — so the minor component is optional and an omitted
- * one reads as `.0`.
- */
-const GEMINI_FLASH_VERSION_PATTERN = /^gemini-(\d+)(?:\.(\d+))?-flash(?:$|-)/;
-
-/**
- * Models that reject prefill outside the Flash version cutoff
- * ({@link NO_PREFILL_FLASH_MIN_VERSION}). Gemini 3.5 Flash-Lite enforces the
- * restriction while its sibling Gemini 3.5 Flash still accepts a trailing model
- * turn, so the 3.5 generation cannot be expressed as a version cutoff. Gemini 4
- * Argon is not a Flash model; its histories cannot end in a `model` turn.
- * @see https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-argon
- */
-const NO_PREFILL_GEMINI_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-4-argon',
-  'gemini-4-hydrogen',
-] as const;
-
-export function rejectsModelTurnPrefill(model?: string): boolean {
-  if (model == null || model === '') {
-    return false;
-  }
-  const modelId = model.toLowerCase().split('/').pop() ?? '';
-  const listed = NO_PREFILL_GEMINI_MODELS.some(
-    (id) => modelId === id || modelId.startsWith(`${id}-`)
-  );
-  if (listed) {
-    return true;
-  }
-  const match = GEMINI_FLASH_VERSION_PATTERN.exec(modelId);
-  if (!match) {
-    return false;
-  }
-  const major = Number(match[1]);
-  const minor = Number(match[2] || '0');
-  if (major !== NO_PREFILL_FLASH_MIN_VERSION.major) {
-    return major > NO_PREFILL_FLASH_MIN_VERSION.major;
-  }
-  return minor >= NO_PREFILL_FLASH_MIN_VERSION.minor;
-}
-
-/**
  * Drops trailing `model`-role turns for models that reject prefill (see
  * {@link rejectsModelTurnPrefill}). Such a turn is only produced by prefill
- * flows (e.g. editing an assistant reply and resubmitting); these models return
- * HTTP 400 for it, so we drop it and let the model generate fresh from the
+ * flows (e.g. editing an assistant reply and resubmitting); these models do not
+ * support it, so we drop it and let the model generate fresh from the
  * preceding user turn. No-op for every other model, preserving working prefill.
  */
 export function dropUnsupportedModelTurnPrefill<T extends { role: string }>(
@@ -985,7 +927,11 @@ export function convertResponseContentToChatGenerationChunk(
     }),
     generationInfo,
   });
-  captureGeminiReplayParts(chunk.message, candidateContent?.parts ?? [], extra.model);
+  captureGeminiReplayParts(
+    chunk.message,
+    candidateContent?.parts ?? [],
+    extra.model
+  );
   return chunk;
 }
 
@@ -1128,7 +1074,11 @@ export function mapGenerateContentResultToChatResult(
     }),
     generationInfo,
   };
-  captureGeminiReplayParts(generation.message, candidateContent?.parts ?? [], extra?.model);
+  captureGeminiReplayParts(
+    generation.message,
+    candidateContent?.parts ?? [],
+    extra?.model
+  );
   return {
     generations: [generation],
     llmOutput: {

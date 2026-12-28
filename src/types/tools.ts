@@ -146,8 +146,16 @@ export type ToolNodeOptions = {
   ) => Promise<boolean | void>;
   /** Tool registry for lazy computation of programmatic tools and tool search */
   toolRegistry?: LCToolRegistry;
+  /** Returns the owning agent's live tool registry (tracks post-construction replacements such as toolAdditions). */
+  getToolRegistry?: () => LCToolRegistry | undefined;
   /** Returns the owning agent's currently discovered deferred tool names. */
   getDiscoveredToolNames?: () => readonly string[];
+  /** Opens the owning agent for the definitions a batch's results return, in the current run. */
+  openToolAdditions?: () => (definitions: readonly LCTool[]) => void;
+  /** Returns the definitions added to the owning agent during this run, by name. */
+  getToolAdditions?: () => ReadonlyMap<string, LCTool>;
+  /** The agent binds the dispatcher tool; its calls are unwrapped to their target before anything else reads them. */
+  toolDispatch?: boolean | ToolDispatchOptions;
   /** Reference to Graph's sessions map for automatic session injection */
   sessions?: ToolSessionMap;
   /** Partition within `sessions` used by this agent's code tools. */
@@ -590,6 +598,12 @@ export type LCTool = {
   serverName?: string;
   /** Tool type classification */
   toolType?: 'builtin' | 'mcp' | 'action';
+  /**
+   * The tool stays bound but every call fails with a tool error before hooks,
+   * approval, or execution, so a host can switch it off without changing the
+   * provider's `tools` parameter (and its prompt cache).
+   */
+  disabled?: { reason?: string };
 };
 
 /** Single tool call within a batch request for event-driven execution */
@@ -620,6 +634,17 @@ export type ToolCallRequest = {
    * continuity): the hint identifies the durable server-side runtime session.
    */
   runtimeSessionHint?: string;
+  /**
+   * Set when this call is sent again after the run paused for its question. The
+   * arguments are the ones it was first sent with.
+   */
+  inputResponse?: {
+    answer: Record<string, unknown>;
+    /** The `state` the host returned with the question. */
+    state?: string;
+    /** Which question this answers, starting at 1. */
+    round: number;
+  };
 };
 
 /**
@@ -707,6 +732,12 @@ export type OutcomePatch = {
   to: string;
 };
 
+/**
+ * Why a tool call failed. `environment`: the tool's environment failed (no capacity, a
+ * quarantined or unavailable worker, an interrupted or expired run), not the call itself.
+ */
+export type ToolErrorKind = 'environment';
+
 /** Result for a single tool call in event-driven execution */
 export type ToolExecuteResult = {
   /** Matches ToolCallRequest.id */
@@ -722,6 +753,24 @@ export type ToolExecuteResult = {
   /** Error message if status is 'error' */
   errorMessage?: string;
   /**
+   * Classifies an error result. An `environment` failure is shown to the model without the
+   * instruction to fix its mistakes, since retrying a different call would not help.
+   */
+  errorKind?: ToolErrorKind;
+  /**
+   * Set on an error result when the tool stopped to ask something and can be
+   * called again with the answer. Where the run can pause, it does, and the call
+   * comes back with `inputResponse`. Everywhere else this is an ordinary error, so
+   * `errorMessage` must tell the model that nobody could answer.
+   * See `docs/tool-input.md`.
+   */
+  inputRequired?: {
+    /** What to show whoever answers. Published with the pause. */
+    request: Record<string, unknown>;
+    /** Opaque value to get back with the answer. Saved with the pause, never published. */
+    state?: string;
+  };
+  /**
    * Settled human-readable label for this call, replacing the model-authored
    * `intent` arg in the UI. Full replacement; wins over `outcome_patch`.
    */
@@ -735,6 +784,13 @@ export type ToolExecuteResult = {
    * Generic mechanism: any tool execution handler can use this.
    */
   injectedMessages?: InjectedMessage[];
+  /**
+   * Definitions to add to the agent that made this call, from its next model call until the run
+   * ends. Ignored on an error result. They go after every tool the agent already has, and a
+   * name that is already taken is skipped, so an addition never replaces or removes a tool.
+   * The host runs them through `ON_TOOL_EXECUTE`. See `docs/tool-additions.md`.
+   */
+  toolAdditions?: LCTool[];
 };
 
 /** Map of tool names to tool definitions */
@@ -1287,6 +1343,11 @@ export type ProgrammaticHookContext = {
   registry: import('@/hooks').HookRegistry | undefined;
   /** A detached HITL child must never execute an inner tool if its policy hook fails. */
   failClosedOnHookError?: boolean;
+  /**
+   * Foreground approval is on, so an inner call whose policy hook fails must be denied: the
+   * bridge cannot raise the approval prompt a direct call would get.
+   */
+  denyOnHookError?: boolean;
   runId: string;
   threadId?: string;
   agentId?: string;
@@ -1311,6 +1372,20 @@ export type ToolSearchParams = {
   mcpServer?: string | string[];
   /** Format for MCP tool names: 'full' (tool_mcp_server) or 'base' (tool only). Default: 'full' */
   mcpNameFormat?: McpNameFormat;
+  /**
+   * The agent's `AgentInputs.toolDispatch`. Results then carry full names and
+   * parameter schemas and tell the model to call found tools through the
+   * dispatcher; a deferred tool `canDispatch` rejects is offered only to code
+   * execution when it allows that caller, else not at all.
+   */
+  toolDispatch?: boolean | ToolDispatchOptions;
+  /**
+   * How much of the query a tool has to cover to be loaded, from 0 to 1; rare words count more.
+   * Default: 0.15. Below 0.25 only the best match is loaded, and only when there is no better one.
+   * A tool that the query names is always loaded.
+   * With 0 the rule is off: every match is loaded and nothing is said about how well it fits.
+   */
+  minCoverage?: number;
 };
 
 /** Simplified tool metadata for search purposes */
@@ -1331,6 +1406,10 @@ export type ToolSearchResult = {
 /** Response from the tool search operation */
 export type ToolSearchResponse = {
   tool_references: ToolSearchResult[];
+  /** Set when no tool matches well: the only reference is a weak one, or there is none. */
+  fit?: 'weak' | 'none';
+  /** Names of the closest tools that are not in `tool_references`. */
+  possibly_related?: string[];
   total_tools_searched: number;
   pattern_used: string;
 };
@@ -1523,3 +1602,9 @@ export type ToolSessionContext = CodeSessionContext;
  * Keys are tool constants (e.g., Constants.EXECUTE_CODE, Constants.PROGRAMMATIC_TOOL_CALLING).
  */
 export type ToolSessionMap = Map<string, ToolSessionContext>;
+
+/** Host policy for the `call_tool` dispatcher. */
+export type ToolDispatchOptions = {
+  /** Deferred tools the dispatcher may reach; a rejected target is answered with an error before hooks and execution. All when unset. */
+  canDispatch?: (toolName: string) => boolean;
+};

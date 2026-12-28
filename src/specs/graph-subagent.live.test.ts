@@ -12,6 +12,7 @@ import type { RunnableConfig } from '@langchain/core/runnables';
 import type * as t from '@/types';
 import { Constants, GraphEvents, Providers } from '@/common';
 import { StandardGraph } from '@/graphs/Graph';
+import { OPENAI_LIVE_TEST_MODEL } from '@/utils/llmConfig';
 import { Run } from '@/run';
 
 jest.setTimeout(180_000);
@@ -25,6 +26,8 @@ type LiveProviderCase = {
   provider: Providers;
   model: string;
   apiKey?: string;
+  /** What keeps a short, exact answer inside the 64-token limit. */
+  sampling: Record<string, unknown>;
 };
 
 const LIVE_PROVIDER_CASES: readonly LiveProviderCase[] = [
@@ -34,12 +37,15 @@ const LIVE_PROVIDER_CASES: readonly LiveProviderCase[] = [
     model:
       process.env.ANTHROPIC_GRAPH_SUBAGENT_LIVE_MODEL ?? 'claude-haiku-4-5',
     apiKey: process.env.ANTHROPIC_API_KEY,
+    sampling: { temperature: 0 },
   },
   {
-    label: 'OpenAI GPT-4.1 mini',
+    label: 'OpenAI',
     provider: Providers.OPENAI,
-    model: process.env.OPENAI_GRAPH_SUBAGENT_LIVE_MODEL ?? 'gpt-4.1-mini',
+    model:
+      process.env.OPENAI_GRAPH_SUBAGENT_LIVE_MODEL ?? OPENAI_LIVE_TEST_MODEL,
     apiKey: process.env.OPENAI_API_KEY,
+    sampling: { reasoning: { effort: 'none' } },
   },
 ];
 
@@ -92,7 +98,7 @@ function createLiveAgent(
     clientOptions: {
       modelName: testCase.model,
       apiKey: testCase.apiKey,
-      temperature: 0,
+      ...testCase.sampling,
       maxTokens: 64,
       streaming: true,
       streamUsage: true,

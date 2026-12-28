@@ -473,21 +473,9 @@ export async function* smoothStream<TEmit>({
       hasEmittedText = true;
       lastVisibleTextAt = Date.now();
 
-      if (item.atomic === true) {
-        bufferedTextLength = Math.max(
-          0,
-          bufferedTextLength - current.textLength
-        );
-        notifyProducerForSpace();
-        current = undefined;
-        yield item.emit({ text: item.text, isFirst: true, isLast: true });
-        continue;
-      }
-
-      /** One cadence tick drains up to the adaptive budget ACROSS queued
-       * items, so token-sized provider deltas coalesce instead of costing a
-       * full tick each; passthrough items flush free mid-batch (FIFO), and
-       * atomic items end the batch to take their own tick. */
+      /** Share one tick across queued deltas. Atomic items must stay whole,
+       * but small reasoning deltas can share the same character budget.
+       * Passthrough items still flush free in FIFO order. */
       let consumed = 0;
       while (consumed < tickBudget) {
         if (isSignalAborted(signal)) {
@@ -524,15 +512,16 @@ export async function* smoothStream<TEmit>({
           current = undefined;
           continue;
         }
-        if (batchItem.atomic === true) {
+        const remainingText = batchItem.text.slice(headOffset);
+        const available = tickBudget - consumed;
+        // An oversized atomic item can always make progress on a fresh tick.
+        if (batchItem.atomic === true && consumed > 0 && remainingText.length > available) {
           break;
         }
-
-        const remainingText = batchItem.text.slice(headOffset);
-        const pieceLength = findStreamChunkBoundary(
-          remainingText,
-          tickBudget - consumed
-        );
+        const pieceLength =
+          batchItem.atomic === true
+            ? remainingText.length
+            : findStreamChunkBoundary(remainingText, available);
         const pieceEnd = headOffset + pieceLength;
         const piece = batchItem.text.slice(headOffset, pieceEnd);
         const isFirst = headOffset === 0;

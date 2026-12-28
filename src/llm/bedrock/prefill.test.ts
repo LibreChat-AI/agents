@@ -1,13 +1,13 @@
 import {
+  ConverseCommand,
+  ConverseStreamCommand,
+} from '@aws-sdk/client-bedrock-runtime';
+import {
   AIMessage,
   HumanMessage,
   SystemMessage,
   ToolMessage,
 } from '@langchain/core/messages';
-import {
-  ConverseCommand,
-  ConverseStreamCommand,
-} from '@aws-sdk/client-bedrock-runtime';
 import type {
   BedrockRuntimeClient,
   Message,
@@ -33,6 +33,8 @@ describe('stripUnsupportedConversePrefill', () => {
     'global.anthropic.claude-haiku-5-5',
     'eu.anthropic.claude-sonnet-5',
     'anthropic.claude-opus-5-5-v1:0',
+    'global.anthropic.claude-opus-5-6',
+    'us.anthropic.claude-sonnet-5-6',
     'anthropic.claude-fable-5-1',
     'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.anthropic.claude-sonnet-5',
   ])('strips trailing assistant turns for %s', (model) => {

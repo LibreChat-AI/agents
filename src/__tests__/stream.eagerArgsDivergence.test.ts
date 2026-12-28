@@ -78,6 +78,8 @@ function createGraph(overrides: Partial<StandardGraph> = {}): StandardGraph {
     toolOutputReferences: undefined,
     sessions: new Map(),
     toolCallStepIds: new Map(),
+    hasToolCallStep: (toolCallId: string): boolean =>
+      graph.toolCallStepIds.has(toolCallId),
     messageIdsByStepKey: new Map(),
     messageStepHasToolCalls: new Map(),
     prelimMessageIdsByStepKey: new Map(),

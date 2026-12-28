@@ -10,7 +10,9 @@ import {
 import {
   resolveIntraTurnRetainTokens,
   splitAtRecencyBoundary,
+  getTurnSafeStarts,
 } from '@/messages/recency';
+import { Providers } from '@/common';
 
 describe('resolveIntraTurnRetainTokens', () => {
   it('prefers an explicit budget and otherwise retains 16% of context', () => {
@@ -892,5 +894,75 @@ describe('pruned windows that begin inside a tool-running turn', () => {
     const split = splitAtRecencyBoundary(messages, {turns: 0, tokens: 30, tokenCounter: () => 10});
     expect(split.head).toBe(messages);
     expect(split.tail).toEqual([]);
+  });
+});
+
+describe('getTurnSafeStarts', () => {
+  const call = new AIMessage({
+    content: '',
+    tool_calls: [{ id: 'call-1', name: 'search', args: {} }],
+  });
+  const legacyCall = new AIMessage({
+    content: '',
+    additional_kwargs: {
+      function_call: { name: 'search', arguments: '{}' },
+    },
+  });
+  const result = new ToolMessage({ tool_call_id: 'call-1', content: 'found' });
+
+  it.each([
+    ['a system reminder', call, [new SystemMessage('Reminder.'), result]],
+    [
+      'a legacy function result',
+      legacyCall,
+      [new FunctionMessage({ name: 'search', content: 'found' })],
+    ],
+    [
+      'a generic tool result',
+      call,
+      [
+        Object.assign(new ChatMessage({ role: 'tool', content: 'found' }), {
+          tool_call_id: 'call-1',
+        }),
+      ],
+    ],
+  ])(
+    'starts nothing on a message sent before %s of an earlier call',
+    (_, opener, rest) => {
+      const { starts } = getTurnSafeStarts(
+        [
+          new HumanMessage('Investigate.'),
+          opener,
+          new HumanMessage('Also check the logs.'),
+          ...rest,
+        ],
+        Providers.OPENAI
+      );
+
+      expect(starts).not.toContain(2);
+    }
+  );
+
+  it('starts a turn answered by a generic assistant message with a server result', () => {
+    const { turnStarts } = getTurnSafeStarts(
+      [
+        new HumanMessage('Hello'),
+        new AIMessage('Hi'),
+        new HumanMessage('Search the web.'),
+        new ChatMessage({
+          role: 'assistant',
+          content: [
+            {
+              type: 'web_search_tool_result',
+              tool_use_id: 'srvtoolu_1',
+              content: [],
+            },
+          ],
+        }),
+      ],
+      Providers.ANTHROPIC
+    );
+
+    expect([...turnStarts]).toEqual([0, 2]);
   });
 });

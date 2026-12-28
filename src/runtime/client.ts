@@ -12,6 +12,8 @@ import type {
   RunInterruptResult,
   RunStep,
   RunStepClosedEvent,
+  HookEvent,
+  HookPhase,
 } from '@/index';
 import type {
   RemoteSdkHostServices,
@@ -289,9 +291,17 @@ export async function createRemoteSdkRun({
     snapshot = undefined;
     let settled = false;
     const hostInvocations = new Set<Promise<unknown>>();
-    const advertisedHooks = HOOK_EVENTS.filter(
-      (event) => config.hooks?.hasHookFor(event, identity.runId) === true
-    );
+    const listHooks = (phase: HookPhase): HookEvent[] =>
+      HOOK_EVENTS.filter((event) => {
+        const matchers = config.hooks?.getMatchers(event, identity.runId) ?? [];
+        return matchers.some(
+          ({ final = false }) => final === (phase === 'final')
+        );
+      });
+    const advertisedHooks = {
+      ordinary: listHooks('ordinary'),
+      final: listHooks('final'),
+    };
     let hostFileChannel: ReturnType<typeof createHostFileChannel> | undefined;
     let hostModelChannel: ReturnType<typeof createHostModelChannel> | undefined;
     const result = new Promise<RemoteSdkSnapshot>((resolve, reject) => {
@@ -428,17 +438,22 @@ export async function createRemoteSdkRun({
             const args = data as {
               input: Parameters<typeof executeHooks>[0]['input'] | undefined;
               matchQuery?: string;
+              phase?: HookPhase;
             };
-            if (
-              args.input == null ||
-              !advertisedHooks.includes(args.input.hook_event_name)
-            )
+            const event = args.input?.hook_event_name;
+            const ordinary =
+              event != null && advertisedHooks.ordinary.includes(event);
+            const final =
+              event != null && advertisedHooks.final.includes(event);
+            if (args.input == null || (!ordinary && !final))
               throw new Error('Host hook is not enabled');
             return executeHooks({
               registry: config.hooks,
               input: { ...args.input, runId: identity.runId, threadId },
               matchQuery: args.matchQuery,
               sessionId: identity.runId,
+              /** A hook added since the start may belong to a phase nobody asks for. */
+              phase: ordinary && final ? args.phase : undefined,
               signal: execution.signal,
             });
           }
@@ -572,7 +587,10 @@ export async function createRemoteSdkRun({
             GraphEvents.ON_REASONING_DELTA,
           ]),
         ].filter((name) => name !== GraphEvents.ON_TOOL_EXECUTE),
-        hooks: advertisedHooks,
+        hooks: advertisedHooks.ordinary,
+        ...(advertisedHooks.final.length && {
+          finalHooks: advertisedHooks.final,
+        }),
         checkpoint: Boolean(saver),
         humanInTheLoop: config.humanInTheLoop,
         streamLimits: config.streamLimits,
@@ -594,6 +612,7 @@ export async function createRemoteSdkRun({
               builderModel?: number;
               modelAdmission?: number;
               modelAdmissionWithProviderText?: number;
+              finalHooks?: number;
             }
           | null
           | undefined;
@@ -617,6 +636,8 @@ export async function createRemoteSdkRun({
           throw new Error('Worker host model capability unavailable');
         if (providerText && capabilities.providerText !== 1)
           throw new Error('Worker provider policy capability unavailable');
+        if (advertisedHooks.final.length && capabilities.finalHooks !== 1)
+          throw new Error('Worker final hook capability unavailable');
         if (descriptors.length) {
           if (capabilities.hostTools !== 2)
             throw new Error('Worker host tool capability unavailable');

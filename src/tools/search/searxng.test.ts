@@ -173,4 +173,41 @@ describe('SearXNG search options', () => {
     );
     expect(lastParams().engines).toBe('startpage');
   });
+
+  it('keeps the other results when an image row has no absolute page URL', async () => {
+    mockedAxios.get.mockResolvedValue({
+      data: {
+        results: [
+          { title: 'Page', url: 'https://example.com/page' },
+          { title: 'No page', img_src: 'https://cdn.example.com/a.png' },
+          {
+            title: 'Relative page',
+            url: '/gallery/b',
+            img_src: 'https://cdn.example.com/b.png',
+          },
+          {
+            title: 'Full page',
+            url: 'https://example.com/c',
+            img_src: 'https://cdn.example.com/c.png',
+          },
+        ],
+      },
+    });
+    const searchAPI = createSearchAPI({
+      searchProvider: 'searxng',
+      searxngInstanceUrl: INSTANCE_URL,
+    });
+
+    const result = await searchAPI.getSources({ query: 'typescript' });
+
+    expect(result.success).toBe(true);
+    expect(result.data?.organic).toHaveLength(4);
+    expect(
+      result.data?.images?.map(({ title, source }) => [title, source])
+    ).toEqual([
+      ['No page', ''],
+      ['Relative page', ''],
+      ['Full page', 'example.com'],
+    ]);
+  });
 });
