@@ -144,6 +144,11 @@ import {
   getSubagentHostArgsDigest,
 } from './hostArgs';
 import {
+  isAskUserQuestionInterrupt,
+  isBackgroundDenyMode,
+  isToolInputInterrupt,
+} from '@/types/hitl';
+import {
   executeHooks,
   HookRegistry,
   TOOL_APPROVAL_EXECUTION_SCOPE_CONFIG_KEY,
@@ -167,7 +172,6 @@ import {
   createChildGraphPlan,
   isGraphSubagentConfig,
 } from './childGraphConfig';
-import { isAskUserQuestionInterrupt, isBackgroundDenyMode } from '@/types/hitl';
 import { cloneToolApprovalInterruptPayload } from '@/hitl/approvalReview';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { stripRunStepResumeState } from '@/tools/runStepResume';
@@ -949,7 +953,9 @@ function scopePayload(
   payload: unknown,
   scope: SubagentInterruptScope
 ): unknown {
-  return isToolApprovalPayload(payload) || isAskUserQuestionInterrupt(payload)
+  return isToolApprovalPayload(payload) ||
+    isAskUserQuestionInterrupt(payload) ||
+    isToolInputInterrupt(payload)
     ? { ...payload, subagent: payload.subagent ?? scope }
     : payload;
 }

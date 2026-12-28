@@ -9,6 +9,7 @@ import type {
 } from '@/tools/subagent/SubagentReplay';
 import type { ToolOutputReferenceState } from '@/tools/toolOutputReferences';
 import type { ToolApprovalReviewEvidence } from '@/hitl/approvalReview';
+import type { PostToolBatchEntry } from '@/hooks/types';
 import {
   isToolNodeResumeState,
   isToolOutputReferenceState,
@@ -46,7 +47,38 @@ export interface SettledToolBatchResult {
   completionHandled?: boolean;
   referenceContent?: string;
   turn?: number;
+  /** What `PostToolBatch` hears about a call the host ran, once the batch is over. */
+  batchEntry?: PostToolBatchEntry;
 }
+
+/** A call the host has to send again, with what it was first sent with. */
+export interface WaitingToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  turn?: number;
+  /** What the tool asked, for whoever answers. */
+  request: Record<string, unknown>;
+  /** The host's own value. It stays in the checkpoint. */
+  state?: string;
+  round: number;
+  /** A person allowed exactly these arguments. */
+  approved: boolean;
+  /** The arguments as the model wrote them, when references were filled in. */
+  template?: Record<string, unknown>;
+  unresolved?: string[];
+}
+
+/** The part of a batch that waits, and what its finished calls left for its end. */
+export interface ToolInputPause {
+  id: string;
+  calls: WaitingToolCall[];
+  contexts: string[];
+  injected: BaseMessage[];
+}
+
+/** Saved beside the finished calls. A version that does not know it refuses the record. */
+export const TOOL_INPUT_PAUSE_KEY = 'tool_input_pause';
 
 export interface ToolBatchReplayRecord {
   owner: string;
@@ -92,6 +124,38 @@ const serializer = new MemorySaver().serde;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isWaitingToolCall(value: unknown): value is WaitingToolCall {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    typeof value.name === 'string' &&
+    isRecord(value.args) &&
+    (value.turn == null || Number.isSafeInteger(value.turn)) &&
+    isRecord(value.request) &&
+    (value.state == null || typeof value.state === 'string') &&
+    Number.isSafeInteger(value.round) &&
+    typeof value.approved === 'boolean' &&
+    (value.template == null || isRecord(value.template)) &&
+    (value.unresolved == null || Array.isArray(value.unresolved))
+  );
+}
+
+function isToolInputPause(value: unknown): value is ToolInputPause {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    Array.isArray(value.calls) &&
+    value.calls.length > 0 &&
+    value.calls.every(isWaitingToolCall) &&
+    Array.isArray(value.contexts) &&
+    value.contexts.every((context) => typeof context === 'string') &&
+    Array.isArray(value.injected) &&
+    value.injected.every((message) => isBaseMessage(message))
+  );
 }
 
 /** A command is saved as a plain object, which `isCommand` rejects since LangGraph 1.7. */
@@ -769,6 +833,7 @@ export async function restoreToolBatchReplayState(
   Array<{
     batch: string;
     results: Array<[string, SettledToolBatchResult]>;
+    pause?: ToolInputPause;
     turnState?: SubagentToolNodeResumeState;
     referenceState?: ToolOutputReferenceState;
   }>
@@ -787,6 +852,15 @@ export async function restoreToolBatchReplayState(
         );
         if (!Array.isArray(values)) {
           throw new Error('Invalid settled tool batch results');
+        }
+        const paused = values.findIndex(
+          (entry: unknown) =>
+            Array.isArray(entry) && entry[0] === TOOL_INPUT_PAUSE_KEY
+        );
+        const pause: unknown =
+          paused < 0 ? undefined : values.splice(paused, 1)[0][1];
+        if (paused >= 0 && !isToolInputPause(pause)) {
+          throw new Error('Invalid tool input pause');
         }
         const seen = new Set<string>();
         const results = values.map(
@@ -820,6 +894,7 @@ export async function restoreToolBatchReplayState(
                 typeof result.completionHandled !== 'boolean') ||
               (result.referenceContent != null &&
                 typeof result.referenceContent !== 'string') ||
+              (result.batchEntry != null && !isRecord(result.batchEntry)) ||
               (result.turn != null &&
                 (!Number.isSafeInteger(result.turn) || result.turn < 0)) ||
               !isRecord(result.proposal) ||
@@ -865,6 +940,7 @@ export async function restoreToolBatchReplayState(
         return {
           batch: record.batch,
           results,
+          pause: isToolInputPause(pause) ? pause : undefined,
           turnState: record.turnState,
           referenceState: record.referenceState,
         };
