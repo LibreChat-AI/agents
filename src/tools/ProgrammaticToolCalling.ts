@@ -2,6 +2,7 @@
 import { config } from 'dotenv';
 import { randomUUID } from 'node:crypto';
 import fetch, { RequestInit } from 'node-fetch';
+import { ToolMessage } from '@langchain/core/messages';
 import { tool, DynamicStructuredTool } from '@langchain/core/tools';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type { ProgrammaticToolCallingJsonSchema } from './ptcTimeout';
@@ -870,6 +871,48 @@ function normalizeToolInput(
   return input;
 }
 
+/** Read transport status before decoding any JSON in the tool's text. */
+function isProgrammaticToolError(result: unknown, mcp: boolean): boolean {
+  const value =
+    mcp && Array.isArray(result) && result.length === 2 ? result[0] : result;
+  if (ToolMessage.isInstance(value)) return value.status === 'error';
+  if (value == null || typeof value !== 'object') return false;
+
+  const record = value as Record<string, unknown>;
+  if (record.lc === 1 && record.type === 'constructor') {
+    const { id, kwargs } = record;
+    return (
+      Array.isArray(id) &&
+      id.length === 3 &&
+      id[0] === 'langchain_core' &&
+      id[1] === 'messages' &&
+      id[2] === 'ToolMessage' &&
+      kwargs != null &&
+      typeof kwargs === 'object' &&
+      'tool_call_id' in kwargs &&
+      typeof kwargs.tool_call_id === 'string' &&
+      'status' in kwargs &&
+      kwargs.status === 'error' &&
+      'content' in kwargs &&
+      (typeof kwargs.content === 'string' || Array.isArray(kwargs.content))
+    );
+  }
+  if (!mcp) return false;
+  if (record.isError === true && Array.isArray(record.content)) return true;
+  if (record.jsonrpc !== '2.0' || 'result' in record) return false;
+
+  const { id, error } = record;
+  return (
+    (id === null || typeof id === 'string' || typeof id === 'number') &&
+    error != null &&
+    typeof error === 'object' &&
+    'code' in error &&
+    Number.isInteger(error.code) &&
+    'message' in error &&
+    typeof error.message === 'string'
+  );
+}
+
 /**
  * Executes tools in parallel when requested by the API.
  * Uses Promise.all for parallel execution, catching individual errors.
@@ -936,12 +979,13 @@ export async function executeTools(
       });
 
       const isMCPTool = tool.mcp === true;
-      const unwrappedResult = unwrapToolResponse(result, isMCPTool);
+      const failed = isProgrammaticToolError(result, isMCPTool);
 
       return await finish({
         call_id: call.id,
-        result: unwrappedResult,
-        is_error: false,
+        result: unwrapToolResponse(result, isMCPTool),
+        is_error: failed,
+        ...(failed ? { error_message: 'Tool reported an error.' } : {}),
       });
     } catch (error) {
       return finish({
