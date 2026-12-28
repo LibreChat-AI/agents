@@ -414,6 +414,13 @@ export interface PreToolUseHookOutput extends BaseHookOutput {
   decision?: ToolDecision;
   reason?: string;
   /**
+   * Set beside `decision: 'ask'` when the hook could not judge the call and asks for that reason
+   * only. A person can still approve the call as shown. After an edit, an ordinary ask counts as
+   * answered, but one with `failed` refuses the call, because nothing has checked the new input.
+   * Without `ask` it has no effect, so a host that lets calls pass on a failure returns `allow`.
+   */
+  failed?: boolean;
+  /**
    * Replacement tool input. Merged into the pending tool call by the host.
    *
    * When multiple hooks set `updatedInput` within a single `executeHooks`
@@ -619,6 +626,8 @@ export interface AggregatedHookResult {
   stopDecision?: StopDecision;
   /** Reason from the hook that set the winning decision. */
   reason?: string;
+  /** True when a `PreToolUse` hook asked because it `failed`, whichever hook's reason won. */
+  failed?: true;
   /**
    * Replacement tool input from a `PreToolUse` hook.
    *

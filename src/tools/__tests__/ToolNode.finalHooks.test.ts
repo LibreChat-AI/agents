@@ -208,3 +208,86 @@ describe.each([
     }
   );
 });
+
+describe.each([
+  { path: 'direct', direct: true },
+  { path: 'event', direct: false },
+])('PreToolUse hooks on edited arguments ($path)', ({ direct }) => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  type Answer = () => PreToolUseHookOutput;
+  const ask: Answer = () => ({ decision: 'ask', reason: 'please confirm' });
+  const failed: Answer = () => ({ decision: 'ask', failed: true });
+  const allowed: Answer = () => ({ decision: 'allow', failed: true });
+  const broken: Answer = () => {
+    throw new Error('not reachable');
+  };
+  const edit = { type: 'edit', updatedInput: { command: 'edited' } };
+  const unchecked = 'The edited arguments could not be checked';
+
+  /** The hooks ask about the call as the model wrote it, and answer `answers` once it is edited. */
+  async function resume(
+    answers: Answer[],
+    decision: object,
+    first: Answer = ask
+  ): Promise<{ ran: unknown[]; content: unknown }> {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const ran = recordRuns();
+    const hooks = new HookRegistry();
+    hooks.register('PreToolUse', {
+      hooks: answers.map(
+        (answer) =>
+          async ({ toolInput }): Promise<PreToolUseHookOutput> =>
+            toolInput.command === 'original' ? first() : answer()
+      ),
+    });
+    const graph = new StateGraph(MessagesAnnotation)
+      .addNode('agent', () => ({ messages: [callMessage('a', 'original')] }))
+      .addNode('tools', createNode(direct, ran, hooks))
+      .addEdge(START, 'agent')
+      .addEdge('agent', 'tools')
+      .addEdge('tools', END)
+      .compile({ checkpointer: new MemorySaver() });
+    const config = { configurable: { thread_id: 'edited' } };
+    await graph.invoke({ messages: [] }, config);
+    expect(ran).toEqual([]);
+    const { messages } = await graph.invoke(
+      new Command({ resume: [decision] }),
+      config
+    );
+    return { ran, content: messages.at(-1)?.content };
+  }
+
+  it.each([
+    ['asks because it failed', [failed]],
+    ['asks because it failed, after one that asks', [ask, failed]],
+    ['throws', [broken]],
+    ['throws, beside one that asks', [ask, broken]],
+  ])('refuse the call when one %s', async (_name, answers) => {
+    const { ran, content } = await resume(answers, edit);
+    expect(content).toContain(unchecked);
+    expect(ran).toEqual([]);
+  });
+
+  it('keep the reason of a hook that denies the call', async () => {
+    const deny: Answer = () => ({ decision: 'deny', reason: 'not this one' });
+    const { ran, content } = await resume([failed, deny], edit);
+    expect(content).toContain('not this one');
+    expect(ran).toEqual([]);
+  });
+
+  it.each([
+    ['asks', [ask]],
+    ['allows the call although it failed', [allowed]],
+  ])('run the call when one %s', async (_name, answers) => {
+    const { ran } = await resume(answers, edit);
+    expect(ran).toEqual([{ command: 'edited' }]);
+  });
+
+  it('run the call as shown when a person approves it after a failure', async () => {
+    const { ran } = await resume([ask], { type: 'approve' }, failed);
+    expect(ran).toEqual([{ command: 'original' }]);
+  });
+});
