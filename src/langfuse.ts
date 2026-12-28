@@ -26,6 +26,8 @@ import type {
   Generation,
   LLMResult,
 } from '@langchain/core/outputs';
+import type { BaseCallbackHandler } from '@langchain/core/callbacks/base';
+import type { Callbacks } from '@langchain/core/callbacks/manager';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { Context, SpanContext } from '@opentelemetry/api';
 import type { ToolCall } from '@langchain/core/messages/tool';
