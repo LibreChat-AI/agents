@@ -735,15 +735,22 @@ describe('ProgrammaticToolCalling', () => {
         );
       });
 
-      it('filters out non-text blocks', () => {
-        const result = [
-          { type: 'text', text: 'Text content' },
-          { type: 'image', data: 'base64...' },
-          { type: 'text', text: 'More text' },
-        ];
-        expect(unwrapToolResponse(result, true)).toBe(
-          'Text content\nMore text'
-        );
+      it('keeps all blocks in order when text extraction would lose content', () => {
+        const text = { type: 'text', text: '{"ok":true}' };
+        const image = { type: 'image', data: 'YQ==', mimeType: 'image/png' };
+        const artifact = { type: 'file', name: 'host-only' };
+        const end = { type: 'text', text: 'end' };
+        for (const blocks of [
+          [text, image, end],
+          [image, text],
+          [image, image],
+        ]) {
+          expect(unwrapToolResponse(blocks, true)).toEqual(blocks);
+          expect(unwrapToolResponse([blocks], true)).toEqual(blocks);
+          expect(unwrapToolResponse([blocks, artifact], true)).toEqual(blocks);
+        }
+        expect(unwrapToolResponse([text], true)).toEqual({ ok: true });
+        expect(unwrapToolResponse([text, artifact], true)).toEqual({ ok: true });
       });
     });
 
