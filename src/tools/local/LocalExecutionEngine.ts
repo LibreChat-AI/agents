@@ -842,17 +842,17 @@ export async function spawnLocalProcess(
     };
 
     const handleChunk = (buf: Buffer, kind: 'stdout' | 'stderr'): void => {
+      if (overflowKilled) {
+        return;
+      }
       totalSpawnedBytes += buf.length;
       // hardKillBytes <= 0 means "no cap" per the public config contract
       // (see LocalExecutionConfig.maxSpawnedBytes). Skip the kill check
       // entirely in that case so a single byte doesn't terminate the run.
-      if (
-        hardKillBytes > 0 &&
-        totalSpawnedBytes > hardKillBytes &&
-        !overflowKilled
-      ) {
+      if (hardKillBytes > 0 && totalSpawnedBytes > hardKillBytes) {
         overflowKilled = true;
         killProcessTree(child);
+        closeOutput(child);
         return;
       }
       const current = kind === 'stdout' ? stdout : stderr;
@@ -1366,12 +1366,25 @@ function sigkill(child: ChildProcess): void {
   }
 }
 
+/**
+ * Stops reading from the child. On Windows a kill reaches only the shell, so
+ * a command it started keeps the pipes open: `close` never fires and its
+ * output keeps arriving. With the pipes closed, its next write fails.
+ */
+function closeOutput(child: ChildProcess): void {
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
 function killProcessTree(child: ChildProcess): void {
   sigterm(child);
   // Escalate to SIGKILL if the child is still alive after the grace
   // window. Use unref() so the timer doesn't keep the Node process
   // alive past the parent's natural exit.
-  const escalation = setTimeout(() => sigkill(child), SIGKILL_ESCALATION_MS);
+  const escalation = setTimeout(() => {
+    sigkill(child);
+    closeOutput(child);
+  }, SIGKILL_ESCALATION_MS);
   escalation.unref();
   child.once('close', () => clearTimeout(escalation));
 }
