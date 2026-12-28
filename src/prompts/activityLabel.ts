@@ -298,6 +298,11 @@ export function buildActivityLabelPrompt({
             let outcome: string;
             if (redacted) {
               outcome = redaction.redactionText;
+            } else if (entry.approvalDecision === 'respond') {
+              outcome = `NOT EXECUTED, the user replied: ${clip(
+                serializeForLabel(entry.toolOutput, charLimit),
+                charLimit
+              )}`;
             } else if (entry.status === 'error') {
               outcome = `ERROR: ${clip(entry.error ?? 'unknown error', charLimit)}`;
             } else {
@@ -411,6 +416,11 @@ export function buildActivityPhaseLabelPrompt({
             let outcome: string;
             if (entryRedacted) {
               outcome = redaction.redactionText;
+            } else if (entry.approvalDecision === 'respond') {
+              outcome = `NOT EXECUTED, the user replied: ${truncateForLabel(
+                serializeForLabel(entry.toolOutput, charLimit),
+                charLimit
+              )}`;
             } else if (entry.status === 'error') {
               outcome = `ERROR: ${truncateForLabel(
                 entry.error ?? 'unknown error',

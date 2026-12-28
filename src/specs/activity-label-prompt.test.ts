@@ -30,6 +30,24 @@ describe('buildActivityLabelPrompt redaction', () => {
     expect(prompt).toContain('SECRET_CONNECTION_STRING_LEAK');
   });
 
+  it('marks a user-responded entry as not executed, with the reply as outcome', () => {
+    const prompt = buildActivityLabelPrompt({
+      entries: [
+        {
+          toolName: 'create_agent',
+          toolInput: { subject: 'math tutor' },
+          toolOutput: 'could you do it in english?',
+          status: 'success',
+          approvalDecision: 'respond',
+        },
+      ],
+      charLimit: 600,
+    });
+    expect(prompt).toContain(
+      'NOT EXECUTED, the user replied: could you do it in english?'
+    );
+  });
+
   it('redacts every outcome when tool-output tracing is globally disabled', () => {
     const redaction = resolveToolOutputTracingConfig({
       toolOutputTracing: { enabled: false },

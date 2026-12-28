@@ -2386,6 +2386,63 @@ describe('ToolNode HITL — PostToolBatch hook', () => {
     expect(captured![1].error).toContain('boom');
   });
 
+  it('marks a respond decision on the entry so batch hooks do not report it as executed', async () => {
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data) => {
+        if (event !== 'on_tool_execute') {
+          return;
+        }
+        const request = data as {
+          toolCalls: t.ToolCallRequest[];
+          resolve: (r: t.ToolExecuteResult[]) => void;
+        };
+        request.resolve([]);
+      });
+
+    const registry = new HookRegistry();
+    registry.register('PreToolUse', {
+      hooks: [async (): Promise<PreToolUseHookOutput> => ({ decision: 'ask' })],
+    });
+    let captured: PostToolBatchEntry[] | undefined;
+    registry.register('PostToolBatch', {
+      hooks: [
+        async (input): Promise<PostToolBatchHookOutput> => {
+          captured = (input as PostToolBatchHookInput).entries;
+          return {};
+        },
+      ],
+    });
+
+    const node = new ToolNode({
+      tools: [createSchemaStub('create_agent')],
+      eventDrivenMode: true,
+      agentId: 'agent-x',
+      toolCallStepIds: new Map([['call_1', 'step_1']]),
+      hookRegistry: registry,
+      humanInTheLoop: { enabled: true },
+    });
+
+    const graph = buildHITLGraph(node, [
+      { id: 'call_1', name: 'create_agent', args: { subject: 'math tutor' } },
+    ]);
+    const config = { configurable: { thread_id: 'thread-respond-entry' } };
+
+    const interrupted = await graph.invoke({ messages: [] }, config);
+    await resumeGraph(
+      graph,
+      interrupted,
+      [{ type: 'respond', responseText: 'could you do it in english?' }],
+      config
+    );
+
+    expect(captured).toHaveLength(1);
+    expect(captured![0].toolUseId).toBe('call_1');
+    expect(captured![0].status).toBe('success');
+    expect(captured![0].approvalDecision).toBe('respond');
+    expect(captured![0].toolOutput).toBe('could you do it in english?');
+  });
+
   it('a PostToolBatch additionalContext gets injected as a HumanMessage', async () => {
     mockEventDispatch([
       { toolCallId: 'call_1', content: 'ok', status: 'success' },

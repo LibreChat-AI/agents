@@ -133,6 +133,13 @@ export interface PostToolBatchEntry {
   toolUseId: string;
   stepId?: string;
   turn?: number;
+  /**
+   * `'respond'` when the user answered this call's approval card with a
+   * comment instead of approving: the tool was NOT executed and
+   * `toolOutput` is the user's supplied text, not a tool result. Batch
+   * observers must not report such an entry as a completed action.
+   */
+  approvalDecision?: 'respond';
   /** Successful tool output, present only when `status === 'success'`. */
   toolOutput?: unknown;
   /** Error message, present only when `status === 'error'`. */
