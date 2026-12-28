@@ -3932,7 +3932,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   /**
    * Runs the `PreToolUse` hooks on arguments an approver edited, which the hooks
    * have not seen. A deny and an `updatedInput` rewrite apply as usual; an ask
-   * needs no second prompt, since the approver has just answered it. One-shot
+   * needs no second prompt, since the approver has just answered it. A hook that
+   * fails has not checked the edit, so the call is refused. One-shot
    * hooks already ran for this call and are not run again. The edit may contain
    * a hook's earlier rewrite, so rewrites should give the same result twice.
    */
@@ -3954,7 +3955,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     if (this.hookRegistry?.hasHookFor('PreToolUse', runId) !== true) {
       return unchanged;
     }
-    return executeHooks({
+    const result = await executeHooks({
       registry: this.hookRegistry,
       input: {
         hook_event_name: 'PreToolUse',
@@ -3972,7 +3973,18 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       sessionId: runId,
       matchQuery: call.name,
       prepareInput,
-    }).catch(() => unchanged);
+    }).catch(
+      (): AggregatedHookResult => ({ ...unchanged, hasHookFailures: true })
+    );
+    const failed = result.hasHookFailures === true || result.failed === true;
+    if (!failed || result.decision === 'deny') {
+      return result;
+    }
+    return {
+      ...result,
+      decision: 'deny',
+      reason: 'The edited arguments could not be checked',
+    };
   }
 
   private blockDirectCall(args: {

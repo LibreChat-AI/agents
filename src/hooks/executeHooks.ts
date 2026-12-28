@@ -251,6 +251,16 @@ function applyDecision(agg: AggregatedHookResult, output: HookOutput): void {
   applyStopDecision(agg, decision, reason);
 }
 
+function applyFailedAsk(agg: AggregatedHookResult, output: HookOutput): void {
+  if (
+    'failed' in output &&
+    output.failed === true &&
+    output.decision === 'ask'
+  ) {
+    agg.failed = true;
+  }
+}
+
 function applyContext(agg: AggregatedHookResult, output: HookOutput): void {
   if (
     typeof output.additionalContext === 'string' &&
@@ -325,6 +335,9 @@ function applyAggregatedResult(
   target.errors.push(...source.errors);
   if (source.hasHookFailures === true) {
     target.hasHookFailures = true;
+  }
+  if (source.failed === true) {
+    target.failed = true;
   }
   if (source.decision != null) {
     applyToolDecision(target, source.decision, source.reason);
@@ -433,6 +446,7 @@ function fold(outcomes: readonly HookOutcome[]): {
       applyInjectedMessages(target, output);
       applyStopFlag(target, output);
       applyDecision(target, output);
+      applyFailedAsk(target, output);
       applyUpdatedInput(target, output);
       applyUpdatedOutput(target, output);
       applyAllowedDecisions(target, output);
