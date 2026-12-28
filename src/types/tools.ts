@@ -634,6 +634,17 @@ export type ToolCallRequest = {
    * continuity): the hint identifies the durable server-side runtime session.
    */
   runtimeSessionHint?: string;
+  /**
+   * Set when this call is sent again after the run paused for its question. The
+   * arguments are the ones it was first sent with.
+   */
+  inputResponse?: {
+    answer: Record<string, unknown>;
+    /** The `state` the host returned with the question. */
+    state?: string;
+    /** Which question this answers, starting at 1. */
+    round: number;
+  };
 };
 
 /**
@@ -746,6 +757,19 @@ export type ToolExecuteResult = {
    * instruction to fix its mistakes, since retrying a different call would not help.
    */
   errorKind?: ToolErrorKind;
+  /**
+   * Set on an error result when the tool stopped to ask something and can be
+   * called again with the answer. Where the run can pause, it does, and the call
+   * comes back with `inputResponse`. Everywhere else this is an ordinary error, so
+   * `errorMessage` must tell the model that nobody could answer.
+   * See `docs/tool-input.md`.
+   */
+  inputRequired?: {
+    /** What to show whoever answers. Published with the pause. */
+    request: Record<string, unknown>;
+    /** Opaque value to get back with the answer. Saved with the pause, never published. */
+    state?: string;
+  };
   /**
    * Settled human-readable label for this call, replacing the model-authored
    * `intent` arg in the UI. Full replacement; wins over `outcome_patch`.

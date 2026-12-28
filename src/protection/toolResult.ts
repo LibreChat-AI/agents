@@ -238,15 +238,16 @@ export async function inspectToolExecuteResult(
     throw new ToolResultProtectionError('unsupported');
   }
   if (result.status === 'error') {
+    /** A question is not inspected, so a selected tool cannot ask one. */
+    const failure = { ...result, content: '', inputRequired: undefined };
     if (result.errorMessage == null) {
-      return { ...result, content: '' };
+      return failure;
     }
     if (typeof result.errorMessage !== 'string') {
       throw new ToolResultProtectionError('unsupported');
     }
     return {
-      ...result,
-      content: '',
+      ...failure,
       errorMessage: await inspectToolText(
         gate,
         call,

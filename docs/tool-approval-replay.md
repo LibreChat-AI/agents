@@ -45,6 +45,9 @@ allowed action or repeat a sibling whose completed result was checkpointed.
 10. Direct calls without IDs use their original proposal position in the private
     completion record. Filtering completed named calls cannot shift that identity;
     successful ID-less outputs survive pauses without repeating their side effects.
+11. A batch the host runs is saved the same way when one of its calls asks for
+    input: finished calls beside the waiting ones, each with the arguments it was
+    sent with. See [Tools that ask for input](./tool-input.md).
 
 The private checkpoint record is versioned. Its codec preserves LangChain
 messages; Command outputs are reconstructed before graph execution. Malformed

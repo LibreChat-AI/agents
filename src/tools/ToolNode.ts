@@ -52,13 +52,19 @@ import type {
   PostToolBatchEntry,
   ToolApprovalReplayKey,
 } from '@/hooks';
-import type { SettledToolBatchResult } from '@/tools/toolBatchReplay';
+import type {
+  SettledToolBatchResult,
+  WaitingToolCall,
+  ToolInputPause,
+} from '@/tools/toolBatchReplay';
+import type { ToolExecutionRequestPlan } from '@/tools/eagerEventExecution';
 import type { PreparedSubagents } from '@/tools/preparedSubagents';
 import type { ToolResultGate } from '@/protection/toolResult';
 import type { RunBreakerScope } from '@/llm/streamLimits';
 import type { ModelToolCall } from '@/tools/toolDispatch';
 import type * as t from '@/types';
 import {
+  TOOL_INPUT_PAUSE_KEY,
   TOOL_BATCH_REPLAY_KEY,
   TOOL_REPLAY_CONFIGS_KEY,
   TOOL_PENDING_APPROVAL_KEY,
@@ -145,6 +151,11 @@ import {
   inspectToolOutput,
   inspectToolText,
 } from '@/protection/toolResult';
+import {
+  DEFAULT_TOOL_INPUT_ROUNDS,
+  toolInputLimitMessage,
+  requestToolInput,
+} from '@/hitl/toolInput';
 import {
   resolveLangfuseRuntimeScope,
   withLangfuseRuntimeScope,
@@ -481,7 +492,18 @@ type DispatchBatchContext = {
   addToolDefinitions?: (definitions: readonly t.LCTool[]) => void;
   /** Invocation-local dispatcher metadata keyed by tool call id. */
   dispatcherCalls?: ReadonlyDispatcherCallMap;
+  /** Where this batch is saved when a call pauses the run; without it none can. */
+  replayBatchKey?: string;
 };
+
+/** What a batch that paused for input continues with. */
+interface ResumedToolInput {
+  waiting: ReadonlyMap<string, WaitingToolCall>;
+  settled: ReadonlyMap<string, SettledDirectToolResult>;
+  answers: t.ToolInputResolution['answers'];
+}
+
+type PlanCall = Omit<t.ToolCallRequest, 'id'> & { id?: string };
 
 /**
  * Helper to check if a value is a Send object
@@ -606,6 +628,25 @@ type AskEntry = {
   allowedDecisions?: ReadonlyArray<'approve' | 'reject' | 'edit' | 'respond'>;
 };
 
+/** Names the child when it runs as a graph of its own; other children are named by their parent. */
+function graphSubagentScope(
+  executionContext: t.SubagentExecutionContext | undefined,
+  agentId: string | undefined
+): { subagent?: t.SubagentInterruptScope } {
+  const leaf = executionContext?.ancestry[executionContext.ancestry.length - 1];
+  if (leaf?.subagentKind !== 'graph' || agentId == null || agentId === '') {
+    return {};
+  }
+  return {
+    subagent: {
+      run_id: leaf.subagentRunId,
+      agent_id: agentId,
+      subagent_type: leaf.subagentType,
+      parent_tool_call_id: leaf.parentToolCallId,
+    },
+  };
+}
+
 /**
  * Build the `tool_approval` interrupt payload from the set of pending
  * `ask`-decision entries collected during PreToolUse hook handling.
@@ -619,20 +660,8 @@ function buildToolApprovalInterruptPayload(
   executionContext?: t.SubagentExecutionContext,
   executingAgentId?: string
 ): t.ToolApprovalInterruptPayload {
-  const leaf = executionContext?.ancestry[executionContext.ancestry.length - 1];
   return {
-    ...(leaf?.subagentKind === 'graph' &&
-    executingAgentId != null &&
-    executingAgentId !== ''
-      ? {
-        subagent: {
-          run_id: leaf.subagentRunId,
-          agent_id: executingAgentId,
-          subagent_type: leaf.subagentType,
-          parent_tool_call_id: leaf.parentToolCallId,
-        },
-      }
-      : {}),
+    ...graphSubagentScope(executionContext, executingAgentId),
     type: 'tool_approval',
     ...(hookSessionId == null || hookSessionId === ''
       ? {}
@@ -1023,6 +1052,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     string,
     Map<string, SettledDirectToolResult>
   >();
+  /** Host-run calls that wait for input, until their batch is entered again. */
+  private toolInputPauses = new Map<string, ToolInputPause>();
   /** Tool registry for filtering (lazy computation of programmatic maps) */
   private toolRegistry?: t.LCToolRegistry;
   private liveToolRegistry?: t.LCToolRegistry;
@@ -1360,11 +1391,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           activeReplayKey != null &&
           getToolBatchReplayState(config.configurable) != null
         ) {
-          this.settledDirectResultsByBatch.delete(activeReplayKey);
+          this.releaseBatch(activeReplayKey);
         }
         for (const {
           batch,
           results,
+          pause,
           turnState,
           referenceState,
         } of restoredBatches) {
@@ -1372,6 +1404,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             continue;
           }
           this.settledDirectResultsByBatch.set(batch, new Map(results));
+          if (pause != null) {
+            this.toolInputPauses.set(batch, pause);
+          }
           if (turnState != null) {
             this.restoreSubagentResumeState(turnState);
           }
@@ -1391,19 +1426,17 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             throw error;
           }
           const resumeState = createRunStepResumeState?.();
-          const activeResults =
-            activeReplayKey == null
-              ? undefined
-              : this.settledDirectResultsByBatch.get(activeReplayKey);
-          const activeBatches =
-            activeReplayKey == null
-              ? new Map<string, Map<string, SettledDirectToolResult>>()
-              : new Map([
-                [
-                  activeReplayKey,
-                  activeResults ?? new Map<string, SettledDirectToolResult>(),
-                ],
-              ]);
+          const activeBatches = new Map<string, Map<string, object>>();
+          if (activeReplayKey != null) {
+            const saved = new Map<string, object>(
+              this.settledDirectResultsByBatch.get(activeReplayKey)
+            );
+            const pause = this.toolInputPauses.get(activeReplayKey);
+            if (pause != null) {
+              saved.set(TOOL_INPUT_PAUSE_KEY, pause);
+            }
+            activeBatches.set(activeReplayKey, saved);
+          }
           const turnState = this.createSubagentResumeState();
           const activeCallIds = new Set(
             assistantBatch?.message.tool_calls?.map((call) => call.id)
@@ -1721,6 +1754,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   clearDirectPathTurns(): void {
     this.directPathTurns.clear();
     this.settledDirectResultsByBatch.clear();
+    this.toolInputPauses.clear();
+  }
+
+  private releaseBatch(batch: string | undefined): void {
+    if (batch == null) return;
+    this.settledDirectResultsByBatch.delete(batch);
+    this.toolInputPauses.delete(batch);
   }
 
   private getLiveResolvedToolRegistry(): t.LCToolRegistry | undefined {
@@ -3982,6 +4022,34 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       : undefined;
   }
 
+  /** Registers a saved output again, under the scope of the batch that reads it. */
+  private restoreOutputReference(
+    result: SettledDirectToolResult,
+    batchScopeId: string | undefined
+  ): SettledDirectToolResult {
+    if (!isBaseMessage(result.output) || result.referenceContent == null) {
+      return result;
+    }
+    const { _refKey } = result.output
+      .additional_kwargs as t.ToolMessageRefMetadata;
+    if (_refKey == null) return result;
+    this.toolOutputRegistry?.set(
+      batchScopeId,
+      _refKey,
+      result.referenceContent
+    );
+    return {
+      ...result,
+      output: new ToolMessage({
+        ...(result.output as ToolMessage),
+        additional_kwargs: {
+          ...result.output.additional_kwargs,
+          _refScope: batchScopeId,
+        },
+      }),
+    };
+  }
+
   /**
    * Registers the full, raw output under `refKey` (when provided) and
    * builds the per-message ref metadata stamped onto the resulting
@@ -4466,6 +4534,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
 
     const messageByCallId = new Map<string, ToolMessage>();
     const approvedEntries: typeof preToolCalls = [];
+    /** Calls a person allowed, so that a call which then asks for input is not asked about twice. */
+    const allowedByPerson = new Set<string>();
     /**
      * Batch-level accumulator for `additionalContext` strings returned
      * by any PreToolUse / PostToolUse / PostToolUseFailure hook in this
@@ -4492,6 +4562,61 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       injectedMessages: [] as t.InjectedMessage[],
       errors: [] as string[],
     });
+
+    const pause =
+      batchContext.replayBatchKey == null
+        ? undefined
+        : this.toolInputPauses.get(batchContext.replayBatchKey);
+    const resumed =
+      pause == null
+        ? undefined
+        : this.resumeToolInput(pause, config, {
+          ...batchContext,
+          batchScopeId: registryRunId,
+        });
+    if (pause != null && resumed != null) {
+      batchAdditionalContexts.push(...pause.contexts);
+      preToolCalls = preToolCalls.filter((entry) => {
+        const callId = entry.call.id ?? '';
+        const waiting = resumed.waiting.get(callId);
+        const settled = resumed.settled.get(callId);
+        const name = waiting?.name ?? settled?.proposal.name;
+        if (name !== entry.call.name) {
+          throw new Error(
+            'Tool batch proposal changed while a call waited for input — failing closed'
+          );
+        }
+        if (waiting == null) {
+          const message = settled?.output;
+          if (!ToolMessage.isInstance(message)) {
+            throw new Error('Invalid settled tool batch results');
+          }
+          messageByCallId.set(callId, message);
+          if (settled?.batchEntry != null) {
+            postToolBatchEntryByCallId.set(callId, {
+              ...(settled.batchEntry.status === 'success' && {
+                toolOutput: message.content,
+              }),
+              ...settled.batchEntry,
+            });
+          }
+          return false;
+        }
+        entry.args = structuredClone(waiting.args);
+        persistedArgsByCallId.delete(callId);
+        substitutedByCallId.delete(callId);
+        unresolvedByCallId.delete(callId);
+        if (waiting.template != null) {
+          persistedArgsByCallId.set(callId, waiting.template);
+          const serialized = serializeForComparison(waiting.args);
+          if (serialized != null) substitutedByCallId.set(callId, serialized);
+        }
+        if (waiting.unresolved != null) {
+          unresolvedByCallId.set(callId, waiting.unresolved);
+        }
+        return true;
+      });
+    }
 
     const referenceFailures: typeof preToolCalls = [];
     const rejectReferences = (
@@ -4845,7 +4970,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         const entry = preToolCalls[i];
 
         for (const ctx of hookResult.additionalContexts) {
-          batchAdditionalContexts.push(ctx);
+          if (resumed == null || !batchAdditionalContexts.includes(ctx)) {
+            batchAdditionalContexts.push(ctx);
+          }
         }
 
         if (
@@ -4870,6 +4997,26 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         if (hookResult.updatedInput != null || referenceView != null) {
           applyInputOverride(entry, hookResult.updatedInput ?? entry.args);
           if (rejectReferences(entry)) continue;
+        }
+
+        const waiting = resumed?.waiting.get(entry.call.id ?? '');
+        if (waiting != null) {
+          /** The tool asked about one exact call. Current rules may stop that call,
+           *  but neither change it nor open a second review of it. */
+          if (!recordArgsEqual(entry.args, waiting.args)) {
+            blockEntry(entry, 'The call changed while it waited for input');
+          } else if (
+            hookResult.decision === 'ask' &&
+            (!waiting.approved || hookResult.hasHookFailures === true)
+          ) {
+            blockEntry(
+              entry,
+              hookResult.reason ?? 'The call needs an approval it does not have'
+            );
+          } else {
+            approvedEntries.push(entry);
+          }
+          continue;
         }
 
         if (hookResult.decision === 'ask') {
@@ -5212,6 +5359,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               applyInputOverride(entry, recheck.updatedInput ?? entry.args);
               if (rejectReferences(entry)) continue;
             }
+            allowedByPerson.add(entry.call.id ?? '');
             approvedEntries.push(entry);
             continue;
           }
@@ -5230,6 +5378,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
            * trivially true.
            */
           if (declaredType === 'approve') {
+            allowedByPerson.add(entry.call.id ?? '');
             approvedEntries.push(entry);
             continue;
           }
@@ -5281,45 +5430,50 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         batchContext.dispatcherCalls
       );
     }
-    const injected: BaseMessage[] = [];
+    const injected: BaseMessage[] = [...(pause?.injected ?? [])];
 
     const batchIndexByCallId = new Map<string, number>();
 
     if (approvedEntries.length > 0) {
-      const plan = buildToolExecutionRequestPlan({
-        toolCalls: approvedEntries.map((entry) => {
-          const codeSessionContext =
-            this.participatesInCodeSession(entry.call.name) ||
-            entry.call.name === Constants.SKILL_TOOL ||
-            entry.call.name === Constants.READ_FILE
-              ? this.getCodeSessionContext()
-              : undefined;
-          const runtimeSessionHint = this.participatesInCodeSession(
-            entry.call.name
-          )
-            ? this.resolveRuntimeSessionHint(config)
+      const planCalls = approvedEntries.map((entry) => {
+        const codeSessionContext =
+          this.participatesInCodeSession(entry.call.name) ||
+          entry.call.name === Constants.SKILL_TOOL ||
+          entry.call.name === Constants.READ_FILE
+            ? this.getCodeSessionContext()
             : undefined;
-          return {
-            id: entry.call.id,
-            name: entry.call.name,
-            args: entry.args,
-            stepId: entry.stepId,
-            codeSessionContext,
-            runtimeSessionHint,
-          };
-        }),
-        usageCount: this.toolUsageCount,
-        invalidArgsBehavior: 'error-result',
-        getToolSchema: (toolName) => this.getToolParameterSchema(toolName),
-        recordTurn: (toolName, reservedTurn, callId) => {
-          this.recordEventToolPlanningTurn(
-            toolName,
-            reservedTurn,
-            callId,
-            runId
-          );
-        },
+        const runtimeSessionHint = this.participatesInCodeSession(
+          entry.call.name
+        )
+          ? this.resolveRuntimeSessionHint(config)
+          : undefined;
+        return {
+          id: entry.call.id,
+          name: entry.call.name,
+          args: entry.args,
+          stepId: entry.stepId,
+          codeSessionContext,
+          runtimeSessionHint,
+        };
       });
+      const plan =
+        resumed != null
+          ? this.planAnsweredCalls(planCalls, resumed)
+          : buildToolExecutionRequestPlan({
+            toolCalls: planCalls,
+            usageCount: this.toolUsageCount,
+            invalidArgsBehavior: 'error-result',
+            getToolSchema: (toolName) =>
+              this.getToolParameterSchema(toolName),
+            recordTurn: (toolName, reservedTurn, callId) => {
+              this.recordEventToolPlanningTurn(
+                toolName,
+                reservedTurn,
+                callId,
+                runId
+              );
+            },
+          });
       if (plan == null) {
         throw new Error('Unable to build event tool execution request plan');
       }
@@ -5617,7 +5771,40 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       );
 
       const toolAdditions: t.LCTool[] = [];
-      for (const result of results) {
+      const waitingCalls: WaitingToolCall[] = [];
+      const inputRounds = this.getToolInputRounds(config, batchContext);
+      for (let result of results) {
+        const asking = requestMap.get(result.toolCallId);
+        if (
+          inputRounds > 0 &&
+          asking != null &&
+          result.status === 'error' &&
+          result.inputRequired != null
+        ) {
+          const answered = asking.inputResponse?.round ?? 0;
+          if (answered < inputRounds) {
+            waitingCalls.push({
+              id: asking.id,
+              name: asking.name,
+              args: asking.args,
+              turn: asking.turn,
+              request: result.inputRequired.request,
+              state: result.inputRequired.state,
+              round: answered + 1,
+              approved:
+                allowedByPerson.has(asking.id) ||
+                resumed?.waiting.get(asking.id)?.approved === true,
+              template: persistedArgsByCallId.get(asking.id),
+              unresolved: unresolvedByCallId.get(asking.id),
+            });
+            continue;
+          }
+          result = {
+            ...result,
+            errorKind: 'environment',
+            errorMessage: toolInputLimitMessage(asking.name, answered),
+          };
+        }
         if (result.status !== 'error' && result.toolAdditions != null) {
           toolAdditions.push(...result.toolAdditions);
         }
@@ -5826,6 +6013,19 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       if (toolAdditions.length > 0) {
         addToolDefinitions?.(toolAdditions);
       }
+      if (waitingCalls.length > 0 && batchContext.replayBatchKey != null) {
+        this.pauseForToolInput(
+          {
+            id: nanoid(),
+            calls: waitingCalls,
+            contexts: batchAdditionalContexts,
+            injected,
+          },
+          { toolCalls, messageByCallId, postToolBatchEntryByCallId },
+          config,
+          { ...batchContext, batchScopeId: registryRunId }
+        );
+      }
     }
 
     const toolMessages = toolCalls
@@ -5842,6 +6042,161 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     });
 
     return { toolMessages, injected };
+  }
+
+  /** How many questions a call of this batch may pause the run for. */
+  private getToolInputRounds(
+    config: RunnableConfig,
+    batchContext: DispatchBatchContext
+  ): number {
+    return this.humanInTheLoop?.enabled !== true ||
+      batchContext.replayBatchKey == null ||
+      config.signal?.aborted === true
+      ? 0
+      : (this.humanInTheLoop.maxToolInputRounds ?? DEFAULT_TOOL_INPUT_ROUNDS);
+  }
+
+  private createToolInputPayload(
+    pause: ToolInputPause,
+    config: RunnableConfig
+  ): t.ToolInputInterruptPayload {
+    const runId = config.configurable?.run_id as string | undefined;
+    return {
+      ...graphSubagentScope(this.executionContext, this.executingAgentId),
+      type: 'tool_input',
+      id: pause.id,
+      ...(runId == null || runId === '' ? {} : { hook_session_id: runId }),
+      requests: pause.calls.map(({ id, name, args, request, round }) => ({
+        tool_call_id: id,
+        name,
+        arguments: args,
+        request,
+        round,
+      })),
+    };
+  }
+
+  /**
+   * Saves the calls of this batch that are finished, so that they do not run
+   * again, and pauses the run for the ones that wait.
+   */
+  private pauseForToolInput(
+    pause: ToolInputPause,
+    batch: {
+      toolCalls: ToolCall[];
+      messageByCallId: ReadonlyMap<string, ToolMessage>;
+      postToolBatchEntryByCallId: ReadonlyMap<string, PostToolBatchEntry>;
+    },
+    config: RunnableConfig,
+    { replayBatchKey = '', batchScopeId }: DispatchBatchContext
+  ): never {
+    const settled =
+      this.settledDirectResultsByBatch.get(replayBatchKey) ??
+      new Map<string, SettledDirectToolResult>();
+    for (const call of batch.toolCalls) {
+      const output = batch.messageByCallId.get(call.id ?? '');
+      if (output == null) continue;
+      const entry = batch.postToolBatchEntryByCallId.get(call.id ?? '');
+      const { toolOutput, ...outcome } = entry ?? {};
+      const { _refKey } = output.additional_kwargs as t.ToolMessageRefMetadata;
+      settled.set(directReplayKey(call, 0), {
+        proposal: {
+          name: call.name,
+          args: call.args as Record<string, unknown>,
+        },
+        output,
+        additionalContexts: [],
+        ...(_refKey != null && {
+          referenceContent: this.toolOutputRegistry?.get(batchScopeId, _refKey),
+        }),
+        ...(entry != null && {
+          batchEntry: {
+            ...(outcome as PostToolBatchEntry),
+            /** The message holds the output already, unless it was shortened there. */
+            ...(toolOutput !== output.content && { toolOutput }),
+          },
+        }),
+      });
+    }
+    this.settledDirectResultsByBatch.set(replayBatchKey, settled);
+    this.toolInputPauses.set(replayBatchKey, pause);
+    requestToolInput(this.createToolInputPayload(pause, config), config);
+    throw new Error('A tool question was answered before it was asked');
+  }
+
+  /** Reads the answers to a saved pause, or pauses again when there are none. */
+  private resumeToolInput(
+    pause: ToolInputPause,
+    config: RunnableConfig,
+    { replayBatchKey = '', batchScopeId }: DispatchBatchContext
+  ): ResumedToolInput {
+    const answers = requestToolInput(
+      this.createToolInputPayload(pause, config),
+      config
+    );
+    this.toolInputPauses.delete(replayBatchKey);
+    const settled = new Map<string, SettledDirectToolResult>();
+    const results: t.ToolExecuteResult[] = [];
+    const requests = new Map<string, t.ToolCallRequest>();
+    for (const saved of this.settledDirectResultsByBatch
+      .get(replayBatchKey)
+      ?.values() ?? []) {
+      if (!ToolMessage.isInstance(saved.output)) continue;
+      const result = this.restoreOutputReference(saved, batchScopeId);
+      const { tool_call_id: id, artifact } = saved.output;
+      settled.set(id, result);
+      if (result.batchEntry?.status === 'success' && artifact != null) {
+        results.push({
+          toolCallId: id,
+          status: 'success',
+          content: '',
+          artifact,
+        });
+        requests.set(id, { id, ...result.proposal });
+      }
+    }
+    this.storeCodeSessionFromResults(results, requests);
+    return {
+      answers,
+      settled,
+      waiting: new Map(pause.calls.map((call) => [call.id, call])),
+    };
+  }
+
+  /** The calls to send again, on the turn they already took. */
+  private planAnsweredCalls(
+    calls: readonly PlanCall[],
+    { waiting, answers }: ResumedToolInput
+  ): ToolExecutionRequestPlan {
+    const plan: ToolExecutionRequestPlan = {
+      allRequests: [],
+      requests: [],
+      rejectedResults: [],
+    };
+    for (const call of calls) {
+      const id = call.id ?? '';
+      const saved = waiting.get(id);
+      const answer = Object.hasOwn(answers, id) ? answers[id] : undefined;
+      const request: t.ToolCallRequest = { ...call, id, turn: saved?.turn };
+      plan.allRequests.push(request);
+      if (saved == null || answer == null) {
+        plan.rejectedResults.push({
+          toolCallId: id,
+          status: 'error',
+          content: '',
+          errorKind: 'environment',
+          errorMessage: `Tool "${call.name}" needed input and got no answer. It did not finish.`,
+        });
+        continue;
+      }
+      request.inputResponse = {
+        answer,
+        round: saved.round,
+        ...(saved.state != null && { state: saved.state }),
+      };
+      plan.requests.push(request);
+    }
+    return plan;
   }
 
   /** Run-scoped so another run's session hooks can't flip this run's gate. */
@@ -6321,28 +6676,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       if (turn != null) {
         this.recordToolUsageTurn(call.name, turn, call.id);
       }
-      const refMeta = isBaseMessage(result.output)
-        ? (result.output.additional_kwargs as t.ToolMessageRefMetadata)
-        : undefined;
-      if (refMeta?._refKey != null && result.referenceContent != null) {
-        this.toolOutputRegistry?.set(
-          baseContext.batchScopeId,
-          refMeta._refKey,
-          result.referenceContent
-        );
-        if (isBaseMessage(result.output)) {
-          result = {
-            ...result,
-            output: new ToolMessage({
-              ...(result.output as ToolMessage),
-              additional_kwargs: {
-                ...result.output.additional_kwargs,
-                _refScope: baseContext.batchScopeId,
-              },
-            }),
-          };
-        }
-      }
+      result = this.restoreOutputReference(result, baseContext.batchScopeId);
       if (
         call.id != null &&
         result.resolvedArgs != null &&
@@ -6631,10 +6965,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         sliceBatchContext(primaryIndices)
       );
       this.throwIfBreakerTripped(config);
+      /** The first part is done and not saved, so this one must not pause. */
       const readFileResult = await this.dispatchToolEvents(
         readFileIndices.map((i) => toolCalls[i]),
         config,
-        sliceBatchContext(readFileIndices)
+        { ...sliceBatchContext(readFileIndices), replayBatchKey: undefined }
       );
       const orderedToolMessages: ToolMessage[] = new Array(toolCalls.length);
       primaryIndices.forEach((origIdx, k) => {
@@ -7111,14 +7446,22 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           invalidCallResults.length === 0 &&
           promotedAiMessage == null
         ) {
-          return this.executeViaEvent(filteredCalls, config, input, {
-            batchIndices: eventEntries.map((entry) => entry.batchIndex),
-            turn,
-            batchScopeId,
-            preBatchSnapshot: batchReferenceSnapshot,
-            addToolDefinitions,
-            dispatcherCalls,
-          });
+          const output = await this.executeViaEvent(
+            filteredCalls,
+            config,
+            input,
+            {
+              batchIndices: eventEntries.map((entry) => entry.batchIndex),
+              turn,
+              batchScopeId,
+              preBatchSnapshot: batchReferenceSnapshot,
+              addToolDefinitions,
+              dispatcherCalls,
+              replayBatchKey,
+            }
+          );
+          this.releaseBatch(replayBatchKey);
+          return output;
         }
 
         const directCalls = directEntries.map((e) => e.call);
@@ -7250,6 +7593,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               preBatchSnapshot,
               addToolDefinitions,
               dispatcherCalls,
+              replayBatchKey,
             })
             : {
               toolMessages: [] as ToolMessage[],
@@ -7375,9 +7719,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     outputs = this.toModelMessages(outputs, dispatcherCalls);
 
     if (!outputs.some(isCommand)) {
-      if (replayBatchKey != null) {
-        this.settledDirectResultsByBatch.delete(replayBatchKey);
-      }
+      this.releaseBatch(replayBatchKey);
       return (Array.isArray(input) ? outputs : { messages: outputs }) as T;
     }
 
@@ -7528,9 +7870,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       combinedOutputs.push(parentCommand);
     }
 
-    if (replayBatchKey != null) {
-      this.settledDirectResultsByBatch.delete(replayBatchKey);
-    }
+    this.releaseBatch(replayBatchKey);
     if (!Array.isArray(input) && !this.isSendInput(input)) {
       this.handoffRouting?.finalize(
         combinedOutputs.filter(isCommand),

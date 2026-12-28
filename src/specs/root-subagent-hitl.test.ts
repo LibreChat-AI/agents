@@ -10,7 +10,10 @@ import {
   ToolMessage,
 } from '@langchain/core/messages';
 import type * as t from '@/types';
-import { isToolApprovalInterrupt } from '@/types/hitl';
+import {
+  isAskUserQuestionInterrupt,
+  isToolApprovalInterrupt,
+} from '@/types/hitl';
 import { Constants, Providers } from '@/common';
 import { askUserQuestion } from '@/hitl';
 import { HookRegistry } from '@/hooks';
@@ -282,9 +285,9 @@ describe('parallel roots delegated graph approval', () => {
       const decisions = Object.fromEntries(
         (pending ?? []).flatMap((entry) => {
           const proposal = entry.payload;
-          const owner = isToolApprovalInterrupt(proposal)
-            ? proposal.subagent?.agent_id
-            : String(proposal.question.question);
+          const owner = isAskUserQuestionInterrupt(proposal)
+            ? String(proposal.question.question)
+            : proposal.subagent?.agent_id;
           const isLeft = owner?.includes('left_worker') === true;
           if (addressed !== 'both' && isLeft !== (addressed === 'left'))
             return [];

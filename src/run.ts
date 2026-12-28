@@ -112,6 +112,7 @@ import {
   createCompletionTitleRunnable,
   createTitleRunnable,
 } from '@/utils/title';
+import { isToolApprovalInterrupt, isToolInputInterrupt } from '@/types/hitl';
 import { applyGraphRuntimeConfig } from '@/graphs/applyGraphRuntimeConfig';
 import { LANGFUSE_OPERATION_METADATA_KEY } from '@/langfuseOperation';
 import { createTokenCounter, encodingForModel } from '@/utils/tokens';
@@ -295,14 +296,12 @@ function isLangGraphResumeMapForInterrupt(
 function getInterruptHookSessionId(payload: unknown): string | undefined {
   const publicPayload = getPublicToolInterruptPayload(payload);
   if (
-    publicPayload == null ||
-    typeof publicPayload !== 'object' ||
-    (publicPayload as { type?: unknown }).type !== 'tool_approval'
+    !isToolApprovalInterrupt(publicPayload) &&
+    !isToolInputInterrupt(publicPayload)
   ) {
     return undefined;
   }
-  const sessionId = (publicPayload as { hook_session_id?: unknown })
-    .hook_session_id;
+  const sessionId: unknown = publicPayload.hook_session_id;
   return typeof sessionId === 'string' && sessionId.length > 0
     ? sessionId
     : undefined;
