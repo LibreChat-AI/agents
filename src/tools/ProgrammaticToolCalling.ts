@@ -3,6 +3,7 @@ import { config } from 'dotenv';
 import { randomUUID } from 'node:crypto';
 import fetch, { RequestInit } from 'node-fetch';
 import { tool, DynamicStructuredTool } from '@langchain/core/tools';
+import { isZodObjectV3, isZodObjectV4 } from '@langchain/core/utils/types';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type { ProgrammaticToolCallingJsonSchema } from './ptcTimeout';
 import type * as t from '@/types';
@@ -51,8 +52,8 @@ import {
   logCodeApiDiagnostic,
 } from '@/tools/diagnostics';
 import { appendExecutionArtifactFileSummary } from './CodeSessionFileSummary';
+import { INTENT_ARG, INTENT_PROPERTY, stripIntent } from '@/tools/intentArg';
 import { resolveFetchProxyAgent } from '@/utils/proxy';
-import { INTENT_PROPERTY } from '@/tools/intentArg';
 import { Constants } from '@/common';
 
 config();
@@ -826,6 +827,46 @@ function getToolInputSchemaKind(tool: t.GenericTool): ToolInputSchemaKind {
   return detectSchemaKind(schema);
 }
 
+/** Only remove a display label when the callee rejects undeclared keys. */
+function rejectsIntent(schema: unknown): boolean {
+  if (isZodObjectV3(schema)) {
+    return (
+      schema._def.unknownKeys === 'strict' &&
+      schema._def.catchall?._def.typeName === 'ZodNever' &&
+      !Object.hasOwn(schema.shape, INTENT_ARG)
+    );
+  }
+  if (isZodObjectV4(schema)) {
+    const { catchall, shape } = schema._zod.def;
+    return (
+      catchall?._zod.def.type === 'never' && !Object.hasOwn(shape, INTENT_ARG)
+    );
+  }
+  if (schema == null || typeof schema !== 'object') return false;
+
+  // Keep indirect declarations and composed schemas intact.
+  const json = schema as t.JsonSchemaType;
+  return (
+    json.type === 'object' &&
+    json.additionalProperties === false &&
+    !Object.hasOwn(json.properties ?? {}, INTENT_ARG) &&
+    json.required?.includes(INTENT_ARG) !== true &&
+    ![
+      'patternProperties',
+      '$ref',
+      'allOf',
+      'anyOf',
+      'oneOf',
+      'if',
+      'not',
+      'propertyNames',
+      'dependencies',
+      'dependentSchemas',
+      'dependentRequired',
+    ].some((key) => key in schema)
+  );
+}
+
 function normalizeToolInput(
   input: t.PTCToolCall['input'],
   tool: t.GenericTool
@@ -930,6 +971,13 @@ export async function executeTools(
           typeof input === 'string' && typeof gate.input.input === 'string'
             ? gate.input.input
             : normalizeToolInput(gate.input, tool);
+      }
+      if (
+        typeof input !== 'string' &&
+        typeof input[INTENT_ARG] === 'string' &&
+        rejectsIntent(tool.schema)
+      ) {
+        input = stripIntent(input) as t.PTCToolCall['input'];
       }
       const result = await tool.invoke(input, {
         metadata: { [programmaticToolName]: true },

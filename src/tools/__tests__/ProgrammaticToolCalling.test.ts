@@ -3,9 +3,10 @@
  * Unit tests for Programmatic Tool Calling.
  * Tests manual invocation with mock tools and Code API responses.
  */
-import { describe, it, expect, jest, beforeEach } from '@jest/globals';
-import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
+import { z as z3 } from 'zod/v3';
+import { tool } from '@langchain/core/tools';
+import { describe, it, expect, jest, beforeEach } from '@jest/globals';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type * as t from '@/types';
 import {
@@ -209,6 +210,90 @@ describe('ProgrammaticToolCalling', () => {
       expect(result).toEqual([
         { call_id: 'call_001', result: 'sanitized', is_error: false },
       ]);
+    });
+
+    it.each([
+      Constants.PROGRAMMATIC_TOOL_CALLING,
+      Constants.BASH_PROGRAMMATIC_TOOL_CALLING,
+    ])(
+      'validates strict inputs without the display intent in %s',
+      async (caller) => {
+        const schema = z.strictObject({ id: z.string() });
+        const name = 'lookup';
+        const lookup = tool(async (args) => args, {
+          name,
+          description: name,
+          schema,
+        });
+        const input = Object.freeze({ id: 'one', intent: 'Look up record' });
+        const calls = [
+          input,
+          JSON.stringify(input),
+          { ...input, extra: true },
+          { intent: 'Missing id' },
+        ];
+        const results = await executeTools(
+          calls.map((input, i) => ({ id: String(i), name, input })),
+          new Map([[name, lookup]]),
+          caller
+        );
+        expect(results.map((r) => r.result)).toEqual([
+          { id: 'one' },
+          { id: 'one' },
+          null,
+          null,
+        ]);
+        expect(results.slice(2).every((r) => r.is_error)).toBe(true);
+      }
+    );
+
+    it('keeps declared and open-ended intent parameters', async () => {
+      const strict = z3.object({}).strict();
+      const schemas = [
+        strict,
+        strict.catchall(z3.string()),
+        z.strictObject({ intent: z.string() }),
+        z.looseObject({}),
+      ];
+      const probes = schemas.map((schema, i) =>
+        tool(async (args) => args, {
+          name: `probe${i}`,
+          description: 'fixture',
+          schema,
+        })
+      );
+      const input = { intent: 'lookup' };
+      const results = await executeTools(
+        probes.map(({ name }) => ({ id: name, name, input })),
+        new Map(probes.map((probe) => [probe.name, probe]))
+      );
+      expect(results.map((r) => r.result)).toEqual([{}, input, input, input]);
+    });
+
+    it('removes the label after approval for strict JSON Schema tools', async () => {
+      const registry = new HookRegistry();
+      const updatedInput = { id: 'approved', intent: 'Lookup' };
+      registry.register('PreToolUse', {
+        hooks: [async () => ({ decision: 'allow', updatedInput })],
+      });
+      const name = 'lookup';
+      const probe = tool(async (args) => args, {
+        name,
+        description: name,
+        schema: {
+          type: 'object',
+          properties: { id: { type: 'string' } },
+          required: ['id'],
+          additionalProperties: false,
+        },
+      });
+      const [result] = await executeTools(
+        [{ id: 'call', name, input: { id: 'original' } }],
+        new Map([[name, probe]]),
+        Constants.PROGRAMMATIC_TOOL_CALLING,
+        { registry, runId: 'run' }
+      );
+      expect(result.result).toEqual({ id: 'approved' });
     });
 
     it('parses JSON-string inputs before invoking structured tools', async () => {
