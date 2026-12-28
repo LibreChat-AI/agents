@@ -15,6 +15,7 @@ import {
 import {
   mkdtemp,
   rm,
+  stat,
   symlink,
   writeFile as fsWriteFile,
   readFile as fsReadFile,
@@ -1111,6 +1112,68 @@ describe('codex review fixes (round 2)', () => {
       // We DID see some output before the kill.
       expect(result.stdout.length).toBeGreaterThan(0);
     });
+
+    it('ends a command the shell started, and its spill file, at the cap', async () => {
+      const cwd = await createTempDir();
+      // Ends by itself after 40 MB, so a failure cannot fill the disk.
+      await fsWriteFile(
+        join(cwd, 'noisy.js'),
+        `const { writeFileSync, writeSync } = require('fs');
+writeFileSync('pid', String(process.pid));
+const block = 'y\\n'.repeat(4096);
+for (let i = 0; i < 5000; i++) {
+  try {
+    writeSync(1, block);
+  } catch (error) {
+    if (error.code !== 'EAGAIN') throw error;
+  }
+}
+setTimeout(() => {}, 10000);
+`
+      );
+      const cap = 1024 * 1024;
+      const result = await spawnLocalProcess(
+        'bash',
+        ['-c', 'node noisy.js; echo done'],
+        {
+          cwd,
+          timeoutMs: 8_000,
+          maxOutputChars: 1_000,
+          maxSpawnedBytes: cap,
+          sandbox: { enabled: false },
+        }
+      );
+      expect(result.overflowKilled).toBe(true);
+      expect(result.timedOut).toBe(false);
+      const spill = result.fullOutputPath as string;
+      const { size } = await stat(spill);
+      await rm(spill);
+      expect(size).toBeLessThan(cap * 2);
+
+      const pid = Number(await fsReadFile(join(cwd, 'pid'), 'utf8'));
+      const running = (): boolean => {
+        try {
+          return process.kill(pid, 0);
+        } catch {
+          return false;
+        }
+      };
+      for (let i = 0; i < 30 && running(); i++) {
+        await new Promise((done) => setTimeout(done, 100));
+      }
+      expect(running()).toBe(false);
+    }, 20_000);
+
+    it('returns after a timeout although a command the shell started lives on', async () => {
+      const start = Date.now();
+      const result = await spawnLocalProcess('bash', ['-c', 'sleep 12; echo done'], {
+        timeoutMs: 500,
+        sandbox: { enabled: false },
+      });
+      expect(Date.now() - start).toBeLessThan(8000);
+      expect(result.timedOut).toBe(true);
+      expect(result.stdout).not.toContain('done');
+    }, 20_000);
 
     it('spills overflow to a temp file (full output recoverable post-cap)', async () => {
       // Generate ~200 KiB of output with a 32 KiB inline cap → spill.
