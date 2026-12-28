@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 import { describe, it, expect, beforeEach } from '@jest/globals';
 import { GraphInterrupt, MemorySaver } from '@langchain/langgraph';
 import { AsyncLocalStorageProviderSingleton } from '@langchain/core/singletons';
-import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  AIMessageChunk,
+  HumanMessage,
+  ToolMessage,
+} from '@langchain/core/messages';
 import type { LLMResult } from '@langchain/core/outputs';
 import type { BaseMessage } from '@langchain/core/messages';
 import type {
@@ -95,6 +100,54 @@ describe('filterSubagentResult', () => {
       }),
     ];
     expect(filterSubagentResult(messages)).toBe('First part.\nSecond part.');
+  });
+
+  it('joins streamed text fragments after a reasoning chunk without line breaks', () => {
+    const stream = (
+      ...chunks: AIMessageChunk['content'][]
+    ): AIMessageChunk =>
+      chunks
+        .map(content => new AIMessageChunk({ content }))
+        .reduce((acc, chunk) => acc.concat(chunk));
+    const message = stream(
+      [{ type: 'reasoning', reasoning: 'Let me translate.' }],
+      'A failed exam may be ret',
+      'aken. The fee is 1',
+      '2.50 euros.'
+    );
+    expect(filterSubagentResult([message])).toBe(
+      'A failed exam may be retaken. The fee is 12.50 euros.'
+    );
+  });
+
+  it('keeps line breaks between complete-message text blocks after reasoning', () => {
+    const messages: BaseMessage[] = [
+      new AIMessage({
+        content: [
+          { type: 'reasoning', reasoning: 'Let me think.' },
+          { type: 'text', text: 'First paragraph.' },
+          { type: 'text', text: 'Second paragraph.' },
+        ],
+      }),
+    ];
+    expect(filterSubagentResult(messages)).toBe(
+      'First paragraph.\nSecond paragraph.'
+    );
+  });
+
+  it('separates streamed text segments split by a tool call', () => {
+    const message = new AIMessageChunk({
+      content: [
+        { type: 'text', text: 'Before ' },
+        { type: 'text', text: 'the tool.' },
+        { type: 'tool_use', id: 'call_1', name: 'search', input: {} },
+        { type: 'text', text: 'After ' },
+        { type: 'text', text: 'the tool.' },
+      ],
+    });
+    expect(filterSubagentResult([message])).toBe(
+      'Before the tool.\nAfter the tool.'
+    );
   });
 
   it('prefers final text_delta blocks over earlier AI text', () => {

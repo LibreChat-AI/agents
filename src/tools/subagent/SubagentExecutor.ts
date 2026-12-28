@@ -4,6 +4,7 @@ import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import { AsyncLocalStorageProviderSingleton } from '@langchain/core/singletons';
 import {
   AIMessage,
+  AIMessageChunk,
   BaseMessage,
   HumanMessage,
   ToolMessage,
@@ -4866,8 +4867,13 @@ export function filterGraphSubagentResult(
  * continues to earlier AIMessages so partial progress is salvaged — this
  * matches Claude Code's behavior in `agentToolUtils.finalizeAgentTool`.
  * Consecutive streamed text-delta blocks with the same provider index are
- * coalesced without adding whitespace. Annotation-only text blocks are
- * ignored; complete text blocks and distinct delta indexes remain separated.
+ * coalesced without adding whitespace, as are consecutive plain text blocks
+ * of a streamed message (`AIMessageChunk`): after a reasoning chunk,
+ * `AIMessageChunk.concat` appends each streamed text fragment as its own
+ * `text` block, so neighbouring blocks are fragments of one text rather
+ * than separate paragraphs. Annotation-only text blocks are ignored;
+ * complete-message text blocks, text segments split by a non-text block,
+ * and distinct delta indexes remain separated.
  * Returns "Task completed" only when no AIMessage in the history contains
  * any text.
  */
@@ -4888,9 +4894,11 @@ export function filterSubagentResult(messages: BaseMessage[]): string {
       continue;
     }
 
+    const isStreamed = messages[i] instanceof AIMessageChunk;
     const textParts: string[] = [];
     let textDeltaParts: string[] = [];
     let textDeltaIndex: string | number | undefined;
+    let streamedTextParts: string[] = [];
     const flushTextDeltaParts = (): void => {
       if (textDeltaParts.length === 0) {
         return;
@@ -4899,10 +4907,22 @@ export function filterSubagentResult(messages: BaseMessage[]): string {
       textDeltaParts = [];
       textDeltaIndex = undefined;
     };
+    const flushStreamedTextParts = (): void => {
+      if (streamedTextParts.length === 0) {
+        return;
+      }
+      textParts.push(streamedTextParts.join(''));
+      streamedTextParts = [];
+    };
     for (const block of content) {
       if (typeof block === 'string') {
         flushTextDeltaParts();
-        if (block !== '') {
+        if (block === '') {
+          continue;
+        }
+        if (isStreamed) {
+          streamedTextParts.push(block);
+        } else {
           textParts.push(block);
         }
         continue;
@@ -4920,6 +4940,7 @@ export function filterSubagentResult(messages: BaseMessage[]): string {
         if (text === '') {
           continue;
         }
+        flushStreamedTextParts();
         const index =
           'index' in block &&
           (typeof block.index === 'string' || typeof block.index === 'number')
@@ -4942,11 +4963,18 @@ export function filterSubagentResult(messages: BaseMessage[]): string {
       }
 
       flushTextDeltaParts();
-      if (text !== '') {
+      if (text === '') {
+        flushStreamedTextParts();
+        continue;
+      }
+      if (isStreamed) {
+        streamedTextParts.push(text);
+      } else {
         textParts.push(text);
       }
     }
     flushTextDeltaParts();
+    flushStreamedTextParts();
 
     if (textParts.length > 0) {
       return textParts.join('\n');
