@@ -1868,6 +1868,7 @@ export class MultiAgentGraph extends StandardGraph {
       /** Wrapped agent as a node with its possible destinations */
       builder.addNode(agentId, agentWrapper, {
         ends: Array.from(allDestinations),
+        ...this.agentNodeOptions(agentId),
       });
     }
 

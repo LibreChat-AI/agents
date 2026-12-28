@@ -4,6 +4,7 @@ import {
   ACTIVITY_LABEL_RUN_NAME,
   REASONING_LABEL_RUN_NAME,
   ACTIVITY_PHASE_LABEL_RUN_NAME,
+  LANGFUSE_AGENT_NODE_METADATA_KEY,
 } from '@/common';
 import {
   shapeLangfuseSpan,
@@ -453,6 +454,36 @@ describe('shapeLangfuseSpan', () => {
     const senderless = createWorkflowNodeSpan('openAI__gpt-4o');
     shapeLangfuseSpan(senderless);
     expect(senderless.name).toBe('openAI__gpt-4o');
+  });
+
+  const METADATA_AGENT_NODE = `${LangfuseOtelSpanAttributes.OBSERVATION_METADATA}.${LANGFUSE_AGENT_NODE_METADATA_KEY}`;
+
+  function createNamedNodeSpan(node: string, id: string, name: string) {
+    const span = createWorkflowNodeSpan(node);
+    span.attributes[METADATA_AGENT_NODE] = JSON.stringify({ id, name });
+    return span;
+  }
+
+  it('names a persisted agent node after the agent and removes the metadata', () => {
+    const span = createNamedNodeSpan('agent_abc123', 'agent_abc123', 'Analyst');
+    shapeLangfuseSpan(span);
+    expect(span.name).toBe('Analyst');
+    expect(span.attributes[OBSERVATION_TYPE]).toBe('agent');
+    expect(span.attributes).not.toHaveProperty([METADATA_AGENT_NODE]);
+  });
+
+  it('keeps the sender name of an ephemeral agent node', () => {
+    const id = 'openAI__gpt-4o___GPT-4o';
+    const span = createNamedNodeSpan(id, id, 'Configured name');
+    shapeLangfuseSpan(span);
+    expect(span.name).toBe('GPT-4o');
+  });
+
+  it('ignores a name inherited from another agent node', () => {
+    const span = createNamedNodeSpan('agent_child', 'agent_parent', 'Parent');
+    shapeLangfuseSpan(span);
+    expect(span.name).toBe('agent_child');
+    expect(span.attributes).not.toHaveProperty([METADATA_AGENT_NODE]);
   });
 
   it('does not rename tool observations whose names embed triple underscores', () => {
