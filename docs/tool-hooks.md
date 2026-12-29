@@ -9,10 +9,11 @@ hooks as a call of the model:
 
 - **`PreToolUse`** judges it before it runs. A denial reaches the program as an
   error. So does `ask`, since nobody can be asked while a program runs.
-- **`PermissionDenied`** follows a call that was refused.
+- **`PermissionDenied`** follows a call that was refused. As for a call of the
+  model, it only observes: nothing waits for it, and its answer is not used.
 - **`PostToolUse`** follows a result and may replace it with `updatedOutput`,
   which is what the program gets. **`PostToolUseFailure`** follows an error.
-- **`additionalContext`** of these hooks goes to the model together with the
+- **`additionalContext`** of the other hooks goes to the model together with the
   result of the program, each text once.
 
 `toolUseId` is the id of the call inside the program.
