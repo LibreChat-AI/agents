@@ -17,6 +17,8 @@ import type {
   EventHandler,
   IState,
   HookEvent,
+  ToolApprovalInterruptPayload,
+  ToolInputInterruptPayload,
 } from '@/index';
 import type { HostModelLifecycle } from './admission';
 import type { SdkAgentIdentity } from './identity';
@@ -171,9 +173,19 @@ export interface RemoteSdkFactoryInput {
   agent: RemoteSdkStart['agent'];
 }
 
+/** What a person was shown before they answered. */
+export type RemoteSdkPause =
+  | ToolApprovalInterruptPayload
+  | ToolInputInterruptPayload;
+
 export interface RemoteSdkResumeState {
   content: NonNullable<RemoteSdkSnapshot['content']>;
   steps: RunStep[];
+  /**
+   * The payload of the pause this resume answers, as the host kept it. The host then runs an
+   * approved call only with the arguments in it; without it, it compares only the decision.
+   */
+  pause?: RemoteSdkPause;
 }
 
 /** Missing environment substitutions must never become predictable signing keys. */

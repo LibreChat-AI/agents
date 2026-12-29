@@ -1353,6 +1353,11 @@ export type ProgrammaticHookContext = {
   agentId?: string;
   executionContext?: SubagentExecutionContext;
   executingAgentId?: string;
+  /**
+   * Receives the `additionalContext` of hooks that ran for a call made by code. The program
+   * has no place for it, so whoever runs the program hands it to the model.
+   */
+  onAdditionalContexts?: (contexts: string[]) => void;
 };
 
 /** Search mode: code_interpreter uses external sandbox, local uses safe substring matching */

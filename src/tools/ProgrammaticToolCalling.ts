@@ -29,7 +29,10 @@ import {
   selectProgrammaticTools,
   type ProgrammaticInvocationParams,
 } from './ProgrammaticCallerPolicy';
-import { applyPreToolUseHooksForBridge } from './ProgrammaticToolApproval';
+import {
+  applyPostToolUseHooks,
+  applyPreToolUseHooksForBridge,
+} from './ProgrammaticToolApproval';
 import {
   clampCodeApiRunTimeoutMs,
   createCodeApiRunTimeoutSchema,
@@ -893,8 +896,20 @@ export async function executeTools(
       };
     }
 
+    let input = normalizeToolInput(call.input, tool);
+    const finish = async (result: t.PTCToolResult): Promise<t.PTCToolResult> =>
+      hookContext == null
+        ? result
+        : applyPostToolUseHooks(
+          hookContext,
+          {
+            id: call.id,
+            name: call.name,
+            input: typeof input === 'string' ? { input } : input,
+          },
+          result
+        );
     try {
-      let input = normalizeToolInput(call.input, tool);
       if (hookContext?.registry != null) {
         const hookInput = typeof input === 'string' ? { input } : input;
         const gate = await applyPreToolUseHooksForBridge(
@@ -923,18 +938,18 @@ export async function executeTools(
       const isMCPTool = tool.mcp === true;
       const unwrappedResult = unwrapToolResponse(result, isMCPTool);
 
-      return {
+      return await finish({
         call_id: call.id,
         result: unwrappedResult,
         is_error: false,
-      };
+      });
     } catch (error) {
-      return {
+      return finish({
         call_id: call.id,
         result: null,
         is_error: true,
         error_message: (error as Error).message || 'Tool execution failed',
-      };
+      });
     }
   });
 

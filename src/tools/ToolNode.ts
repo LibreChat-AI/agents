@@ -330,6 +330,8 @@ type RunToolBatchContext<T = unknown> = {
    * contract for hosts relying on it for policy / recovery guidance.
    */
   additionalContextsSink?: string[];
+  /** Where hooks for calls made by a program put their `additionalContext`. */
+  codeContextsSink?: string[];
   /** Stable identity of the assistant tool-call batch across HITL replay. */
   replayBatchKey?: string;
   /** Positions in the original proposal, before completed calls are filtered. */
@@ -2629,6 +2631,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             agentId: this.agentId,
             executionContext: this.executionContext,
             executingAgentId: this.executingAgentId,
+            onAdditionalContexts: (contexts: string[]): void => {
+              const sink = batchContext.codeContextsSink;
+              for (const context of contexts)
+                if (sink?.includes(context) === false) sink.push(context);
+            },
           },
         };
       } else if (call.name === Constants.TOOL_SEARCH) {
@@ -3739,12 +3746,16 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       this.argTemplates.set(effectiveCall.args, templateArgs);
     }
 
+    const codeContexts: string[] = [];
     const output = await this.runTool(effectiveCall, replayConfig, {
       ...batchContext,
+      codeContextsSink: codeContexts,
       usageCount,
       preBatchSnapshot: referenceView,
       resolvedInput: inputResolution,
     });
+    replayAdditionalContexts.push(...codeContexts);
+    batchContext.additionalContextsSink?.push(...codeContexts);
 
     if (!(output instanceof ToolMessage)) {
       return output;
@@ -4836,6 +4847,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         persistedArgs: Record<string, unknown>;
         contentString: string;
         reason: string;
+        inputState?: string;
       }> = [];
 
       const blockEntry = (entry: PendingEntry, reason: string): void => {
@@ -4874,6 +4886,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           persistedArgs: persistedArgs(entry.call.id, entry.args),
           contentString,
           reason,
+          inputState: resumed?.waiting.get(entry.call.id!)?.state,
         });
         /**
          * A prestarted eager execution for a now-blocked call must neither be
@@ -4914,6 +4927,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                 toolInput: item.args,
                 toolUseId: item.callId,
                 reason: item.reason,
+                ...(item.inputState != null && {
+                  inputState: item.inputState,
+                }),
               },
               sessionId: runId,
               matchQuery: item.toolName,

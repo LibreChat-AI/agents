@@ -22,6 +22,7 @@ import {
   createContentAggregator,
 } from '@/index';
 import { HumanMessage, AIMessageChunk } from '@/langchain/messages';
+import { isToolApprovalInterrupt } from '@/types/hitl';
 import { createRemoteSdkServer } from './server';
 import { createRemoteSdkRun } from './client';
 import { tool } from '@/langchain/tools';
@@ -1231,110 +1232,138 @@ describe('remote SDK runtime bridge', () => {
       }
     }
   );
-  it('pauses for a question of a host tool and sends the call again with the answer', async () => {
-    const runtime = await fixture(async (input) => {
-      const run = await Run.create({
-        ...input.config,
-        returnContent: true,
-        tokenCounter: () => 1,
-        graphConfig: {
-          type: 'standard',
-          compileOptions: input.compileOptions,
-          agents: [
-            {
-              agentId: input.identity.agentId,
-              provider: Providers.OPENAI,
-              tools: [],
-              toolDefinitions: input.hostTools?.toolDefinitions,
-              clientOptions: { streaming: true },
-            },
-          ],
-        },
+  it.each([
+    ['', false],
+    [' after an approval', true],
+  ])(
+    'pauses for a question of a host tool%s and sends the call again with the answer',
+    async (_name, reviewed) => {
+      const runtime = await fixture(async (input) => {
+        const run = await Run.create({
+          ...input.config,
+          returnContent: true,
+          tokenCounter: () => 1,
+          graphConfig: {
+            type: 'standard',
+            compileOptions: input.compileOptions,
+            agents: [
+              {
+                agentId: input.identity.agentId,
+                provider: Providers.OPENAI,
+                tools: [],
+                toolDefinitions: input.hostTools?.toolDefinitions,
+                clientOptions: { streaming: true },
+              },
+            ],
+          },
+        });
+        const model = new TestModel({});
+        model._streamResponseChunks = async function* (messages) {
+          const done = messages.some((message) => message.getType() === 'tool');
+          yield new ChatGenerationChunk({
+            text: done ? 'Created' : '',
+            message: new AIMessageChunk({
+              content: done ? 'Created' : '',
+              tool_call_chunks: done
+                ? []
+                : [{ id: 'call-1', name: 'create', args: '{}', index: 0 }],
+            }),
+          });
+        };
+        run.Graph!.overrideModel = model;
+        return run;
       });
-      const model = new TestModel({});
-      model._streamResponseChunks = async function* (messages) {
-        const done = messages.some((message) => message.getType() === 'tool');
-        yield new ChatGenerationChunk({
-          text: done ? 'Created' : '',
-          message: new AIMessageChunk({
-            content: done ? 'Created' : '',
-            tool_call_chunks: done
-              ? []
-              : [{ id: 'call-1', name: 'create', args: '{}', index: 0 }],
+      try {
+        const sent: ToolExecuteBatchRequest['toolCalls'] = [];
+        const config = hostConfig();
+        config.humanInTheLoop = { enabled: true };
+        config.graphConfig = {
+          type: 'standard',
+          llmConfig: { provider: Providers.OPENAI },
+          toolDefinitions: [{ name: 'create' }],
+          compileOptions: { checkpointer: new MemorySaver() },
+        };
+        config.customHandlers = {
+          [GraphEvents.ON_TOOL_EXECUTE]: {
+            handle: (_event, data): void => {
+              const { toolCalls, resolve } = data as ToolExecuteBatchRequest;
+              sent.push(...toolCalls);
+              resolve(
+                toolCalls.map(({ id, inputResponse }) =>
+                  inputResponse == null
+                    ? {
+                        toolCallId: id,
+                        status: 'error',
+                        content: '',
+                        errorMessage: 'Nobody can answer.',
+                        inputRequired: {
+                          request: { question: 'Which calendar?' },
+                          state: 'opaque-state',
+                        },
+                      }
+                    : { toolCallId: id, status: 'success', content: 'created' }
+                )
+              );
+            },
+          },
+        };
+        if (reviewed) {
+          config.hooks = new HookRegistry();
+          config.hooks.register('PreToolUse', {
+            hooks: [async () => ({ decision: 'ask' })],
+          });
+        }
+        const options = { config, identity, remote: runtime.remote };
+        let run = await createRemoteSdkRun(options);
+        await run.processStream(
+          { messages: [new HumanMessage('Create the event')] },
+          invocation()
+        );
+        if (reviewed) {
+          const pause = run.getInterrupt()?.payload;
+          if (!isToolApprovalInterrupt(pause))
+            throw new Error('Expected a review');
+          expect(sent).toHaveLength(0);
+          run = await createRemoteSdkRun({
+            ...options,
+            resumeState: { content: [], steps: [], pause },
+          });
+          await run.resume({ 'call-1': { type: 'approve' } }, invocation());
+        }
+        const payload = run.getInterrupt()?.payload;
+        if (!isToolInputInterrupt(payload))
+          throw new Error('Expected a question');
+        expect(payload.requests[0].request).toEqual({
+          question: 'Which calendar?',
+        });
+        expect(JSON.stringify(payload)).not.toContain('opaque-state');
+
+        const restored = await createRemoteSdkRun({
+          ...options,
+          ...(reviewed && {
+            resumeState: { content: [], steps: [], pause: payload },
           }),
         });
-      };
-      run.Graph!.overrideModel = model;
-      return run;
-    });
-    try {
-      const sent: ToolExecuteBatchRequest['toolCalls'] = [];
-      const config = hostConfig();
-      config.humanInTheLoop = { enabled: true };
-      config.graphConfig = {
-        type: 'standard',
-        llmConfig: { provider: Providers.OPENAI },
-        toolDefinitions: [{ name: 'create' }],
-        compileOptions: { checkpointer: new MemorySaver() },
-      };
-      config.customHandlers = {
-        [GraphEvents.ON_TOOL_EXECUTE]: {
-          handle: (_event, data): void => {
-            const { toolCalls, resolve } = data as ToolExecuteBatchRequest;
-            sent.push(...toolCalls);
-            resolve(
-              toolCalls.map(({ id, inputResponse }) =>
-                inputResponse == null
-                  ? {
-                      toolCallId: id,
-                      status: 'error',
-                      content: '',
-                      errorMessage: 'Nobody can answer.',
-                      inputRequired: {
-                        request: { question: 'Which calendar?' },
-                        state: 'opaque-state',
-                      },
-                    }
-                  : { toolCallId: id, status: 'success', content: 'created' }
-              )
-            );
+        await restored.resume(
+          {
+            type: 'tool_input',
+            id: payload.id,
+            answers: { 'call-1': { calendar: 'Team' } },
           },
-        },
-      };
-      const options = { config, identity, remote: runtime.remote };
-      const run = await createRemoteSdkRun(options);
-      await run.processStream(
-        { messages: [new HumanMessage('Create the event')] },
-        invocation()
-      );
-      const payload = run.getInterrupt()?.payload;
-      if (!isToolInputInterrupt(payload))
-        throw new Error('Expected a question');
-      expect(payload.requests[0].request).toEqual({
-        question: 'Which calendar?',
-      });
-      expect(JSON.stringify(payload)).not.toContain('opaque-state');
-
-      const restored = await createRemoteSdkRun(options);
-      await restored.resume(
-        {
-          type: 'tool_input',
-          id: payload.id,
-          answers: { 'call-1': { calendar: 'Team' } },
-        },
-        invocation()
-      );
-      expect(restored.getInterrupt()).toBeUndefined();
-      expect(sent).toHaveLength(2);
-      expect(sent[1].inputResponse).toEqual({
-        answer: { calendar: 'Team' },
-        state: 'opaque-state',
-        round: 1,
-      });
-    } finally {
-      await runtime.close();
+          invocation()
+        );
+        expect(restored.getInterrupt()).toBeUndefined();
+        expect(sent).toHaveLength(2);
+        expect(sent[1].inputResponse).toEqual({
+          answer: { calendar: 'Team' },
+          state: 'opaque-state',
+          round: 1,
+        });
+      } finally {
+        await runtime.close();
+      }
     }
-  });
+  );
   it('executes authorized host tools and delivers a fast result before the batch settles', async () => {
     const definitions = [
       {

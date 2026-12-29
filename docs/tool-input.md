@@ -56,7 +56,9 @@ were first sent with and `inputResponse: { answer, state, round }`.
 - **Rules.** `PreToolUse` hooks judge the call again before it is sent again. A
   denial wins. A rewrite must lead to the same arguments, since the tool asked
   about one exact call. An approval a person gave for these arguments still
-  holds; if a hook wants one that nobody gave, the call is blocked.
+  holds; if a hook wants one that nobody gave, the call is blocked. The
+  `PermissionDenied` hooks then get the `state` of the question as `inputState`,
+  so the host can end what it kept open.
 - **Side effects.** A tool that asks has ended its first call. The host sends it a
   second time only with the answer, and must use `state` or the protocol of the
   tool to continue the same work. The limits of
