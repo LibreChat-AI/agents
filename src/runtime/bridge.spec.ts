@@ -1813,8 +1813,10 @@ describe('the hooks of the host, asked by a real worker', () => {
   interface Script {
     /** The calls whose tool asks something. */
     asking?: string[];
-    /** The call that the person rejects. */
-    rejected?: string;
+    /** What the person says about a call. Without it a call is approved. */
+    decisions?: Record<string, ToolApprovalDecision>;
+    /** The second call is made after the first, so it can refer to its result. */
+    inTurns?: boolean;
     /** The first hooks run only for the first call. */
     once?: boolean;
     /** What the person says about the calls in their order, sent without their ids. */
@@ -1823,12 +1825,23 @@ describe('the hooks of the host, asked by a real worker', () => {
     final?: Judge;
   }
 
-  function prepare(run: Run<IState>): Run<IState> {
+  const reference = 'open {{tool0turn0}}';
+  const refer =
+    (decision?: 'ask'): Judge =>
+    ({ toolUseId }) =>
+      toolUseId === 'call-2'
+        ? { decision, updatedInput: { item: reference } }
+        : {};
+
+  function prepare(run: Run<IState>, inTurns = false): Run<IState> {
     const model = new TestModel({});
     model._generate = async (messages) => {
-      const done = messages.some((message) => message.getType() === 'tool');
+      const done = messages.filter((m) => m.getType() === 'tool').length;
+      const next = inTurns
+        ? calls.slice(done, done + 1)
+        : calls.slice(done ? 2 : 0);
       const message = new AIMessageChunk(
-        done ? { content: 'Done' } : { content: '', tool_calls: calls }
+        next.length ? { content: '', tool_calls: next } : { content: 'Done' }
       );
       return { generations: [{ text: '', message }] };
     };
@@ -1840,7 +1853,7 @@ describe('the hooks of the host, asked by a real worker', () => {
   async function play(
     remote: boolean,
     judge: Judge,
-    { asking = [], rejected, final, list, once }: Script
+    { asking = [], decisions, inTurns, final, list, once }: Script
   ) {
     const seen: unknown[] = [];
     const denied: unknown[] = [];
@@ -1892,7 +1905,14 @@ describe('the hooks of the host, asked by a real worker', () => {
                   status: 'error' as const,
                   content: '',
                   errorMessage: 'Nobody can answer.',
-                  inputRequired: { request: { question: 'Which?' }, state: id },
+                  inputRequired: {
+                    request: {
+                      question: 'Which?',
+                      hint: undefined,
+                      until: new Date(0),
+                    },
+                    state: id,
+                  },
                 };
               ran.push([id, args]);
               return {
@@ -1926,8 +1946,10 @@ describe('the hooks of the host, asked by a real worker', () => {
         await Run.create({
           ...input.config,
           tokenCounter: () => 1,
+          toolOutputReferences: { enabled: true },
           graphConfig: agents(input.compileOptions),
-        })
+        }),
+        inTurns
       )
     );
     const config: RunConfig = {
@@ -1935,7 +1957,13 @@ describe('the hooks of the host, asked by a real worker', () => {
       humanInTheLoop: { enabled: true },
       graphConfig: agents({ checkpointer }),
     };
-    const start = async (pause?: RemoteSdkPause) =>
+    /** A host keeps the pause as JSON until the person has answered. */
+    const start = async (asked?: RemoteSdkPause) => {
+      const pause: RemoteSdkPause | undefined =
+        asked && JSON.parse(JSON.stringify(asked));
+      return startFrom(pause);
+    };
+    const startFrom = async (pause?: RemoteSdkPause) =>
       remote
         ? createRemoteSdkRun({
             config,
@@ -1946,7 +1974,13 @@ describe('the hooks of the host, asked by a real worker', () => {
             },
             ...(pause && { resumeState: { content: [], steps: [], pause } }),
           })
-        : prepare(await Run.create(config));
+        : prepare(
+            await Run.create({
+              ...config,
+              toolOutputReferences: { enabled: true },
+            }),
+            inTurns
+          );
     try {
       let run = await start();
       await run.processStream(
@@ -1968,7 +2002,7 @@ describe('the hooks of the host, asked by a real worker', () => {
             Object.fromEntries(
               payload.action_requests.map(({ tool_call_id }) => [
                 tool_call_id,
-                { type: tool_call_id === rejected ? 'reject' : 'approve' },
+                decisions?.[tool_call_id] ?? approve,
               ])
             ),
             invocation()
@@ -2030,7 +2064,7 @@ describe('the hooks of the host, asked by a real worker', () => {
     [
       'approved or rejected',
       () => ({ decision: 'ask' }),
-      { rejected: 'call-1' },
+      { decisions: { 'call-1': reject } },
     ],
     [
       'rewritten and then approved',
@@ -2056,6 +2090,47 @@ describe('the hooks of the host, asked by a real worker', () => {
       { asking: ['call-2'] },
     ],
     ['asking', () => ({}), { asking: ['call-1', 'call-2'] }],
+    [
+      'rewritten with an empty field and then approved',
+      ({ toolInput }) => ({
+        decision: 'ask',
+        updatedInput: { ...toolInput, note: undefined },
+      }),
+      {},
+    ],
+    ['rewritten with an earlier result', refer(), { inTurns: true }],
+    [
+      'rewritten with an earlier result and judged by the last hooks',
+      refer(),
+      {
+        inTurns: true,
+        final: ({ toolInput }) =>
+          toolInput.item === 'open created' ? { decision: 'deny' } : {},
+      },
+    ],
+    [
+      'rewritten with an earlier result and then approved',
+      refer('ask'),
+      { inTurns: true },
+    ],
+    [
+      'edited with an earlier result',
+      ({ toolUseId }) => (toolUseId === 'call-2' ? { decision: 'ask' } : {}),
+      {
+        inTurns: true,
+        decisions: {
+          'call-2': { type: 'edit', updatedInput: { item: reference } },
+        },
+      },
+    ],
+    [
+      'edited with an earlier result, in a list',
+      ({ toolUseId }) => (toolUseId === 'call-2' ? { decision: 'ask' } : {}),
+      {
+        inTurns: true,
+        list: [{ type: 'edit', updatedInput: { item: reference } }],
+      },
+    ],
     ...[
       [reject, approve],
       [approve, reject],

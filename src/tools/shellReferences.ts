@@ -103,6 +103,16 @@ export function replaceOutsideReferenceFiles(
   return result + replace(script.slice(cursor));
 }
 
+/** The outputs that the script writes to files, by their reference keys. */
+export function readReferenceFiles(script: string): Map<string, string> {
+  return new Map(
+    Array.from(script.matchAll(FILE_BLOCK), ([, , , key, output]) => [
+      key,
+      output,
+    ])
+  );
+}
+
 /** The script without the commands that write referenced outputs to files. */
 export function stripReferenceFiles(script: string): string {
   return script.replace(FILE_BLOCK, '');

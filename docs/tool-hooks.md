@@ -29,6 +29,11 @@ hooks of the host stay with the host. The host decides about each call itself:
 - A denied call never reaches the tool. A hook that fails counts as a denial.
 - A call that needs an approval runs only with the person's answer to that call,
   and one answer allows one call. After an edit it runs with the edited arguments.
+- When a hook or a person writes a reference such as `{{tool0turn0}}` into the
+  arguments, the worker fills in the earlier result. The host fills in a shell
+  script itself and compares it whole. In other arguments it compares everything
+  around the reference. `PreToolUse` hooks with `final: true` see the filled-in
+  arguments.
 - A question from a tool has to come from a tool that ran on the host, in the words of that tool.
 
 A refused call returns to the worker as an error, reaches the `PermissionDenied`

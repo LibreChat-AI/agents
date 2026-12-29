@@ -4,7 +4,6 @@ import type {
   HookPhase,
   HookRegistry,
   HostToolDescriptor,
-  JsonSchemaType,
   PreToolUseHookInput,
   ToolApprovalDecision,
   ToolCallRequest,
@@ -12,21 +11,20 @@ import type {
 } from '@/index';
 import type { RemoteSdkPause } from './types';
 import type { SdkAgentIdentity } from './identity';
-import {
-  coerceArgsForSchema,
-  recordArgsEqual,
-} from '@/tools/eagerEventExecution';
+import type { Args } from './compare';
 import { executeHooks, isToolInputInterrupt } from '@/index';
-
-type Args = Record<string, unknown>;
+import { decodeSdkValue, encodeSdkValue } from './wire';
+import { createComparison, isSame } from './compare';
 
 /** What the host's own hooks answered about one call. */
 interface Verdict {
   name: string;
   /** The arguments the hooks were asked about, before any rewrite. */
   asked: Args;
-  /** The arguments the call may run with. */
+  /** The arguments the call may run with. They may refer to earlier results. */
   args: Args;
+  /** The arguments that `args` was made from. */
+  before: Args;
   result: Pick<AggregatedHookResult, 'decision' | 'reason' | 'hasHookFailures'>;
   /** False until the hooks of the last phase have answered too. */
   complete: boolean;
@@ -141,9 +139,8 @@ export function createHostRules({
   signal: AbortSignal;
   onRefusal?: (error: Error) => void;
 }): HostRules {
-  const schemas = new Map<string, JsonSchemaType | undefined>(
-    tools.map(({ definition }) => [definition.name, definition.parameters])
-  );
+  const names = new Set(tools.map(({ definition }) => definition.name));
+  const { same, fits } = createComparison(tools);
   const verdicts = new Map<string, Verdict>();
   const answers = readAnswers(resume, pause);
   /** Copies, since a handler may change the arguments it gets. */
@@ -153,14 +150,6 @@ export function createHostRules({
   if (pause?.type === 'tool_input')
     for (const { tool_call_id, name, arguments: args, request } of pause.requests)
       asking.set(tool_call_id, { name, args, words: request });
-
-  const same = (name: string, left: Args, right: Args): boolean => {
-    const schema = schemas.get(name);
-    return recordArgsEqual(
-      coerceArgsForSchema(left, schema),
-      coerceArgsForSchema(right, schema)
-    );
-  };
 
   const hasPhase = (final: boolean): boolean =>
     hooks
@@ -189,13 +178,19 @@ export function createHostRules({
       args: structuredClone(
         (result.updatedInput as Args | undefined) ?? toolInput
       ),
+      before: toolInput,
       result,
       complete: phase == null || phase === 'final' || !hasPhase(true),
     };
     if (phase === 'final') {
       if (
         previous?.name !== toolName ||
-        !same(toolName, previous.args, toolInput)
+        !fits(
+          { id: toolUseId, name: toolName },
+          previous.args,
+          toolInput,
+          previous.before
+        )
       )
         return;
       const first = previous.result;
@@ -239,6 +234,7 @@ export function createHostRules({
         ('updatedInput' in result
           ? (result.updatedInput as Args | undefined)
           : undefined) ?? call.args,
+      before: call.args,
       result,
       complete: true,
     };
@@ -255,14 +251,14 @@ export function createHostRules({
     if (decision?.type === 'edit')
       /** A rule may have rewritten the edit, which the host then knows. */
       return [asked, call.args].some((args) =>
-        same(call.name, decision.updatedInput, args)
+        fits(call, decision.updatedInput, args, shown?.args)
       );
     if (decision != null && decision.type !== 'approve') return false;
     if (
       input != null &&
       !(
         call.inputResponse != null &&
-        recordArgsEqual(input, call.inputResponse.answer)
+        isSame(input, call.inputResponse.answer)
       )
     )
       return false;
@@ -291,14 +287,15 @@ export function createHostRules({
     const verdict =
       known?.complete === true &&
       known.name === call.name &&
-      same(call.name, known.args, call.args)
+      fits(call, known.args, call.args, known.before)
         ? known
         : await judge(call);
     const { decision, reason, hasHookFailures } = verdict.result;
     if (hasHookFailures === true)
       return 'The rules for this call could not be evaluated';
     if (decision === 'deny') return reason ?? 'Blocked by hook';
-    if (!same(call.name, verdict.args, call.args)) call.args = verdict.args;
+    if (!fits(call, verdict.args, call.args, verdict.before))
+      call.args = verdict.args;
 
     let answer = answers.byId.get(call.id);
     answers.byId.delete(call.id);
@@ -380,8 +377,7 @@ export function createHostRules({
         if (call != null && inputRequired != null)
           asking.set(toolCallId, {
             ...call,
-            /** As it comes back from the worker, which gets it as JSON. */
-            words: JSON.parse(JSON.stringify(inputRequired.request)),
+            words: decodeSdkValue(encodeSdkValue(inputRequired.request)) as Args,
           });
         else asking.delete(toolCallId);
         sent.delete(toolCallId);
@@ -392,12 +388,12 @@ export function createHostRules({
       /** Without what was shown, the same pause may come back unanswered. */
       if (resume != null && pause == null) return true;
       return payload.requests.every((request) => {
-        if (!schemas.has(request.name)) return true;
+        if (!names.has(request.name)) return true;
         const asked = asking.get(request.tool_call_id);
         return (
           asked?.name === request.name &&
           same(request.name, asked.args, request.arguments) &&
-          recordArgsEqual(asked.words, request.request)
+          isSame(asked.words, request.request)
         );
       });
     },
