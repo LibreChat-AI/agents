@@ -1,6 +1,8 @@
 import type * as t from '@/types';
 import { executeHooks } from '@/hooks';
 
+type Gate = { input: Record<string, unknown>; denyReason?: string };
+
 /**
  * Run the host's `PreToolUse` hook chain for an inner tool call.
  * Returns the (possibly rewritten) input and a `denyReason` if any
@@ -18,7 +20,29 @@ export async function applyPreToolUseHooksForBridge(
   toolName: string,
   toolUseId: string,
   toolInput: Record<string, unknown>
-): Promise<{ input: Record<string, unknown>; denyReason?: string }> {
+): Promise<Gate> {
+  const gate = await evaluate(hookContext, toolName, toolUseId, toolInput);
+  if (gate.denyReason != null) {
+    try {
+      hookContext.onDenied?.({
+        id: toolUseId,
+        name: toolName,
+        input: gate.input,
+        reason: gate.denyReason,
+      });
+    } catch {
+      /* The host only listens here: the call stays refused and the program goes on. */
+    }
+  }
+  return gate;
+}
+
+async function evaluate(
+  hookContext: t.ProgrammaticHookContext,
+  toolName: string,
+  toolUseId: string,
+  toolInput: Record<string, unknown>
+): Promise<Gate> {
   if (hookContext.registry == null) {
     return { input: toolInput };
   }

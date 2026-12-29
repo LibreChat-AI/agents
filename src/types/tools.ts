@@ -1353,6 +1353,20 @@ export type ProgrammaticHookContext = {
   agentId?: string;
   executionContext?: SubagentExecutionContext;
   executingAgentId?: string;
+  /**
+   * Told of each inner call that is refused before its tool runs. The program gets the reason as an
+   * error; without this, a host that shows the program's calls never hears of the refused ones.
+   * What it throws is ignored.
+   */
+  onDenied?: (call: DeniedProgrammaticCall) => void;
+};
+
+/** An inner call of a program that was refused before its tool ran. */
+export type DeniedProgrammaticCall = {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+  reason: string;
 };
 
 /** Search mode: code_interpreter uses external sandbox, local uses safe substring matching */
