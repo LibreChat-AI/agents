@@ -1,6 +1,7 @@
 import type { ProviderTextProtection } from '@/protection/providerText';
 import type { ToolResultProtection } from '@/protection/toolResult';
 import type { AttachmentResolver } from './attachments';
+import type { ProviderCost } from '@/llm/providerCost';
 // src/types/graph.ts
 import type {
   BaseMessage,
@@ -896,6 +897,8 @@ export interface SubagentUsageEvent {
    * the provider reported no such numbers.
    */
   responseMetadata?: SubagentUsageResponseMetadata;
+  /** Billed amount when supplied by the provider. Missing amounts are not zero. */
+  cost?: ProviderCost;
   /**
    * Model that produced this usage. Per-call `ls_model_name` from the
    * model's callback metadata when available (covers child-side
@@ -1030,6 +1033,8 @@ export type LangfusePrivacyConfig = {
 };
 
 export interface LangfuseConfig {
+  /** Prefer reported costs over Langfuse model prices when available. Defaults to false. */
+  useProviderCost?: boolean;
   enabled?: boolean;
   publicKey?: string;
   secretKey?: string;

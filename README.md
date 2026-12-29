@@ -47,6 +47,19 @@ const content = await run.processStream(
 );
 ```
 
+## OpenRouter request costs
+
+When OpenRouter reports a charge, the final message exposes a `ProviderCost`
+in `response_metadata.provider_cost`. Subagent usage sinks receive it as
+`event.cost`. Count `totalUSD` once per request. It includes the upstream
+charge for bring-your-own-key requests. Missing usage or a missing BYOK
+upstream charge leaves the cost absent. A reported zero stays zero.
+
+To use this amount instead of Langfuse model prices when available, set
+`useProviderCost: true` in your Langfuse configuration. This also sends the
+generation ID, served provider and BYOK flag when present. The default
+leaves Langfuse pricing unchanged.
+
 ## Runtime Provider Registration
 
 Hosts can register a compatible LangChain chat model before creating a run,

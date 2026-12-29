@@ -2596,12 +2596,17 @@ describe('SubagentExecutor', () => {
         output_tokens: 10,
         total_tokens: 1010,
       };
+      const cost = { source: 'openrouter', totalUSD: 0.25 };
       const raw = { cache_creation: { ephemeral_1h_input_tokens: 900 } };
       const streamed = { cacheDetails: [{ ttl: '1h', inputTokens: 900 }] };
       const { factory } = makeCapturingGraphFactory({
         drive: async (handler) => {
           for (const response_metadata of [
-            { usage: raw, output: ['answer'] },
+            {
+              provider_cost: { ...cost, output: 'answer' },
+              usage: raw,
+              output: ['answer'],
+            },
             { metadata: { usage: streamed, trace: 'answer' } },
             { output: ['answer'] },
           ]) {
@@ -2629,6 +2634,11 @@ describe('SubagentExecutor', () => {
         subagentType: 'researcher',
       });
 
+      expect(events.map((event) => event.cost)).toEqual([
+        cost,
+        undefined,
+        undefined,
+      ]);
       expect(events.map((event) => event.responseMetadata)).toEqual([
         { usage: raw },
         { metadata: { usage: streamed } },

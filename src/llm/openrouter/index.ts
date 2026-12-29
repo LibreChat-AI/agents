@@ -4,12 +4,14 @@ import type {
   OpenAIClient,
 } from '@langchain/openai';
 import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager';
-import type { ChatGenerationChunk } from '@langchain/core/outputs';
+import type { ChatGenerationChunk, ChatResult } from '@langchain/core/outputs';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { SeenScalarMetadata } from '@/llm/openai/streamMetadata';
 import type { PromptCacheTtl } from '@/messages/cache';
+import type { OpenRouterMetadata } from './cost';
 import { dropRepeatedScalarMetadata } from '@/llm/openai/streamMetadata';
 import { ChatOpenAI, emitStreamChunkCallback } from '@/llm/openai';
+import { attachOpenRouterCost } from './cost';
 
 export type OpenRouterReasoningEffort =
   | 'xhigh'
@@ -253,6 +255,18 @@ export class ChatOpenRouter extends ChatOpenAI {
     return reasoning;
   }
 
+  override async _generate(
+    messages: BaseMessage[],
+    options: this['ParsedCallOptions'],
+    runManager?: CallbackManagerForLLMRun
+  ): Promise<ChatResult> {
+    const result = await super._generate(messages, options, runManager);
+    for (const { message } of result.generations) {
+      attachOpenRouterCost(message);
+    }
+    return result;
+  }
+
   override async *_streamResponseChunks(
     messages: BaseMessage[],
     options: this['ParsedCallOptions'],
@@ -269,6 +283,8 @@ export class ChatOpenRouter extends ChatOpenAI {
     // Consume the raw (un-deduped) stream so `finish_reason` survives as the
     // reasoning-flush signal below; de-duplicate after that, before emitting.
     const seenScalarMetadata: SeenScalarMetadata = new Map();
+    let generationId: string | undefined;
+    let servedProvider: string | undefined;
 
     for await (const generationChunk of super._streamRawResponseChunks(
       messages,
@@ -326,6 +342,13 @@ export class ChatOpenRouter extends ChatOpenAI {
       }
 
       dropRepeatedScalarMetadata(generationChunk, seenScalarMetadata);
+      const { message } = generationChunk;
+      generationId ??= message.id;
+      const { provider, usage } = message.response_metadata as OpenRouterMetadata;
+      if (typeof provider === 'string') servedProvider ??= provider;
+      if (usage != null) {
+        attachOpenRouterCost(message, generationId, servedProvider);
+      }
       await emitStreamChunkCallback(generationChunk, runManager);
       yield generationChunk;
     }

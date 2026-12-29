@@ -1471,6 +1471,61 @@ describe('Langfuse callback composition', () => {
     );
   });
 
+  it.each([true, undefined])(
+    'exports billed costs for useProviderCost=%s',
+    async (useProviderCost) => {
+      const { createLangfuseHandler } = await import('@/langfuse');
+      const { initializeLangfuseTracing } = await import('@/instrumentation');
+      const langfuse = {
+        publicKey: 'pk-test',
+        secretKey: 'sk-test',
+        useProviderCost,
+      };
+      initializeLangfuseTracing(langfuse);
+      const handler = createLangfuseHandler({ langfuse });
+      const runId = 'test-openrouter-cost';
+      await handler?.handleChatModelStart(
+        { lc: 1, type: 'constructor', id: ['LibreChatOpenRouter'], kwargs: {} },
+        [[new HumanMessage('hello')]],
+        runId
+      );
+      const message = new AIMessage({
+        content: 'hi',
+        response_metadata: {
+          provider_cost: {
+            source: 'openrouter',
+            totalUSD: 0.875,
+            inputUSD: 0.25,
+            outputUSD: 0.5,
+            generationId: 'gen-one',
+            servedProvider: 'Example',
+            isByok: true,
+          },
+        },
+      });
+      const generation = { text: 'hi', message };
+      await handler?.handleLLMEnd({ generations: [[generation]] }, runId);
+      const attrs = mockEndedSpanAttributes.at(-1);
+      const cost = attrs?.[LangfuseOtelSpanAttributes.OBSERVATION_COST_DETAILS];
+      const metadata = LangfuseOtelSpanAttributes.OBSERVATION_METADATA;
+      if (useProviderCost !== true) {
+        expect(cost).toBeUndefined();
+        expect(attrs?.[`${metadata}.generationId`]).toBeUndefined();
+        return;
+      }
+      expect(JSON.parse(String(cost))).toEqual({
+        input: 0.25,
+        output: 0.5,
+        total: 0.875,
+      });
+      expect(attrs?.[`${metadata}.generationId`]).toBe(JSON.stringify('gen-one'));
+      expect(attrs?.[`${metadata}.servedProvider`]).toBe(
+        JSON.stringify('Example')
+      );
+      expect(String(attrs?.[`${metadata}.isByok`])).toBe('true');
+    }
+  );
+
   it('exports Bedrock prompt-cache usage buckets to Langfuse', async () => {
     const { createLangfuseHandler } = await import('@/langfuse');
     const { initializeLangfuseTracing } = await import('@/instrumentation');
