@@ -115,7 +115,7 @@ describe('programmatic inner tool calls — refusals reported to the host', () =
       const denied: t.DeniedProgrammaticCall[] = [];
       const [result] = await run(
         async () => ({ decision, reason: 'Not on this server' }),
-        (call) => denied.push(call)
+        (call) => void denied.push(call)
       );
       expect(result).toMatchObject({
         is_error: true,
@@ -136,19 +136,31 @@ describe('programmatic inner tool calls — refusals reported to the host', () =
     const denied: t.DeniedProgrammaticCall[] = [];
     const [result] = await run(
       async () => ({ decision: 'allow' }),
-      (call) => denied.push(call)
+      (call) => void denied.push(call)
     );
     expect(result.result).toBe('written');
     expect(denied).toEqual([]);
   });
 
-  it('keeps the call refused when the host fails while it is told', async () => {
-    const [result] = await run(
-      async () => ({ decision: 'deny', reason: 'Not on this server' }),
-      () => {
+  it.each([
+    [
+      'throws',
+      (): void => {
         throw new Error('stream closed');
-      }
-    );
-    expect(result.error_message).toBe('Not on this server');
-  });
+      },
+    ],
+    [
+      'rejects',
+      (): Promise<void> => Promise.reject(new Error('stream closed')),
+    ],
+  ])(
+    'keeps the call refused when the host %s while it is told',
+    async (_how, onDenied) => {
+      const [result] = await run(
+        async () => ({ decision: 'deny', reason: 'Not on this server' }),
+        onDenied
+      );
+      expect(result.error_message).toBe('Not on this server');
+    }
+  );
 });

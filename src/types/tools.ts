@@ -1356,9 +1356,9 @@ export type ProgrammaticHookContext = {
   /**
    * Told of each inner call that is refused before its tool runs. The program gets the reason as an
    * error; without this, a host that shows the program's calls never hears of the refused ones.
-   * What it throws is ignored.
+   * The program gets its error once this has ended. A throw or a rejection is ignored.
    */
-  onDenied?: (call: DeniedProgrammaticCall) => void;
+  onDenied?: (call: DeniedProgrammaticCall) => void | Promise<void>;
 };
 
 /** An inner call of a program that was refused before its tool ran. */

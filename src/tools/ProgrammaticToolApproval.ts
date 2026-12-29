@@ -24,7 +24,7 @@ export async function applyPreToolUseHooksForBridge(
   const gate = await evaluate(hookContext, toolName, toolUseId, toolInput);
   if (gate.denyReason != null) {
     try {
-      hookContext.onDenied?.({
+      await hookContext.onDenied?.({
         id: toolUseId,
         name: toolName,
         input: gate.input,
