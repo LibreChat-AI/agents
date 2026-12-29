@@ -33,7 +33,7 @@ hooks of the host stay with the host. The host decides about each call itself:
   arguments, the worker fills in the earlier result. The host fills in a shell
   script itself and compares it whole. In other arguments it compares everything
   around the reference. `PreToolUse` hooks with `final: true` see the filled-in
-  arguments.
+  arguments, so rules for code in a language other than bash belong in such a hook.
 - A question from a tool has to come from a tool that ran on the host, in the words of that tool.
 
 A refused call returns to the worker as an error, reaches the `PermissionDenied`

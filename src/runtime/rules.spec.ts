@@ -731,4 +731,33 @@ describe('answers of a person to the calls of a worker', () => {
       expect(await ask('Your password?')).toBe('SDK runtime execution failed');
     }
   );
+
+  it.each([
+    ['Sure?', 'SDK runtime execution failed'],
+    ['Really sure?', undefined],
+  ])('pauses with the latest question of a tool: %s', async (words, error) => {
+    const questions = ['Sure?', 'Really sure?'];
+    const { failed } = await play(
+      async ({ send }) => {
+        await send(reference);
+        await send(reference);
+        const payload = {
+          ...question,
+          requests: question.requests.map((request) => ({
+            ...request,
+            request: { question: words },
+          })),
+        };
+        return { interrupt: { interruptId: 'i', threadId: 'thread', payload } };
+      },
+      {
+        humanInTheLoop,
+        answer: () => ({
+          status: 'error',
+          inputRequired: { request: { question: questions.shift() } },
+        }),
+      }
+    );
+    expect(failed?.message).toBe(error);
+  });
 });
