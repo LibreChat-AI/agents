@@ -103,7 +103,7 @@ async function play(
           input: {
             hook_event_name: 'PreToolUse',
             runId: identity.runId,
-            agentId: identity.agentId,
+            executingAgentId: identity.agentId,
             toolName: TOOL,
             toolUseId: CALL,
             stepId: 'step',
@@ -134,6 +134,7 @@ async function play(
   const ran: Args[] = [];
   const judged: Args[] = [];
   const denied: string[] = [];
+  const deniedTo: (string | undefined)[][] = [];
   const hooks = new HookRegistry();
   for (const [rule, last] of [
     [judge, false],
@@ -153,8 +154,9 @@ async function play(
   }
   hooks.register('PermissionDenied', {
     hooks: [
-      async ({ reason }) => {
+      async ({ reason, agentId, executingAgentId }) => {
         denied.push(reason);
+        deniedTo.push([agentId, executingAgentId]);
         return {};
       },
     ],
@@ -228,7 +230,7 @@ async function play(
     (error: Error) => error
   );
   if (failure != null) throw failure;
-  return { ran, judged, denied, errors, failed: settled };
+  return { ran, judged, denied, deniedTo, errors, failed: settled };
 }
 
 const deny: Judge = () => ({ decision: 'deny', reason: 'Not that one' });
@@ -341,18 +343,34 @@ describe('host rules for the calls of a worker', () => {
     expect(ran).toEqual([reference]);
   });
 
-  it('judges a call again that was asked about for another agent', async () => {
-    const { ran } = await play(
-      async ({ ask, send }) => {
-        await ask(reference, 'ordinary', { agentId: 'other' });
-        expect(await send(reference)).toMatchObject({ status: 'error' });
-      },
-      {
-        judge: ({ agentId }) =>
-          agentId === identity.agentId ? { decision: 'deny' } : {},
-      }
-    );
-    expect(ran).toEqual([]);
+  it.each([
+    ['a subagent', { agentId: 'other' }],
+    ['another agent', { executingAgentId: 'other' }],
+    ['no agent by name', { executingAgentId: undefined }],
+  ])(
+    'judges a call again that was asked about for %s',
+    async (_name, changes) => {
+      const { ran } = await play(
+        async ({ ask, send }) => {
+          await ask(reference, 'ordinary', changes);
+          expect(await send(reference)).toMatchObject({ status: 'error' });
+        },
+        {
+          judge: ({ agentId, executingAgentId }) =>
+            agentId === undefined && executingAgentId === identity.agentId
+              ? { decision: 'deny' }
+              : {},
+        }
+      );
+      expect(ran).toEqual([]);
+    }
+  );
+
+  it('tells the hooks of a refused call which agent made it, as for its own calls', async () => {
+    const { deniedTo } = await play(({ send }) => send(reference), {
+      judge: () => ({ decision: 'deny' }),
+    });
+    expect(deniedTo).toEqual([[undefined, identity.agentId]]);
   });
 
   it('accepts arguments that only take the types of the schema', async () => {

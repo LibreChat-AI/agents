@@ -174,11 +174,11 @@ export function createHostRules({
     const { toolUseId, toolName } = input;
     const previous = verdicts.get(toolUseId);
     verdicts.delete(toolUseId);
-    /** Host tools belong to the agent of the run, so only its questions count. */
+    /** Host tools belong to the agent of the run, so only its questions count, not a subagent's. */
     if (
       input.executionContext !== undefined ||
-      input.agentId !== identity.agentId ||
-      (input.executingAgentId ?? identity.agentId) !== identity.agentId
+      input.agentId !== undefined ||
+      input.executingAgentId !== identity.agentId
     )
       return;
     const verdict: Verdict = {
@@ -219,7 +219,6 @@ export function createHostRules({
             hook_event_name: 'PreToolUse',
             runId: identity.runId,
             threadId,
-            agentId: identity.agentId,
             executingAgentId: identity.agentId,
             toolName: call.name,
             toolInput: structuredClone(call.args),
@@ -341,7 +340,7 @@ export function createHostRules({
             hook_event_name: 'PermissionDenied',
             runId: identity.runId,
             threadId,
-            agentId: identity.agentId,
+            executingAgentId: identity.agentId,
             toolName: call.name,
             toolInput: call.args,
             toolUseId: call.id,

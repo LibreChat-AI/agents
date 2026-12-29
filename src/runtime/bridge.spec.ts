@@ -5,10 +5,15 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { ChatGenerationChunk } from '@langchain/core/outputs';
 import { FakeChatModel as TestModel } from '@langchain/core/utils/testing';
 import type { AddressInfo } from 'node:net';
-import type { ToolExecuteBatchRequest } from '@/index';
+import type {
+  PermissionDeniedHookInput,
+  PreToolUseHookInput,
+  PreToolUseHookOutput,
+  ToolExecuteBatchRequest,
+} from '@/index';
 import type { RemoteSdkServerOptions } from './server';
-import type { RemoteSdkFactoryInput } from './types';
-import type { RunConfig, RunStep } from '@/index';
+import type { RemoteSdkFactoryInput, RemoteSdkPause } from './types';
+import type { IState, RunConfig, RunStep } from '@/index';
 import {
   Run,
   Providers,
@@ -1786,4 +1791,257 @@ it('rejects an old host transport before constructing the worker graph', async (
     socket.terminate();
     await runtime.close();
   }
+});
+
+describe('the hooks of the host, asked by a real worker', () => {
+  const calls = [
+    { id: 'call-1', name: 'create', args: { item: 'one' } },
+    { id: 'call-2', name: 'create', args: { item: 'two' } },
+  ];
+  type Judge = (input: PreToolUseHookInput) => PreToolUseHookOutput;
+  interface Script {
+    /** The calls whose tool asks something. */
+    asking?: string[];
+    /** The call that the person rejects. */
+    rejected?: string;
+    /** Judges what the first hooks have left. */
+    final?: Judge;
+  }
+
+  function prepare(run: Run<IState>): Run<IState> {
+    const model = new TestModel({});
+    model._generate = async (messages) => {
+      const done = messages.some((message) => message.getType() === 'tool');
+      const message = new AIMessageChunk(
+        done ? { content: 'Done' } : { content: '', tool_calls: calls }
+      );
+      return { generations: [{ text: '', message }] };
+    };
+    run.Graph!.overrideModel = model;
+    return run;
+  }
+
+  /** Plays a run to its end, approves what it asks and answers its questions. */
+  async function play(
+    remote: boolean,
+    judge: Judge,
+    { asking = [], rejected, final }: Script
+  ) {
+    const seen: unknown[] = [];
+    const denied: unknown[] = [];
+    const ran: unknown[] = [];
+    const errors: string[] = [];
+    const describeCaller = ({
+      agentId,
+      executingAgentId,
+      toolUseId,
+      toolInput,
+    }: PreToolUseHookInput | PermissionDeniedHookInput) => ({
+      agentId,
+      executingAgentId,
+      toolUseId,
+      toolInput,
+    });
+    const hooks = new HookRegistry();
+    hooks.register('PreToolUse', {
+      hooks: [
+        async (input) => {
+          seen.push(describeCaller(input));
+          return judge(input);
+        },
+      ],
+    });
+    if (final)
+      hooks.register('PreToolUse', {
+        final: true,
+        hooks: [
+          async (input) => {
+            seen.push(describeCaller(input));
+            return final(input);
+          },
+        ],
+      });
+    hooks.register('PermissionDenied', {
+      hooks: [
+        async (input) => {
+          denied.push(describeCaller(input));
+          return {};
+        },
+      ],
+    });
+    const toolDefinitions = [{ name: 'create' }];
+    const checkpointer = new MemorySaver();
+    const customHandlers = {
+      [GraphEvents.ON_TOOL_EXECUTE]: {
+        handle: (_event: string, data: unknown): void => {
+          const batch = data as ToolExecuteBatchRequest;
+          batch.resolve(
+            batch.toolCalls.map(({ id, args, inputResponse }) => {
+              if (asking.includes(id) && inputResponse == null)
+                return {
+                  toolCallId: id,
+                  status: 'error' as const,
+                  content: '',
+                  errorMessage: 'Nobody can answer.',
+                  inputRequired: { request: { question: 'Which?' }, state: id },
+                };
+              ran.push([id, args]);
+              return {
+                toolCallId: id,
+                status: 'success' as const,
+                content: 'created',
+              };
+            })
+          );
+        },
+      },
+    };
+    const base = { ...hostConfig(), hooks, customHandlers };
+    const agents = (
+      compileOptions: RunConfig['graphConfig']['compileOptions']
+    ) => ({
+      type: 'standard' as const,
+      compileOptions,
+      agents: [
+        {
+          agentId: identity.agentId,
+          provider: Providers.OPENAI,
+          tools: [],
+          toolDefinitions,
+          clientOptions: { streaming: false },
+        },
+      ],
+    });
+    const runtime = await fixture(async (input) =>
+      prepare(
+        await Run.create({
+          ...input.config,
+          tokenCounter: () => 1,
+          graphConfig: agents(input.compileOptions),
+        })
+      )
+    );
+    const config: RunConfig = {
+      ...base,
+      humanInTheLoop: { enabled: true },
+      graphConfig: agents({ checkpointer }),
+    };
+    const start = async (pause?: RemoteSdkPause) =>
+      remote
+        ? createRemoteSdkRun({
+            config,
+            identity,
+            remote: {
+              ...runtime.remote,
+              onError: (error) => errors.push(String(error)),
+            },
+            ...(pause && { resumeState: { content: [], steps: [], pause } }),
+          })
+        : prepare(await Run.create(config));
+    try {
+      let run = await start();
+      await run.processStream(
+        { messages: [new HumanMessage('Create them')] },
+        invocation()
+      );
+      const pauses: string[] = [];
+      for (;;) {
+        const payload = run.getInterrupt()?.payload;
+        if (payload == null) break;
+        pauses.push(payload.type);
+        if (pauses.length > 4) throw new Error('Too many pauses');
+        if (isToolApprovalInterrupt(payload)) {
+          run = await start(payload);
+          await run.resume(
+            Object.fromEntries(
+              payload.action_requests.map(({ tool_call_id }) => [
+                tool_call_id,
+                { type: tool_call_id === rejected ? 'reject' : 'approve' },
+              ])
+            ),
+            invocation()
+          );
+        } else if (isToolInputInterrupt(payload)) {
+          run = await start(payload);
+          await run.resume(
+            {
+              type: 'tool_input',
+              id: payload.id,
+              answers: Object.fromEntries(
+                payload.requests.map(({ tool_call_id }) => [
+                  tool_call_id,
+                  { answer: 'this' },
+                ])
+              ),
+            },
+            invocation()
+          );
+        } else throw new Error('Unexpected pause');
+      }
+      return { seen, denied, ran, errors, pauses };
+    } finally {
+      await runtime.close();
+    }
+  }
+
+  it.each<[string, Judge, Script]>([
+    ['allowed', () => ({}), {}],
+    [
+      'rewritten',
+      ({ toolInput }) => ({ updatedInput: { item: `new ${toolInput.item}` } }),
+      {},
+    ],
+    [
+      'rewritten and judged by the last hooks',
+      ({ toolInput }) => ({ updatedInput: { item: `new ${toolInput.item}` } }),
+      {
+        final: ({ toolInput }) =>
+          toolInput.item === 'new two' ? { decision: 'deny' } : {},
+      },
+    ],
+    [
+      'refused',
+      ({ toolUseId }) => (toolUseId === 'call-1' ? { decision: 'deny' } : {}),
+      {},
+    ],
+    ['approved', () => ({ decision: 'ask' }), {}],
+    [
+      'approved or rejected',
+      () => ({ decision: 'ask' }),
+      { rejected: 'call-1' },
+    ],
+    [
+      'rewritten and then approved',
+      ({ toolInput }) => ({
+        decision: 'ask',
+        updatedInput: { item: `new ${toolInput.item}` },
+      }),
+      {},
+    ],
+    [
+      'approved for the last hooks',
+      () => ({}),
+      { final: () => ({ decision: 'ask' }) },
+    ],
+    [
+      'approved beside one that needs none',
+      ({ toolUseId }) => (toolUseId === 'call-1' ? { decision: 'ask' } : {}),
+      {},
+    ],
+    [
+      'approved, and one of them asks',
+      () => ({ decision: 'ask' }),
+      { asking: ['call-2'] },
+    ],
+    ['asking', () => ({}), { asking: ['call-1', 'call-2'] }],
+  ])(
+    'are asked as in a run of its own: calls that are %s',
+    async (_name, judge, script) => {
+      const local = await play(false, judge, script);
+      const remote = await play(true, judge, script);
+      expect(local.seen.length).toBeGreaterThan(1);
+      expect(local.ran.length).toBeGreaterThan(0);
+      expect(remote).toEqual(local);
+    }
+  );
 });
