@@ -29,7 +29,7 @@ hooks of the host stay with the host. The host decides about each call itself:
 - A denied call never reaches the tool. A hook that fails counts as a denial.
 - A call that needs an approval runs only with the person's answer to that call,
   and one answer allows one call. After an edit it runs with the edited arguments.
-- A question from a tool has to come from a tool that ran on the host.
+- A question from a tool has to come from a tool that ran on the host, in the words of that tool.
 
 A refused call returns to the worker as an error, reaches the `PermissionDenied`
 hooks, and is passed to `remote.onError`.

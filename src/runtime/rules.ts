@@ -110,7 +110,7 @@ export interface HostRules {
   check(calls: ToolCallRequest[]): Promise<Map<string, string>>;
   /** Remembers which calls asked for input. */
   record(results: ToolExecuteResult[]): void;
-  /** Whether every question about a host tool comes from that tool. */
+  /** Whether every question about a host tool comes from that tool, in its own words. */
   confirm(payload: unknown): boolean;
 }
 
@@ -146,11 +146,11 @@ export function createHostRules({
   const answers = readAnswers(resume, pause);
   /** Copies, since a handler may change the arguments it gets. */
   const sent = new Map<string, { name: string; args: Args }>();
-  /** Calls that asked for input. */
-  const asking = new Map<string, { name: string; args: Args }>();
+  /** Calls that asked for input, and what each of them asked. */
+  const asking = new Map<string, { name: string; args: Args; words: Args }>();
   if (pause?.type === 'tool_input')
-    for (const { tool_call_id, name, arguments: args } of pause.requests)
-      asking.set(tool_call_id, { name, args });
+    for (const { tool_call_id, name, arguments: args, request } of pause.requests)
+      asking.set(tool_call_id, { name, args, words: request });
 
   const same = (name: string, left: Args, right: Args): boolean => {
     const schema = schemas.get(name);
@@ -358,7 +358,12 @@ export function createHostRules({
     record: (results): void => {
       for (const { toolCallId, inputRequired } of results) {
         const call = sent.get(toolCallId);
-        if (call != null && inputRequired != null) asking.set(toolCallId, call);
+        if (call != null && inputRequired != null)
+          asking.set(toolCallId, {
+            ...call,
+            /** As it comes back from the worker, which gets it as JSON. */
+            words: JSON.parse(JSON.stringify(inputRequired.request)),
+          });
         else asking.delete(toolCallId);
         sent.delete(toolCallId);
       }
@@ -372,7 +377,8 @@ export function createHostRules({
         const asked = asking.get(request.tool_call_id);
         return (
           asked?.name === request.name &&
-          same(request.name, asked.args, request.arguments)
+          same(request.name, asked.args, request.arguments) &&
+          recordArgsEqual(asked.words, request.request)
         );
       });
     },

@@ -671,4 +671,41 @@ describe('answers of a person to the calls of a worker', () => {
     const invented = await play(async () => pause, { humanInTheLoop });
     expect(invented.failed?.message).toBe('SDK runtime execution failed');
   });
+
+  it.each([
+    ['now', undefined],
+    ['before the run went on', question],
+  ])(
+    'pauses only with the words of the tool, asked %s',
+    async (_name, earlier) => {
+      const ask = async (words: string) => {
+        const [request] = question.requests;
+        const payload = {
+          ...question,
+          requests: [{ ...request, request: { question: words } }],
+        };
+        const { failed } = await play(
+          async ({ send }) => {
+            if (!earlier) await send(reference);
+            return {
+              interrupt: { interruptId: 'i', threadId: 'thread', payload },
+            };
+          },
+          {
+            humanInTheLoop,
+            ...(earlier && { resume: {}, pause: earlier }),
+            answer: () => ({
+              status: 'error',
+              inputRequired: {
+                request: { question: 'Sure?', hint: undefined },
+              },
+            }),
+          }
+        );
+        return failed?.message;
+      };
+      expect(await ask('Sure?')).toBeUndefined();
+      expect(await ask('Your password?')).toBe('SDK runtime execution failed');
+    }
+  );
 });
