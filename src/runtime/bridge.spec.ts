@@ -5,10 +5,16 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { ChatGenerationChunk } from '@langchain/core/outputs';
 import { FakeChatModel as TestModel } from '@langchain/core/utils/testing';
 import type { AddressInfo } from 'node:net';
-import type { ToolExecuteBatchRequest } from '@/index';
+import type {
+  PermissionDeniedHookInput,
+  PreToolUseHookInput,
+  PreToolUseHookOutput,
+  ToolApprovalDecision,
+  ToolExecuteBatchRequest,
+} from '@/index';
 import type { RemoteSdkServerOptions } from './server';
-import type { RemoteSdkFactoryInput } from './types';
-import type { RunConfig, RunStep } from '@/index';
+import type { RemoteSdkFactoryInput, RemoteSdkPause } from './types';
+import type { IState, RunConfig, RunStep } from '@/index';
 import {
   Run,
   Providers,
@@ -22,6 +28,7 @@ import {
   createContentAggregator,
 } from '@/index';
 import { HumanMessage, AIMessageChunk } from '@/langchain/messages';
+import { isToolApprovalInterrupt } from '@/types/hitl';
 import { createRemoteSdkServer } from './server';
 import { createRemoteSdkRun } from './client';
 import { tool } from '@/langchain/tools';
@@ -1231,110 +1238,138 @@ describe('remote SDK runtime bridge', () => {
       }
     }
   );
-  it('pauses for a question of a host tool and sends the call again with the answer', async () => {
-    const runtime = await fixture(async (input) => {
-      const run = await Run.create({
-        ...input.config,
-        returnContent: true,
-        tokenCounter: () => 1,
-        graphConfig: {
-          type: 'standard',
-          compileOptions: input.compileOptions,
-          agents: [
-            {
-              agentId: input.identity.agentId,
-              provider: Providers.OPENAI,
-              tools: [],
-              toolDefinitions: input.hostTools?.toolDefinitions,
-              clientOptions: { streaming: true },
-            },
-          ],
-        },
+  it.each([
+    ['', false],
+    [' after an approval', true],
+  ])(
+    'pauses for a question of a host tool%s and sends the call again with the answer',
+    async (_name, reviewed) => {
+      const runtime = await fixture(async (input) => {
+        const run = await Run.create({
+          ...input.config,
+          returnContent: true,
+          tokenCounter: () => 1,
+          graphConfig: {
+            type: 'standard',
+            compileOptions: input.compileOptions,
+            agents: [
+              {
+                agentId: input.identity.agentId,
+                provider: Providers.OPENAI,
+                tools: [],
+                toolDefinitions: input.hostTools?.toolDefinitions,
+                clientOptions: { streaming: true },
+              },
+            ],
+          },
+        });
+        const model = new TestModel({});
+        model._streamResponseChunks = async function* (messages) {
+          const done = messages.some((message) => message.getType() === 'tool');
+          yield new ChatGenerationChunk({
+            text: done ? 'Created' : '',
+            message: new AIMessageChunk({
+              content: done ? 'Created' : '',
+              tool_call_chunks: done
+                ? []
+                : [{ id: 'call-1', name: 'create', args: '{}', index: 0 }],
+            }),
+          });
+        };
+        run.Graph!.overrideModel = model;
+        return run;
       });
-      const model = new TestModel({});
-      model._streamResponseChunks = async function* (messages) {
-        const done = messages.some((message) => message.getType() === 'tool');
-        yield new ChatGenerationChunk({
-          text: done ? 'Created' : '',
-          message: new AIMessageChunk({
-            content: done ? 'Created' : '',
-            tool_call_chunks: done
-              ? []
-              : [{ id: 'call-1', name: 'create', args: '{}', index: 0 }],
+      try {
+        const sent: ToolExecuteBatchRequest['toolCalls'] = [];
+        const config = hostConfig();
+        config.humanInTheLoop = { enabled: true };
+        config.graphConfig = {
+          type: 'standard',
+          llmConfig: { provider: Providers.OPENAI },
+          toolDefinitions: [{ name: 'create' }],
+          compileOptions: { checkpointer: new MemorySaver() },
+        };
+        config.customHandlers = {
+          [GraphEvents.ON_TOOL_EXECUTE]: {
+            handle: (_event, data): void => {
+              const { toolCalls, resolve } = data as ToolExecuteBatchRequest;
+              sent.push(...toolCalls);
+              resolve(
+                toolCalls.map(({ id, inputResponse }) =>
+                  inputResponse == null
+                    ? {
+                        toolCallId: id,
+                        status: 'error',
+                        content: '',
+                        errorMessage: 'Nobody can answer.',
+                        inputRequired: {
+                          request: { question: 'Which calendar?' },
+                          state: 'opaque-state',
+                        },
+                      }
+                    : { toolCallId: id, status: 'success', content: 'created' }
+                )
+              );
+            },
+          },
+        };
+        if (reviewed) {
+          config.hooks = new HookRegistry();
+          config.hooks.register('PreToolUse', {
+            hooks: [async () => ({ decision: 'ask' })],
+          });
+        }
+        const options = { config, identity, remote: runtime.remote };
+        let run = await createRemoteSdkRun(options);
+        await run.processStream(
+          { messages: [new HumanMessage('Create the event')] },
+          invocation()
+        );
+        if (reviewed) {
+          const pause = run.getInterrupt()?.payload;
+          if (!isToolApprovalInterrupt(pause))
+            throw new Error('Expected a review');
+          expect(sent).toHaveLength(0);
+          run = await createRemoteSdkRun({
+            ...options,
+            resumeState: { content: [], steps: [], pause },
+          });
+          await run.resume({ 'call-1': { type: 'approve' } }, invocation());
+        }
+        const payload = run.getInterrupt()?.payload;
+        if (!isToolInputInterrupt(payload))
+          throw new Error('Expected a question');
+        expect(payload.requests[0].request).toEqual({
+          question: 'Which calendar?',
+        });
+        expect(JSON.stringify(payload)).not.toContain('opaque-state');
+
+        const restored = await createRemoteSdkRun({
+          ...options,
+          ...(reviewed && {
+            resumeState: { content: [], steps: [], pause: payload },
           }),
         });
-      };
-      run.Graph!.overrideModel = model;
-      return run;
-    });
-    try {
-      const sent: ToolExecuteBatchRequest['toolCalls'] = [];
-      const config = hostConfig();
-      config.humanInTheLoop = { enabled: true };
-      config.graphConfig = {
-        type: 'standard',
-        llmConfig: { provider: Providers.OPENAI },
-        toolDefinitions: [{ name: 'create' }],
-        compileOptions: { checkpointer: new MemorySaver() },
-      };
-      config.customHandlers = {
-        [GraphEvents.ON_TOOL_EXECUTE]: {
-          handle: (_event, data): void => {
-            const { toolCalls, resolve } = data as ToolExecuteBatchRequest;
-            sent.push(...toolCalls);
-            resolve(
-              toolCalls.map(({ id, inputResponse }) =>
-                inputResponse == null
-                  ? {
-                      toolCallId: id,
-                      status: 'error',
-                      content: '',
-                      errorMessage: 'Nobody can answer.',
-                      inputRequired: {
-                        request: { question: 'Which calendar?' },
-                        state: 'opaque-state',
-                      },
-                    }
-                  : { toolCallId: id, status: 'success', content: 'created' }
-              )
-            );
+        await restored.resume(
+          {
+            type: 'tool_input',
+            id: payload.id,
+            answers: { 'call-1': { calendar: 'Team' } },
           },
-        },
-      };
-      const options = { config, identity, remote: runtime.remote };
-      const run = await createRemoteSdkRun(options);
-      await run.processStream(
-        { messages: [new HumanMessage('Create the event')] },
-        invocation()
-      );
-      const payload = run.getInterrupt()?.payload;
-      if (!isToolInputInterrupt(payload))
-        throw new Error('Expected a question');
-      expect(payload.requests[0].request).toEqual({
-        question: 'Which calendar?',
-      });
-      expect(JSON.stringify(payload)).not.toContain('opaque-state');
-
-      const restored = await createRemoteSdkRun(options);
-      await restored.resume(
-        {
-          type: 'tool_input',
-          id: payload.id,
-          answers: { 'call-1': { calendar: 'Team' } },
-        },
-        invocation()
-      );
-      expect(restored.getInterrupt()).toBeUndefined();
-      expect(sent).toHaveLength(2);
-      expect(sent[1].inputResponse).toEqual({
-        answer: { calendar: 'Team' },
-        state: 'opaque-state',
-        round: 1,
-      });
-    } finally {
-      await runtime.close();
+          invocation()
+        );
+        expect(restored.getInterrupt()).toBeUndefined();
+        expect(sent).toHaveLength(2);
+        expect(sent[1].inputResponse).toEqual({
+          answer: { calendar: 'Team' },
+          state: 'opaque-state',
+          round: 1,
+        });
+      } finally {
+        await runtime.close();
+      }
     }
-  });
+  );
   it('executes authorized host tools and delivers a fast result before the batch settles', async () => {
     const definitions = [
       {
@@ -1757,4 +1792,365 @@ it('rejects an old host transport before constructing the worker graph', async (
     socket.terminate();
     await runtime.close();
   }
+});
+
+describe('the hooks of the host, asked by a real worker', () => {
+  const calls = [
+    { id: 'call-1', name: 'create', args: { item: 'one' } },
+    { id: 'call-2', name: 'create', args: { item: 'two' } },
+  ];
+  const approve: ToolApprovalDecision = { type: 'approve' };
+  const reject: ToolApprovalDecision = { type: 'reject' };
+  const respond: ToolApprovalDecision = {
+    type: 'respond',
+    responseText: 'Not now',
+  };
+  const edit: ToolApprovalDecision = {
+    type: 'edit',
+    updatedInput: { item: 'edited' },
+  };
+  type Judge = (input: PreToolUseHookInput) => PreToolUseHookOutput;
+  interface Script {
+    /** The calls whose tool asks something. */
+    asking?: string[];
+    /** What the person says about a call. Without it a call is approved. */
+    decisions?: Record<string, ToolApprovalDecision>;
+    /** The second call is made after the first, so it can refer to its result. */
+    inTurns?: boolean;
+    /** The first hooks run only for the first call. */
+    once?: boolean;
+    /** What the person says about the calls in their order, sent without their ids. */
+    list?: ToolApprovalDecision[];
+    /** Judges what the first hooks have left. */
+    final?: Judge;
+  }
+
+  const reference = 'open {{tool0turn0}}';
+  const refer =
+    (decision?: 'ask'): Judge =>
+    ({ toolUseId }) =>
+      toolUseId === 'call-2'
+        ? { decision, updatedInput: { item: reference } }
+        : {};
+
+  function prepare(run: Run<IState>, inTurns = false): Run<IState> {
+    const model = new TestModel({});
+    model._generate = async (messages) => {
+      const done = messages.filter((m) => m.getType() === 'tool').length;
+      const next = inTurns
+        ? calls.slice(done, done + 1)
+        : calls.slice(done ? 2 : 0);
+      const message = new AIMessageChunk(
+        next.length ? { content: '', tool_calls: next } : { content: 'Done' }
+      );
+      return { generations: [{ text: '', message }] };
+    };
+    run.Graph!.overrideModel = model;
+    return run;
+  }
+
+  /** Plays a run to its end, approves what it asks and answers its questions. */
+  async function play(
+    remote: boolean,
+    judge: Judge,
+    { asking = [], decisions, inTurns, final, list, once }: Script
+  ) {
+    const seen: unknown[] = [];
+    const denied: unknown[] = [];
+    const ran: unknown[] = [];
+    const errors: string[] = [];
+    /** Everything a hook is told. A step has another random id in every run. */
+    const describeCaller = (
+      input: PreToolUseHookInput | PermissionDeniedHookInput
+    ) => ({ ...input, stepId: typeof input.stepId });
+    const hooks = new HookRegistry();
+    hooks.register('PreToolUse', {
+      once,
+      hooks: [
+        async (input) => {
+          seen.push(describeCaller(input));
+          return judge(input);
+        },
+      ],
+    });
+    if (final)
+      hooks.register('PreToolUse', {
+        final: true,
+        hooks: [
+          async (input) => {
+            seen.push(describeCaller(input));
+            return final(input);
+          },
+        ],
+      });
+    hooks.register('PermissionDenied', {
+      hooks: [
+        async (input) => {
+          denied.push(describeCaller(input));
+          return {};
+        },
+      ],
+    });
+    const toolDefinitions = [{ name: 'create' }];
+    const checkpointer = new MemorySaver();
+    const customHandlers = {
+      [GraphEvents.ON_TOOL_EXECUTE]: {
+        handle: (_event: string, data: unknown): void => {
+          const batch = data as ToolExecuteBatchRequest;
+          batch.resolve(
+            batch.toolCalls.map(({ id, args, inputResponse }) => {
+              if (asking.includes(id) && inputResponse == null)
+                return {
+                  toolCallId: id,
+                  status: 'error' as const,
+                  content: '',
+                  errorMessage: 'Nobody can answer.',
+                  inputRequired: {
+                    request: {
+                      question: 'Which?',
+                      hint: undefined,
+                      until: new Date(0),
+                    },
+                    state: id,
+                  },
+                };
+              ran.push([id, args]);
+              return {
+                toolCallId: id,
+                status: 'success' as const,
+                content: 'created',
+              };
+            })
+          );
+        },
+      },
+    };
+    const base = { ...hostConfig(), hooks, customHandlers };
+    const agents = (
+      compileOptions: RunConfig['graphConfig']['compileOptions']
+    ) => ({
+      type: 'standard' as const,
+      compileOptions,
+      agents: [
+        {
+          agentId: identity.agentId,
+          provider: Providers.OPENAI,
+          tools: [],
+          toolDefinitions,
+          clientOptions: { streaming: false },
+        },
+      ],
+    });
+    const runtime = await fixture(async (input) =>
+      prepare(
+        await Run.create({
+          ...input.config,
+          tokenCounter: () => 1,
+          toolOutputReferences: { enabled: true },
+          graphConfig: agents(input.compileOptions),
+        }),
+        inTurns
+      )
+    );
+    const config: RunConfig = {
+      ...base,
+      humanInTheLoop: { enabled: true },
+      graphConfig: agents({ checkpointer }),
+    };
+    /** A host keeps the pause as JSON until the person has answered. */
+    const start = async (asked?: RemoteSdkPause) => {
+      const pause: RemoteSdkPause | undefined =
+        asked && JSON.parse(JSON.stringify(asked));
+      return startFrom(pause);
+    };
+    const startFrom = async (pause?: RemoteSdkPause) =>
+      remote
+        ? createRemoteSdkRun({
+            config,
+            identity,
+            remote: {
+              ...runtime.remote,
+              onError: (error) => errors.push(String(error)),
+            },
+            ...(pause && { resumeState: { content: [], steps: [], pause } }),
+          })
+        : prepare(
+            await Run.create({
+              ...config,
+              toolOutputReferences: { enabled: true },
+            }),
+            inTurns
+          );
+    try {
+      let run = await start();
+      await run.processStream(
+        { messages: [new HumanMessage('Create them')] },
+        invocation()
+      );
+      const pauses: string[] = [];
+      for (;;) {
+        const payload = run.getInterrupt()?.payload;
+        if (payload == null) break;
+        pauses.push(payload.type);
+        if (pauses.length > 4) throw new Error('Too many pauses');
+        if (isToolApprovalInterrupt(payload) && list) {
+          run = await start();
+          await run.resume(list, invocation());
+        } else if (isToolApprovalInterrupt(payload)) {
+          run = await start(payload);
+          await run.resume(
+            Object.fromEntries(
+              payload.action_requests.map(({ tool_call_id }) => [
+                tool_call_id,
+                decisions?.[tool_call_id] ?? approve,
+              ])
+            ),
+            invocation()
+          );
+        } else if (isToolInputInterrupt(payload)) {
+          run = await start(payload);
+          await run.resume(
+            {
+              type: 'tool_input',
+              id: payload.id,
+              answers: Object.fromEntries(
+                payload.requests.map(({ tool_call_id }) => [
+                  tool_call_id,
+                  { answer: 'this' },
+                ])
+              ),
+            },
+            invocation()
+          );
+        } else throw new Error('Unexpected pause');
+      }
+      return { seen, denied, ran, errors, pauses };
+    } finally {
+      await runtime.close();
+    }
+  }
+
+  it.each<[string, Judge, Script]>([
+    ['allowed', () => ({}), {}],
+    [
+      'rewritten',
+      ({ toolInput }) => ({ updatedInput: { item: `new ${toolInput.item}` } }),
+      {},
+    ],
+    [
+      'rewritten and judged by the last hooks',
+      ({ toolInput }) => ({ updatedInput: { item: `new ${toolInput.item}` } }),
+      {
+        final: ({ toolInput }) =>
+          toolInput.item === 'new two' ? { decision: 'deny' } : {},
+      },
+    ],
+    [
+      'refused',
+      ({ toolUseId }) => (toolUseId === 'call-1' ? { decision: 'deny' } : {}),
+      {},
+    ],
+    [
+      'refused by a hook that runs once',
+      () => ({ decision: 'deny' }),
+      { once: true },
+    ],
+    [
+      'rewritten by a hook that runs once',
+      ({ toolInput }) => ({ updatedInput: { item: `new ${toolInput.item}` } }),
+      { once: true },
+    ],
+    ['approved', () => ({ decision: 'ask' }), {}],
+    [
+      'approved or rejected',
+      () => ({ decision: 'ask' }),
+      { decisions: { 'call-1': reject } },
+    ],
+    [
+      'rewritten and then approved',
+      ({ toolInput }) => ({
+        decision: 'ask',
+        updatedInput: { item: `new ${toolInput.item}` },
+      }),
+      {},
+    ],
+    [
+      'approved for the last hooks',
+      () => ({}),
+      { final: () => ({ decision: 'ask' }) },
+    ],
+    [
+      'approved beside one that needs none',
+      ({ toolUseId }) => (toolUseId === 'call-1' ? { decision: 'ask' } : {}),
+      {},
+    ],
+    [
+      'approved, and one of them asks',
+      () => ({ decision: 'ask' }),
+      { asking: ['call-2'] },
+    ],
+    ['asking', () => ({}), { asking: ['call-1', 'call-2'] }],
+    [
+      'rewritten with an empty field and then approved',
+      ({ toolInput }) => ({
+        decision: 'ask',
+        updatedInput: { ...toolInput, note: undefined },
+      }),
+      {},
+    ],
+    ['rewritten with an earlier result', refer(), { inTurns: true }],
+    [
+      'rewritten with an earlier result and judged by the last hooks',
+      refer(),
+      {
+        inTurns: true,
+        final: ({ toolInput }) =>
+          toolInput.item === 'open created' ? { decision: 'deny' } : {},
+      },
+    ],
+    [
+      'rewritten with an earlier result and then approved',
+      refer('ask'),
+      { inTurns: true },
+    ],
+    [
+      'edited with an earlier result',
+      ({ toolUseId }) => (toolUseId === 'call-2' ? { decision: 'ask' } : {}),
+      {
+        inTurns: true,
+        decisions: {
+          'call-2': { type: 'edit', updatedInput: { item: reference } },
+        },
+      },
+    ],
+    [
+      'edited with an earlier result, in a list',
+      ({ toolUseId }) => (toolUseId === 'call-2' ? { decision: 'ask' } : {}),
+      {
+        inTurns: true,
+        list: [{ type: 'edit', updatedInput: { item: reference } }],
+      },
+    ],
+    ...[
+      [reject, approve],
+      [approve, reject],
+      [respond, approve],
+      [approve, edit],
+      [edit, approve],
+      [edit, reject],
+    ].map((list): [string, Judge, Script] => [
+      `answered with a list, ${list.map(({ type }) => type).join(' and ')}`,
+      () => ({ decision: 'ask' }),
+      { list },
+    ]),
+  ])(
+    'are asked as in a run of its own: calls that are %s',
+    async (_name, judge, script) => {
+      const local = await play(false, judge, script);
+      const remote = await play(true, judge, script);
+      expect(local.seen.length).toBeGreaterThan(script.once ? 0 : 1);
+      expect(local.ran.length).toBeGreaterThan(0);
+      expect(remote).toEqual(local);
+    }
+  );
 });

@@ -1,7 +1,75 @@
+import type { AggregatedHookResult, PreToolUseHookInput } from '@/hooks';
 import type * as t from '@/types';
 import { executeHooks } from '@/hooks';
 
 type Gate = { input: Record<string, unknown>; denyReason?: string };
+
+function passContexts(
+  { onAdditionalContexts }: t.ProgrammaticHookContext,
+  { additionalContexts }: AggregatedHookResult
+): void {
+  if (additionalContexts.length > 0) onAdditionalContexts?.(additionalContexts);
+}
+
+/** Who a call made by code belongs to, as its hooks see it. */
+function describeCaller(
+  hookContext: t.ProgrammaticHookContext
+): Pick<
+  PreToolUseHookInput,
+  'runId' | 'threadId' | 'agentId' | 'executionContext' | 'executingAgentId'
+> {
+  return {
+    runId: hookContext.runId,
+    threadId: hookContext.threadId,
+    agentId: hookContext.agentId,
+    executionContext: hookContext.executionContext,
+    executingAgentId: hookContext.executingAgentId,
+  };
+}
+
+/**
+ * Runs the hooks that follow a call made by code: `PostToolUse` for a result, which
+ * they may replace, or `PostToolUseFailure` for an error. As for a call of the model,
+ * a hook that fails changes nothing.
+ */
+export async function applyPostToolUseHooks(
+  hookContext: t.ProgrammaticHookContext,
+  call: { id: string; name: string; input: Record<string, unknown> },
+  result: t.PTCToolResult
+): Promise<t.PTCToolResult> {
+  const { registry, runId } = hookContext;
+  const event = result.is_error ? 'PostToolUseFailure' : 'PostToolUse';
+  if (registry?.hasHookFor(event, runId) !== true) return result;
+  const input = {
+    ...describeCaller(hookContext),
+    toolName: call.name,
+    toolInput: call.input,
+    toolUseId: call.id,
+    stepId: '',
+    turn: 0,
+  };
+  const answer = await executeHooks({
+    registry,
+    input: result.is_error
+      ? {
+        ...input,
+        hook_event_name: 'PostToolUseFailure',
+        error: result.error_message ?? 'Unknown error',
+      }
+      : {
+        ...input,
+        hook_event_name: 'PostToolUse',
+        toolOutput: result.result,
+      },
+    sessionId: runId,
+    matchQuery: call.name,
+  }).catch(() => undefined);
+  if (answer == null) return result;
+  passContexts(hookContext, answer);
+  return result.is_error || answer.updatedOutput == null
+    ? result
+    : { ...result, result: answer.updatedOutput };
+}
 
 /**
  * Run the host's `PreToolUse` hook chain for an inner tool call.
@@ -23,6 +91,22 @@ export async function applyPreToolUseHooksForBridge(
 ): Promise<Gate> {
   const gate = await evaluate(hookContext, toolName, toolUseId, toolInput);
   if (gate.denyReason != null) {
+    const { registry, runId } = hookContext;
+    if (registry?.hasHookFor('PermissionDenied', runId) === true) {
+      void executeHooks({
+        registry,
+        input: {
+          ...describeCaller(hookContext),
+          hook_event_name: 'PermissionDenied',
+          toolName,
+          toolInput: gate.input,
+          toolUseId,
+          reason: gate.denyReason,
+        },
+        sessionId: runId,
+        matchQuery: toolName,
+      }).catch(() => undefined);
+    }
     try {
       await hookContext.onDenied?.({
         id: toolUseId,
@@ -49,12 +133,8 @@ async function evaluate(
   const result = await executeHooks({
     registry: hookContext.registry,
     input: {
+      ...describeCaller(hookContext),
       hook_event_name: 'PreToolUse',
-      runId: hookContext.runId,
-      threadId: hookContext.threadId,
-      agentId: hookContext.agentId,
-      executionContext: hookContext.executionContext,
-      executingAgentId: hookContext.executingAgentId,
       toolName,
       toolInput,
       toolUseId,
@@ -88,6 +168,7 @@ async function evaluate(
   if (result == null) {
     return { input: toolInput };
   }
+  passContexts(hookContext, result);
   const nextInput =
     result.updatedInput != null
       ? (result.updatedInput as Record<string, unknown>)

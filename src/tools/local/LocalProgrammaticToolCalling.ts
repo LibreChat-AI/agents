@@ -30,7 +30,10 @@ import {
   getLocalSessionId,
   shellQuote,
 } from './LocalExecutionEngine';
-import { applyPreToolUseHooksForBridge } from '@/tools/ProgrammaticToolApproval';
+import {
+  applyPostToolUseHooks,
+  applyPreToolUseHooksForBridge,
+} from '@/tools/ProgrammaticToolApproval';
 
 export { applyPreToolUseHooksForBridge } from '@/tools/ProgrammaticToolApproval';
 import { Constants } from '@/common';
@@ -265,7 +268,7 @@ async function createToolBridge(
           effectiveInput = gate.input;
         }
 
-        const [result] = await executeTools(
+        const [outcome] = await executeTools(
           [
             {
               id: callId,
@@ -275,6 +278,14 @@ async function createToolBridge(
           ],
           toolMap
         );
+        const result =
+          hookContext == null || !toolMap.has(body.name)
+            ? outcome
+            : await applyPostToolUseHooks(
+              hookContext,
+              { id: callId, name: body.name, input: effectiveInput },
+              outcome
+            );
 
         if (isTextMode) {
           if (result.is_error === true) {

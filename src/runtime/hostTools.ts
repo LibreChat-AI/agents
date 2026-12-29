@@ -10,6 +10,7 @@ import type {
   ToolExecuteResult,
 } from '@/index';
 import type { SdkAgentIdentity } from './identity';
+import type { HostRules } from './rules';
 import type { SdkRpc } from './peer';
 import { GraphEvents } from '@/index';
 
@@ -33,6 +34,8 @@ export function createHostToolService(options: {
   metadata?: Record<string, unknown>;
   peer: { call: SdkRpc };
   signal: AbortSignal;
+  /** The host's rules, which every call has to pass before it runs. */
+  rules?: Pick<HostRules, 'check' | 'record'>;
 }): (
   data: unknown,
   invocationSignal?: AbortSignal
@@ -98,6 +101,22 @@ export function createHostToolService(options: {
       ids.add(call.id);
     }
     signal.throwIfAborted();
+    const refusals =
+      (await options.rules?.check(request.calls.map(({ call }) => call))) ??
+      new Map<string, string>();
+    signal.throwIfAborted();
+    const refused = [...refusals].map(
+      ([toolCallId, reason]): ToolExecuteResult => ({
+        toolCallId,
+        status: 'error',
+        content: '',
+        errorMessage: `Blocked: ${reason}`,
+      })
+    );
+    const allowed = request.calls
+      .map(({ call }) => call)
+      .filter(({ id }) => !refusals.has(id));
+    if (allowed.length === 0) return refused;
     const notifications: Promise<unknown>[] = [];
     let active = true;
     let resolve!: (results: ToolExecuteResult[]) => void;
@@ -115,7 +134,7 @@ export function createHostToolService(options: {
       await options.handler.handle(
         GraphEvents.ON_TOOL_EXECUTE,
         {
-          toolCalls: request.calls.map((c) => c.call),
+          toolCalls: allowed,
           userId: options.identity.userId,
           agentId: options.identity.agentId,
           configurable: options.configurable,
@@ -128,7 +147,10 @@ export function createHostToolService(options: {
             ? {
               onResult: (value: ToolExecuteResult): void => {
                 if (!active || signal.aborted) return;
-                if (!ids.has(value.toolCallId))
+                if (
+                  !ids.has(value.toolCallId) ||
+                    refusals.has(value.toolCallId)
+                )
                   throw new Error('Invalid incremental tool receipt');
                 const notice = options.peer.call('tool.result', {
                   id: envelope.id,
@@ -150,11 +172,12 @@ export function createHostToolService(options: {
       active = false;
       await Promise.all(notifications);
       signal.throwIfAborted();
-      return results;
+      options.rules?.record(results);
+      return [...results, ...refused];
     } finally {
       active = false;
       signal.removeEventListener('abort', abort);
-      for (const { call } of request.calls) {
+      for (const call of allowed) {
         notifications.push(
           options.peer.call('tool.session', {
             id: envelope.id,

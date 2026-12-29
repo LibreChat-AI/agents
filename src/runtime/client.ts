@@ -13,6 +13,7 @@ import type {
   RunStep,
   RunStepClosedEvent,
   HookEvent,
+  HookInput,
   HookPhase,
 } from '@/index';
 import type {
@@ -31,7 +32,6 @@ import {
   Run,
   ToolResultProtectionError,
   ProviderTextProtectionError,
-  executeHooks,
   GraphEvents,
   HOOK_EVENTS,
   createContentAggregator,
@@ -44,6 +44,7 @@ import { remoteSdkLimits, isRemoteSdkSecret } from './types';
 import { createHostToolService } from './hostTools';
 import { createSnapshotReceiver } from './snapshot';
 import { createHostPolicyChannel } from './policy';
+import { createHostRules } from './rules';
 import { createHostModelChannel } from './model';
 import { createHostFileChannel } from './files';
 import { createSdkPeer } from './peer';
@@ -302,6 +303,16 @@ export async function createRemoteSdkRun({
       ordinary: listHooks('ordinary'),
       final: listHooks('final'),
     };
+    const rules = createHostRules({
+      hooks: config.hooks,
+      tools: descriptors,
+      identity,
+      threadId,
+      resume: operation === 'resume' ? resume : undefined,
+      pause: resumeState?.pause,
+      signal: execution.signal,
+      onRefusal: remote.onError,
+    });
     let hostFileChannel: ReturnType<typeof createHostFileChannel> | undefined;
     let hostModelChannel: ReturnType<typeof createHostModelChannel> | undefined;
     const result = new Promise<RemoteSdkSnapshot>((resolve, reject) => {
@@ -363,7 +374,12 @@ export async function createRemoteSdkRun({
           } else if (frame.type === 'done') {
             if (hostInvocations.size)
               throw new Error('Host tool execution has not drained');
-            finish(terminal.finish(frame.data));
+            const value = terminal.finish(frame.data);
+            if (!rules.confirm(value.interrupt?.payload))
+              throw new Error(
+                'Worker paused for a question no host tool asked'
+              );
+            finish(value);
           } else if (frame.type === 'error') finish();
           else throw new Error('Unexpected SDK runtime frame');
         },
@@ -422,6 +438,7 @@ export async function createRemoteSdkRun({
                 thread_id: threadId,
               },
               peer,
+              rules,
               signal: execution.signal,
             });
             const invocation = hostToolInvoke(data, signal);
@@ -436,7 +453,7 @@ export async function createRemoteSdkRun({
             if (config.hooks == null)
               throw new Error('Host hooks are unavailable');
             const args = data as {
-              input: Parameters<typeof executeHooks>[0]['input'] | undefined;
+              input?: HookInput;
               matchQuery?: string;
               phase?: HookPhase;
             };
@@ -447,15 +464,14 @@ export async function createRemoteSdkRun({
               event != null && advertisedHooks.final.includes(event);
             if (args.input == null || (!ordinary && !final))
               throw new Error('Host hook is not enabled');
-            return executeHooks({
-              registry: config.hooks,
-              input: { ...args.input, runId: identity.runId, threadId },
-              matchQuery: args.matchQuery,
-              sessionId: identity.runId,
-              /** A hook added since the start may belong to a phase nobody asks for. */
-              phase: ordinary && final ? args.phase : undefined,
-              signal: execution.signal,
-            });
+            return rules.answer(
+              { ...args.input, runId: identity.runId, threadId },
+              {
+                matchQuery: args.matchQuery,
+                /** A hook added since the start may belong to a phase nobody asks for. */
+                phase: ordinary && final ? args.phase : undefined,
+              }
+            );
           }
           if (
             !saver ||

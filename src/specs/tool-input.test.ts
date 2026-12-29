@@ -5,7 +5,7 @@ import { ChatGenerationChunk } from '@langchain/core/outputs';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
 import { AIMessageChunk, HumanMessage } from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
-import type { PreToolUseHookOutput } from '@/hooks';
+import type { PermissionDeniedHookInput, PreToolUseHookOutput } from '@/hooks';
 import type * as t from '@/types';
 import { Constants, GraphEvents, Providers } from '@/common';
 import { isToolInputInterrupt } from '@/types/hitl';
@@ -104,6 +104,7 @@ function createHost({
   const sent: t.ToolCallRequest[] = [];
   const completed: string[] = [];
   const batches: string[][] = [];
+  const refused: PermissionDeniedHookInput[] = [];
   const local = jest.fn(async () => 'local ok');
   const seen: BaseMessage[][] = [];
   const agent = (
@@ -143,6 +144,14 @@ function createHost({
         ],
       });
     }
+    hooks.register('PermissionDenied', {
+      hooks: [
+        async (input): Promise<object> => {
+          refused.push(input);
+          return {};
+        },
+      ],
+    });
     hooks.register('PostToolBatch', {
       hooks: [
         async ({ entries }): Promise<object> => {
@@ -234,7 +243,17 @@ function createHost({
           : []
       )
     );
-  return { batches, completed, local, read, resume, sent, seen, start };
+  return {
+    batches,
+    completed,
+    local,
+    read,
+    refused,
+    resume,
+    sent,
+    seen,
+    start,
+  };
 }
 
 function paused(run: Run<t.IState>): t.ToolInputInterruptPayload {
@@ -564,6 +583,20 @@ describe('a tool that asks for input under approval rules', () => {
 
     expect(host.sent).toHaveLength(1);
     expect(host.read().create).toContain('Blocked');
+    expect(host.refused).toEqual([
+      expect.objectContaining({
+        toolName: 'create',
+        inputState: 'opaque-state',
+      }),
+    ]);
+  });
+
+  it('has no state to hand back for a call that never asked', async () => {
+    const host = createHost({ script, answer: once });
+    await host.start(() => ({ decision: 'deny' }));
+
+    expect(host.refused).toHaveLength(1);
+    expect(host.refused[0]).not.toHaveProperty('inputState');
   });
 });
 

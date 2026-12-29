@@ -198,6 +198,11 @@ export interface PermissionDeniedHookInput extends BaseHookInput {
   toolInput: Record<string, unknown>;
   toolUseId: string;
   reason: string;
+  /**
+   * The `state` of the question this call waited for, when it is refused after the
+   * answer. Nothing sends that state again, so a host can end what it kept open.
+   */
+  inputState?: string;
 }
 
 export interface SubagentStartHookInput extends BaseHookInput {

@@ -7,6 +7,7 @@ export type {
   RemoteSdkFactoryInput,
   RemoteSdkHostServices,
   RemoteSdkOptions,
+  RemoteSdkPause,
   RemoteSdkResumeState,
   RemoteSdkLimits,
   RemoteSdkModelProfile,

@@ -1354,6 +1354,11 @@ export type ProgrammaticHookContext = {
   executionContext?: SubagentExecutionContext;
   executingAgentId?: string;
   /**
+   * Receives the `additionalContext` of hooks that ran for a call made by code. The program
+   * has no place for it, so whoever runs the program hands it to the model.
+   */
+  onAdditionalContexts?: (contexts: string[]) => void;
+  /**
    * Told of each inner call that is refused before its tool runs. The program gets the reason as an
    * error; without this, a host that shows the program's calls never hears of the refused ones.
    * The program gets its error once this has ended. A throw or a rejection is ignored.
