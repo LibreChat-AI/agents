@@ -7,6 +7,7 @@ import {
   formatErrorForLog,
 } from './utils';
 import { createKeenableAPI } from './keenable-search';
+import { createSerpApiAPI } from './serpapi-search';
 import { createTavilyAPI } from './tavily-search';
 import { createSearchMetrics } from './metrics';
 import { getDefaultRanking } from './rerankers';
@@ -558,6 +559,9 @@ export const createSearchAPI = (
     crwApiKey,
     crwApiUrl,
     crwSearchOptions,
+    serpapiApiKey,
+    serpapiApiUrl,
+    serpapiSearchOptions,
     httpAgent,
     httpsAgent,
   } = config;
@@ -590,9 +594,15 @@ export const createSearchAPI = (
       httpAgent: httpAgent ?? crwSearchOptions?.httpAgent,
       httpsAgent: httpsAgent ?? crwSearchOptions?.httpsAgent,
     });
+  } else if (searchProvider.toLowerCase() === 'serpapi') {
+    return createSerpApiAPI(serpapiApiKey, serpapiApiUrl, {
+      ...serpapiSearchOptions,
+      httpAgent: httpAgent ?? serpapiSearchOptions?.httpAgent,
+      httpsAgent: httpsAgent ?? serpapiSearchOptions?.httpsAgent,
+    });
   } else {
     throw new Error(
-      `Invalid search provider: ${searchProvider}. Must be 'serper', 'searxng', 'tavily', 'keenable', or 'crw'`
+      `Invalid search provider: ${searchProvider}. Must be 'serper', 'searxng', 'tavily', 'keenable', 'crw', or 'serpapi'`
     );
   }
 };

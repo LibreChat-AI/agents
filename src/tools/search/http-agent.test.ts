@@ -1,7 +1,9 @@
 import axios from 'axios';
 import { Agent as HttpAgent } from 'http';
 import { Agent as HttpsAgent } from 'https';
+import { createSerpApiScraper } from './serpapi-scraper';
 import { createFirecrawlScraper } from './firecrawl';
+import { createSerpApiAPI } from './serpapi-search';
 import { createReranker } from './rerankers';
 import { createCrwAPI } from './crw-search';
 import { createSearchAPI } from './search';
@@ -80,6 +82,37 @@ describe('injected http(s) agent', () => {
       expect.anything(),
       expect.objectContaining({ httpAgent, httpsAgent })
     );
+  });
+
+  it('passes both agents to SerpApi search and Extract requests', async () => {
+    mockedAxios.get
+      .mockResolvedValueOnce({ data: { organic_results: [] } })
+      .mockResolvedValueOnce({ data: { markdown: '# Example' } });
+
+    const api = createSerpApiAPI('test-key', undefined, {
+      engine: 'google_light',
+      httpAgent,
+      httpsAgent,
+    });
+    const scraper = createSerpApiScraper({
+      apiKey: 'test-key',
+      httpAgent,
+      httpsAgent,
+    });
+    await api.getSources({ query: 'query' });
+    await scraper.scrapeUrl('https://example.com');
+
+    for (const [index, engine] of ['google_light', 'extract'].entries()) {
+      expect(mockedAxios.get).toHaveBeenNthCalledWith(
+        index + 1,
+        expect.any(String),
+        expect.objectContaining({
+          httpAgent,
+          httpsAgent,
+          params: expect.objectContaining({ engine }),
+        })
+      );
+    }
   });
 
   it('threads agents from the tool config into the serper search request', async () => {

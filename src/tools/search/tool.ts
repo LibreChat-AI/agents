@@ -18,6 +18,7 @@ import {
 } from './format';
 import { createSearchAPI, createSourceProcessor } from './search';
 import { createKeenableScraper } from './keenable-scraper';
+import { createSerpApiScraper } from './serpapi-scraper';
 import { createSerperScraper } from './serper-scraper';
 import { createTavilyScraper } from './tavily-scraper';
 import { createFirecrawlScraper } from './firecrawl';
@@ -462,14 +463,6 @@ function createTool({
   );
 }
 
-/**
- * Creates a search tool with configurable search and scraper providers.
- *
- * Search providers: Serper (Google results), SearXNG (self-hosted meta-search), Tavily (AI-optimized), fastCRW (Firecrawl-compatible, self-host or cloud).
- * Scraper providers: Firecrawl (default, full-featured), Serper (lightweight), Tavily (batch extraction), fastCRW (Firecrawl-compatible, self-host or cloud).
- *
- * The country schema field is exposed to the LLM for providers that support localized results.
- */
 /** Input params type for search tool */
 interface SearchToolParams {
   query: string;
@@ -480,6 +473,15 @@ interface SearchToolParams {
   news?: boolean;
 }
 
+/**
+ * Creates a search tool with configurable search and scraper providers.
+ *
+ * Search providers: Serper, SearXNG, Tavily, Keenable, fastCRW, and SerpApi.
+ * Scraper providers: Firecrawl (default), Serper, Tavily, Keenable, fastCRW,
+ * and SerpApi.
+ *
+ * The country schema field is exposed to the LLM for providers that support localized results.
+ */
 export const createSearchTool = (
   config: t.SearchToolConfig = {}
 ): DynamicStructuredTool => {
@@ -520,6 +522,10 @@ export const createSearchTool = (
     crwApiUrl,
     crwSearchOptions,
     crwScraperOptions,
+    serpapiApiKey,
+    serpapiApiUrl,
+    serpapiSearchOptions,
+    serpapiScraperOptions,
     scraperTimeout,
     jinaApiKey,
     jinaApiUrl,
@@ -552,7 +558,11 @@ export const createSearchTool = (
     news: newsSchema,
   };
 
-  if (searchProvider === 'serper' || searchProvider === 'tavily') {
+  if (
+    searchProvider === 'serper' ||
+    searchProvider === 'tavily' ||
+    searchProvider === 'serpapi'
+  ) {
     schemaProperties.country = countrySchema;
   }
 
@@ -577,6 +587,9 @@ export const createSearchTool = (
     crwApiKey,
     crwApiUrl,
     crwSearchOptions,
+    serpapiApiKey,
+    serpapiApiUrl,
+    serpapiSearchOptions,
     httpAgent,
     httpsAgent,
   });
@@ -627,6 +640,19 @@ export const createSearchTool = (
         keenableSearchOptions?.attributionTitle,
       httpAgent: httpAgent ?? keenableScraperOptions?.httpAgent,
       httpsAgent: httpsAgent ?? keenableScraperOptions?.httpsAgent,
+      logger,
+    });
+  } else if (scraperProvider === 'serpapi') {
+    scraperInstance = createSerpApiScraper({
+      ...serpapiScraperOptions,
+      apiKey:
+        serpapiScraperOptions?.apiKey ??
+        serpapiApiKey ??
+        process.env.SERPAPI_API_KEY,
+      apiUrl: serpapiScraperOptions?.apiUrl ?? serpapiApiUrl,
+      timeout: scraperTimeout ?? serpapiScraperOptions?.timeout,
+      httpAgent: httpAgent ?? serpapiScraperOptions?.httpAgent,
+      httpsAgent: httpsAgent ?? serpapiScraperOptions?.httpsAgent,
       logger,
     });
   } else {
