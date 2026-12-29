@@ -2,6 +2,8 @@ import type { AggregatedHookResult, PreToolUseHookInput } from '@/hooks';
 import type * as t from '@/types';
 import { executeHooks } from '@/hooks';
 
+type Gate = { input: Record<string, unknown>; denyReason?: string };
+
 function passContexts(
   { onAdditionalContexts }: t.ProgrammaticHookContext,
   { additionalContexts }: AggregatedHookResult
@@ -86,36 +88,45 @@ export async function applyPreToolUseHooksForBridge(
   toolName: string,
   toolUseId: string,
   toolInput: Record<string, unknown>
-): Promise<{ input: Record<string, unknown>; denyReason?: string }> {
-  const gate = await judgeCall(hookContext, toolName, toolUseId, toolInput);
-  const { registry, runId } = hookContext;
-  if (
-    gate.denyReason != null &&
-    registry?.hasHookFor('PermissionDenied', runId) === true
-  ) {
-    void executeHooks({
-      registry,
-      input: {
-        ...describeCaller(hookContext),
-        hook_event_name: 'PermissionDenied',
-        toolName,
-        toolInput: gate.input,
-        toolUseId,
+): Promise<Gate> {
+  const gate = await evaluate(hookContext, toolName, toolUseId, toolInput);
+  if (gate.denyReason != null) {
+    const { registry, runId } = hookContext;
+    if (registry?.hasHookFor('PermissionDenied', runId) === true) {
+      void executeHooks({
+        registry,
+        input: {
+          ...describeCaller(hookContext),
+          hook_event_name: 'PermissionDenied',
+          toolName,
+          toolInput: gate.input,
+          toolUseId,
+          reason: gate.denyReason,
+        },
+        sessionId: runId,
+        matchQuery: toolName,
+      }).catch(() => undefined);
+    }
+    try {
+      await hookContext.onDenied?.({
+        id: toolUseId,
+        name: toolName,
+        input: gate.input,
         reason: gate.denyReason,
-      },
-      sessionId: runId,
-      matchQuery: toolName,
-    }).catch(() => undefined);
+      });
+    } catch {
+      /* The host only listens here: the call stays refused and the program goes on. */
+    }
   }
   return gate;
 }
 
-async function judgeCall(
+async function evaluate(
   hookContext: t.ProgrammaticHookContext,
   toolName: string,
   toolUseId: string,
   toolInput: Record<string, unknown>
-): Promise<{ input: Record<string, unknown>; denyReason?: string }> {
+): Promise<Gate> {
   if (hookContext.registry == null) {
     return { input: toolInput };
   }

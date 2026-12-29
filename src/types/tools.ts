@@ -1358,6 +1358,20 @@ export type ProgrammaticHookContext = {
    * has no place for it, so whoever runs the program hands it to the model.
    */
   onAdditionalContexts?: (contexts: string[]) => void;
+  /**
+   * Told of each inner call that is refused before its tool runs. The program gets the reason as an
+   * error; without this, a host that shows the program's calls never hears of the refused ones.
+   * The program gets its error once this has ended. A throw or a rejection is ignored.
+   */
+  onDenied?: (call: DeniedProgrammaticCall) => void | Promise<void>;
+};
+
+/** An inner call of a program that was refused before its tool ran. */
+export type DeniedProgrammaticCall = {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+  reason: string;
 };
 
 /** Search mode: code_interpreter uses external sandbox, local uses safe substring matching */
