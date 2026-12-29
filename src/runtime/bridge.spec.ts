@@ -9,6 +9,7 @@ import type {
   PermissionDeniedHookInput,
   PreToolUseHookInput,
   PreToolUseHookOutput,
+  ToolApprovalDecision,
   ToolExecuteBatchRequest,
 } from '@/index';
 import type { RemoteSdkServerOptions } from './server';
@@ -1798,12 +1799,26 @@ describe('the hooks of the host, asked by a real worker', () => {
     { id: 'call-1', name: 'create', args: { item: 'one' } },
     { id: 'call-2', name: 'create', args: { item: 'two' } },
   ];
+  const approve: ToolApprovalDecision = { type: 'approve' };
+  const reject: ToolApprovalDecision = { type: 'reject' };
+  const respond: ToolApprovalDecision = {
+    type: 'respond',
+    responseText: 'Not now',
+  };
+  const edit: ToolApprovalDecision = {
+    type: 'edit',
+    updatedInput: { item: 'edited' },
+  };
   type Judge = (input: PreToolUseHookInput) => PreToolUseHookOutput;
   interface Script {
     /** The calls whose tool asks something. */
     asking?: string[];
     /** The call that the person rejects. */
     rejected?: string;
+    /** The first hooks run only for the first call. */
+    once?: boolean;
+    /** What the person says about the calls in their order, sent without their ids. */
+    list?: ToolApprovalDecision[];
     /** Judges what the first hooks have left. */
     final?: Judge;
   }
@@ -1825,25 +1840,19 @@ describe('the hooks of the host, asked by a real worker', () => {
   async function play(
     remote: boolean,
     judge: Judge,
-    { asking = [], rejected, final }: Script
+    { asking = [], rejected, final, list, once }: Script
   ) {
     const seen: unknown[] = [];
     const denied: unknown[] = [];
     const ran: unknown[] = [];
     const errors: string[] = [];
-    const describeCaller = ({
-      agentId,
-      executingAgentId,
-      toolUseId,
-      toolInput,
-    }: PreToolUseHookInput | PermissionDeniedHookInput) => ({
-      agentId,
-      executingAgentId,
-      toolUseId,
-      toolInput,
-    });
+    /** Everything a hook is told. A step has another random id in every run. */
+    const describeCaller = (
+      input: PreToolUseHookInput | PermissionDeniedHookInput
+    ) => ({ ...input, stepId: typeof input.stepId });
     const hooks = new HookRegistry();
     hooks.register('PreToolUse', {
+      once,
       hooks: [
         async (input) => {
           seen.push(describeCaller(input));
@@ -1950,7 +1959,10 @@ describe('the hooks of the host, asked by a real worker', () => {
         if (payload == null) break;
         pauses.push(payload.type);
         if (pauses.length > 4) throw new Error('Too many pauses');
-        if (isToolApprovalInterrupt(payload)) {
+        if (isToolApprovalInterrupt(payload) && list) {
+          run = await start();
+          await run.resume(list, invocation());
+        } else if (isToolApprovalInterrupt(payload)) {
           run = await start(payload);
           await run.resume(
             Object.fromEntries(
@@ -2004,6 +2016,16 @@ describe('the hooks of the host, asked by a real worker', () => {
       ({ toolUseId }) => (toolUseId === 'call-1' ? { decision: 'deny' } : {}),
       {},
     ],
+    [
+      'refused by a hook that runs once',
+      () => ({ decision: 'deny' }),
+      { once: true },
+    ],
+    [
+      'rewritten by a hook that runs once',
+      ({ toolInput }) => ({ updatedInput: { item: `new ${toolInput.item}` } }),
+      { once: true },
+    ],
     ['approved', () => ({ decision: 'ask' }), {}],
     [
       'approved or rejected',
@@ -2034,12 +2056,24 @@ describe('the hooks of the host, asked by a real worker', () => {
       { asking: ['call-2'] },
     ],
     ['asking', () => ({}), { asking: ['call-1', 'call-2'] }],
+    ...[
+      [reject, approve],
+      [approve, reject],
+      [respond, approve],
+      [approve, edit],
+      [edit, approve],
+      [edit, reject],
+    ].map((list): [string, Judge, Script] => [
+      `answered with a list, ${list.map(({ type }) => type).join(' and ')}`,
+      () => ({ decision: 'ask' }),
+      { list },
+    ]),
   ])(
     'are asked as in a run of its own: calls that are %s',
     async (_name, judge, script) => {
       const local = await play(false, judge, script);
       const remote = await play(true, judge, script);
-      expect(local.seen.length).toBeGreaterThan(1);
+      expect(local.seen.length).toBeGreaterThan(script.once ? 0 : 1);
       expect(local.ran.length).toBeGreaterThan(0);
       expect(remote).toEqual(local);
     }

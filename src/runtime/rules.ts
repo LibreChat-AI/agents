@@ -75,7 +75,9 @@ function readAnswers(
       value.forEach((decision, index) => {
         if (!isDecision(decision)) return;
         if (pause?.type !== 'tool_approval') {
-          unnamed.push({ decision });
+          /** The worker answers the other calls itself and never sends them. */
+          if (decision.type === 'approve' || decision.type === 'edit')
+            unnamed.push({ decision });
           return;
         }
         const id = pause.action_requests[index]?.tool_call_id;
@@ -267,6 +269,22 @@ export function createHostRules({
     return shown == null || same(call.name, shown.args, call.args);
   };
 
+  /** Finds an answer that names no call: an edit by its arguments, or else any approval. */
+  const takeUnnamed = (
+    call: ToolCallRequest,
+    asked: Args
+  ): Answer | undefined => {
+    const { unnamed } = answers;
+    const fitting = (type: ToolApprovalDecision['type']): number =>
+      unnamed.findIndex(
+        (answer) =>
+          answer.decision?.type === type && covers(answer, call, asked)
+      );
+    const edited = fitting('edit');
+    const index = edited < 0 ? fitting('approve') : edited;
+    return index < 0 ? undefined : unnamed.splice(index, 1)[0];
+  };
+
   const refuse = async (call: ToolCallRequest): Promise<string | undefined> => {
     const known = verdicts.get(call.id);
     verdicts.delete(call.id);
@@ -284,7 +302,8 @@ export function createHostRules({
 
     let answer = answers.byId.get(call.id);
     answers.byId.delete(call.id);
-    if (answer == null && decision === 'ask') answer = answers.unnamed.shift();
+    if (answer == null && decision === 'ask')
+      answer = takeUnnamed(call, verdict.asked);
     if (answer != null) {
       return covers(answer, call, verdict.asked)
         ? undefined

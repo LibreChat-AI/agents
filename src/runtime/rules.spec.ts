@@ -535,6 +535,29 @@ describe('answers of a person to the calls of a worker', () => {
     expect(ran).toEqual([reference]);
   });
 
+  it('finds the edited call in a list, whichever call is judged first', async () => {
+    const edited = { ...reference, count: 7 };
+    const { ran } = await play(
+      async ({ ask, send }) => {
+        await ask(edited, 'ordinary', { toolUseId: 'call-b' });
+        await Promise.all([
+          send(reference, { id: 'call-a' }),
+          send(edited, { id: 'call-b' }),
+        ]);
+        expect(await send(reference, { id: 'call-c' })).toMatchObject({
+          status: 'error',
+        });
+      },
+      {
+        judge: ask,
+        humanInTheLoop,
+        resume: [{ type: 'approve' }, { type: 'edit', updatedInput: edited }],
+      }
+    );
+    expect(ran).toHaveLength(2);
+    expect(ran).toEqual(expect.arrayContaining([reference, edited]));
+  });
+
   it('runs an approved call that the rules allow by now', async () => {
     const { ran } = await play(review, {
       judge: allow,
