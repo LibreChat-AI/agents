@@ -15,6 +15,7 @@ import type {
   OrderedToolHistoryProjection,
 } from './toolHistoryProjection';
 import type { ProviderMessageProvenancePart } from './provenance';
+import type { KeptArtifacts } from './keptArtifacts';
 import type * as t from '@/types';
 import {
   cloneToolMessageWithContent,
@@ -46,10 +47,11 @@ import {
   HARD_MAX_TOOL_RESULT_CHARS,
   HARD_MAX_TOTAL_TOOL_OUTPUT_SIZE,
 } from '@/utils/truncation';
+import { getArtifactViewContent, getKeptArtifactKey } from './keptArtifacts';
 import { ANTHROPIC_SERVER_TOOL_RESULT_TYPES } from './anthropicServerTools';
+import { projectToolFiles, toResponsesToolOutput } from './toolFiles';
 import { isReasoningContentBlock } from './reasoningTypes';
 import { stripAnthropicCacheControl } from './cache';
-import { projectToolFiles, toResponsesToolOutput } from './toolFiles';
 import { ContentTypes, Providers } from '@/common';
 import { toLangChainContent } from './langchain';
 
@@ -2469,6 +2471,89 @@ export function projectComputerCallOutputsToText(
   return projected ?? messages;
 }
 
+type ArtifactContent = string | t.MessageContentComplex[];
+
+function hasArtifactContent(message: ToolMessage): boolean {
+  const content = message.artifact?.content;
+  return (
+    (typeof content === 'string' || Array.isArray(content)) &&
+    content.length > 0
+  );
+}
+
+/** The tool result with what is shown of its artifact appended to its content. */
+function attachArtifactContent(
+  msg: ToolMessage,
+  shown: ArtifactContent,
+  maxChars: number
+): ToolMessage {
+  const artifactContent =
+    typeof shown === 'string'
+      ? [{ type: ContentTypes.TEXT, text: shown }]
+      : shown;
+  const baseContent = Array.isArray(msg.content)
+    ? msg.content
+    : stringifyToolMessageContent(msg.content);
+  const aggregate = createBoundedContentAccumulator(maxChars);
+  let contentProjection: ReturnType<typeof appendBoundedContentContribution> = {
+    contributed: false,
+    complete: true,
+  };
+  /** Preserve the established empty-result text block shape without
+   * crediting it as a provider-visible source contribution. */
+  if (baseContent === '') {
+    aggregate.blocks.push({ type: ContentTypes.TEXT, text: '' });
+    aggregate.hasContent = true;
+  } else {
+    contentProjection = appendBoundedContentContribution(
+      aggregate,
+      baseContent
+    );
+  }
+  const artifactProjection = appendBoundedContentContribution(
+    aggregate,
+    artifactContent
+  );
+  const content = toLangChainContent(aggregate.blocks);
+  const projectedMessage = cloneToolMessageWithContent(msg, content, {
+    ...msg.artifact,
+    content: [],
+  });
+  const toolProvenanceParts = projectProviderMessageAttribution(msg, 'tool');
+  const projectedProvenanceParts: ProviderMessageProvenancePart[] = [];
+  if (contentProjection.contributed) {
+    const retainedParts = retainProjectedContentPartProvenance(
+      msg,
+      toolProvenanceParts,
+      contentProjection.retainedContentPartIndices,
+      contentProjection.complete
+    );
+    for (const part of retainedParts) {
+      projectedProvenanceParts.push(part);
+    }
+  }
+  if (artifactProjection.contributed) {
+    const artifactPart = projectUnindexedProviderMessageAttribution(
+      msg,
+      'tool'
+    );
+    const previousPart =
+      projectedProvenanceParts[projectedProvenanceParts.length - 1];
+    if (
+      projectedProvenanceParts.length === 0 ||
+      previousPart.attribution !== artifactPart.attribution ||
+      previousPart.sourceMessageId !== artifactPart.sourceMessageId ||
+      previousPart.sourceContentPartIndices != null
+    ) {
+      projectedProvenanceParts.push(artifactPart);
+    }
+  }
+  if (projectedProvenanceParts.length > 0) {
+    setProviderMessageProvenance(projectedMessage, projectedProvenanceParts);
+  }
+  return projectedMessage;
+}
+
 export function projectAnthropicArtifactContent(
   messages: BaseMessage[],
   maxChars = HARD_MAX_TOOL_RESULT_CHARS
@@ -2506,88 +2591,14 @@ export function projectAnthropicArtifactContent(
       msg instanceof ToolMessage &&
       !isComputerCallOutputMessage(msg) &&
       toolCallIdSet.has(msg.tool_call_id) &&
-      msg.artifact != null &&
-      ((typeof msg.artifact?.content === 'string' &&
-        msg.artifact.content.length > 0) ||
-        (Array.isArray(msg.artifact?.content) &&
-          msg.artifact.content.length > 0))
+      hasArtifactContent(msg)
     ) {
-      const artifactContent =
-        typeof msg.artifact.content === 'string'
-          ? [
-            {
-              type: ContentTypes.TEXT,
-              text: msg.artifact.content,
-            },
-          ]
-          : msg.artifact.content;
-      const baseContent = Array.isArray(msg.content)
-        ? msg.content
-        : stringifyToolMessageContent(msg.content);
-      const aggregate = createBoundedContentAccumulator(maxChars);
-      let contentProjection: ReturnType<
-        typeof appendBoundedContentContribution
-      > = { contributed: false, complete: true };
-      /** Preserve the established empty-result text block shape without
-       * crediting it as a provider-visible source contribution. */
-      if (baseContent === '') {
-        aggregate.blocks.push({ type: ContentTypes.TEXT, text: '' });
-        aggregate.hasContent = true;
-      } else {
-        contentProjection = appendBoundedContentContribution(
-          aggregate,
-          baseContent
-        );
-      }
-      const artifactProjection = appendBoundedContentContribution(
-        aggregate,
-        artifactContent
-      );
-      const content = toLangChainContent(aggregate.blocks);
       formattedMessages ??= [...messages];
-      const projectedMessage = cloneToolMessageWithContent(msg, content, {
-        ...msg.artifact,
-        content: [],
-      });
-      const toolProvenanceParts = projectProviderMessageAttribution(
+      formattedMessages[j] = attachArtifactContent(
         msg,
-        'tool'
+        msg.artifact.content,
+        maxChars
       );
-      const projectedProvenanceParts: ProviderMessageProvenancePart[] = [];
-      if (contentProjection.contributed) {
-        const retainedParts = retainProjectedContentPartProvenance(
-          msg,
-          toolProvenanceParts,
-          contentProjection.retainedContentPartIndices,
-          contentProjection.complete
-        );
-        for (const part of retainedParts) {
-          projectedProvenanceParts.push(part);
-        }
-      }
-      if (artifactProjection.contributed) {
-        const artifactPart = projectUnindexedProviderMessageAttribution(
-          msg,
-          'tool'
-        );
-        const previousPart =
-          projectedProvenanceParts[projectedProvenanceParts.length - 1];
-        if (
-          projectedProvenanceParts.length === 0 ||
-          previousPart.attribution !== artifactPart.attribution ||
-          previousPart.sourceMessageId !== artifactPart.sourceMessageId ||
-          previousPart.sourceContentPartIndices != null
-        ) {
-          projectedProvenanceParts.push(artifactPart);
-        }
-      }
-      if (projectedProvenanceParts.length > 0) {
-        setProviderMessageProvenance(
-          projectedMessage,
-          projectedProvenanceParts
-        );
-      }
-      formattedMessages[j] = projectedMessage;
     }
   }
   return formattedMessages ?? messages;
@@ -2672,49 +2683,40 @@ export function formatAnthropicArtifactContent(messages: BaseMessage[]): void {
   }
 }
 
-export function projectArtifactPayload(
-  messages: BaseMessage[],
-  maxChars = HARD_MAX_TOOL_RESULT_CHARS
-): BaseMessage[] {
-  const lastMessageY = messages[messages.length - 1];
-  if (!(lastMessageY instanceof ToolMessage)) return messages;
+interface ArtifactBatch {
+  /** Stand-ins for the tool results the payload carries, by message index. */
+  placeholders: ReadonlyMap<number, ToolMessage>;
+  payload?: HumanMessage;
+}
 
-  // Find the latest AIMessage with tool_calls that this tool message belongs to
-  const latestAIParentIndex = findLastIndex(
-    messages,
-    (msg) =>
-      ((msg instanceof AIMessage || msg instanceof AIMessageChunk) &&
-        (msg.tool_calls?.length ?? 0) > 0 &&
-        msg.tool_calls?.some((tc) => tc.id === lastMessageY.tool_call_id)) ??
-      false
-  );
-
-  if (latestAIParentIndex === -1) return messages;
-
-  // Single pass: collect relevant tool messages with artifacts and aggregate
+/**
+ * Moves the tool results in `[start, end)` that show an artifact into one user
+ * message, for providers whose tool results hold text only.
+ */
+function collectArtifactBatch(
+  messages: readonly BaseMessage[],
+  start: number,
+  end: number,
+  maxChars: number,
+  getShown: (message: ToolMessage) => ArtifactContent | undefined
+): ArtifactBatch {
   const aggregate = createBoundedContentAccumulator(maxChars);
-  let formattedMessages: BaseMessage[] | undefined;
+  const placeholders = new Map<number, ToolMessage>();
   const artifactProvenanceParts: ProviderMessageProvenancePart[] = [];
 
-  for (let i = latestAIParentIndex + 1; i < messages.length; i++) {
+  for (let i = start; i < end; i++) {
     const msg = messages[i];
-    if (
-      !(msg instanceof ToolMessage) ||
-      isComputerCallOutputMessage(msg) ||
-      !(
-        (typeof msg.artifact?.content === 'string' &&
-          msg.artifact.content.length > 0) ||
-        (Array.isArray(msg.artifact?.content) &&
-          msg.artifact.content.length > 0)
-      )
-    ) {
+    if (!(msg instanceof ToolMessage) || isComputerCallOutputMessage(msg)) {
+      continue;
+    }
+    const shown = getShown(msg);
+    if (shown == null) {
       continue;
     }
     const contentProjection = appendBoundedContentContribution(
       aggregate,
       msg.content
     );
-    formattedMessages ??= [...messages];
     const placeholder = cloneToolMessageWithContent(
       msg,
       'Tool response is included in the next message as a Human message',
@@ -2731,10 +2733,10 @@ export function projectArtifactPayload(
         attribution: 'synthetic',
       }))
     );
-    formattedMessages[i] = placeholder;
+    placeholders.set(i, placeholder);
     const artifactProjection = appendBoundedContentContribution(
       aggregate,
-      msg.artifact.content
+      shown
     );
     if (contentProjection.contributed) {
       const retainedParts = retainProjectedContentPartProvenance(
@@ -2765,14 +2767,132 @@ export function projectArtifactPayload(
     }
   }
 
-  if (aggregate.hasContent && artifactProvenanceParts.length > 0) {
-    const artifactPayload = new HumanMessage({
-      content: toLangChainContent(aggregate.blocks),
-    });
-    setProviderMessageProvenance(artifactPayload, artifactProvenanceParts);
-    formattedMessages?.push(artifactPayload);
+  if (!aggregate.hasContent || artifactProvenanceParts.length === 0) {
+    return { placeholders };
   }
-  return formattedMessages ?? messages;
+  const payload = new HumanMessage({
+    content: toLangChainContent(aggregate.blocks),
+  });
+  setProviderMessageProvenance(payload, artifactProvenanceParts);
+  return { placeholders, payload };
+}
+
+export function projectArtifactPayload(
+  messages: BaseMessage[],
+  maxChars = HARD_MAX_TOOL_RESULT_CHARS
+): BaseMessage[] {
+  const lastMessageY = messages[messages.length - 1];
+  if (!(lastMessageY instanceof ToolMessage)) return messages;
+
+  // Find the latest AIMessage with tool_calls that this tool message belongs to
+  const latestAIParentIndex = findLastIndex(
+    messages,
+    (msg) =>
+      ((msg instanceof AIMessage || msg instanceof AIMessageChunk) &&
+        (msg.tool_calls?.length ?? 0) > 0 &&
+        msg.tool_calls?.some((tc) => tc.id === lastMessageY.tool_call_id)) ??
+      false
+  );
+
+  if (latestAIParentIndex === -1) return messages;
+
+  const { placeholders, payload } = collectArtifactBatch(
+    messages,
+    latestAIParentIndex + 1,
+    messages.length,
+    maxChars,
+    (msg) => (hasArtifactContent(msg) ? msg.artifact.content : undefined)
+  );
+  if (placeholders.size === 0) {
+    return messages;
+  }
+  const formattedMessages = messages.map(
+    (message, index) => placeholders.get(index) ?? message
+  );
+  if (payload != null) {
+    formattedMessages.push(payload);
+  }
+  return formattedMessages;
+}
+
+/**
+ * Shows the kept artifacts of the whole run, each next to its own tool result,
+ * and the newest step's other artifacts as the two projections above do. A
+ * step keeps its shape for as long as its artifacts stay, so the request only
+ * grows at its end and a cached prefix still matches.
+ */
+export function projectKeptArtifacts(
+  messages: BaseMessage[],
+  kept: KeptArtifacts,
+  placement: 'tool' | 'user',
+  maxChars = HARD_MAX_TOOL_RESULT_CHARS
+): BaseMessage[] {
+  const answersNewestStep =
+    messages[messages.length - 1] instanceof ToolMessage;
+  const newestStep = answersNewestStep
+    ? findLastIndex(
+      messages,
+      (message) =>
+        message instanceof AIMessage || message instanceof AIMessageChunk
+    )
+    : messages.length;
+  const getShown = (
+    message: ToolMessage,
+    index: number
+  ): ArtifactContent | undefined => {
+    const artifact = kept.get(getKeptArtifactKey(message));
+    if (artifact != null) {
+      return getArtifactViewContent(message, artifact.view);
+    }
+    return index > newestStep && hasArtifactContent(message)
+      ? message.artifact.content
+      : undefined;
+  };
+
+  const projected: BaseMessage[] = [];
+  let changed = false;
+  let index = 0;
+  while (index < messages.length) {
+    const message = messages[index];
+    if (!(message instanceof ToolMessage)) {
+      projected.push(message);
+      index += 1;
+      continue;
+    }
+    if (placement === 'tool') {
+      const shown = isComputerCallOutputMessage(message)
+        ? undefined
+        : getShown(message, index);
+      changed ||= shown != null;
+      projected.push(
+        shown == null
+          ? message
+          : attachArtifactContent(message, shown, maxChars)
+      );
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < messages.length && messages[end] instanceof ToolMessage) {
+      end += 1;
+    }
+    const step = index;
+    const { placeholders, payload } = collectArtifactBatch(
+      messages,
+      step,
+      end,
+      maxChars,
+      (tool) => getShown(tool, step)
+    );
+    for (; index < end; index++) {
+      projected.push(placeholders.get(index) ?? messages[index]);
+    }
+    if (payload != null) {
+      projected.push(payload);
+    }
+    changed ||= placeholders.size > 0;
+  }
+  return changed ? projected : messages;
 }
 
 /**

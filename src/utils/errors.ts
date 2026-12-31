@@ -247,6 +247,8 @@ interface NestedErrorShape {
   code?: unknown;
   type?: unknown;
   status?: unknown;
+  statusCode?: unknown;
+  httpStatusCode?: unknown;
   reason?: unknown;
   error?: unknown;
   cause?: unknown;
@@ -465,6 +467,44 @@ function hasProviderCancellation(error: unknown, depth: number): boolean {
     }
   }
   return false;
+}
+
+/** Bad request, payload too large, unprocessable content. */
+const REFUSED_REQUEST_STATUSES = new Set([400, 413, 422]);
+
+function hasRefusedStatus(error: unknown, depth: number): boolean {
+  const record = asRecord(error);
+  if (record == null || depth > MAX_CAUSE_DEPTH) {
+    return false;
+  }
+  if (
+    record.name === 'ValidationException' ||
+    [record.status, record.statusCode, record.httpStatusCode, record.code].some(
+      (status) => REFUSED_REQUEST_STATUSES.has(Number(status))
+    )
+  ) {
+    return true;
+  }
+  return [
+    record.cause,
+    record.error,
+    record.body,
+    record.data,
+    record.response,
+    record.$metadata,
+  ].some((nested) => hasRefusedStatus(nested, depth + 1));
+}
+
+/**
+ * Whether a provider refused the request itself, so that sending it again
+ * unchanged would fail again. Throttling, sign-in and server failures are not
+ * refusals, and neither is a request the caller ended.
+ */
+export function isRefusedRequest(error: unknown): boolean {
+  return (
+    !isProviderCancellation(error) &&
+    (hasRefusedStatus(error, 0) || isContextOverflowError(error))
+  );
 }
 
 /** Recognizes cancellation names, codes, and messages in bounded error chains. */

@@ -14,6 +14,7 @@ import type { RunnableConfig, Runnable } from '@langchain/core/runnables';
 import type { ChatGenerationChunk } from '@langchain/core/outputs';
 import type { GoogleAIToolType } from '@langchain/google-common';
 import type {
+  MessageContentComplex,
   RunStep,
   ModelResponseEvent,
   ModelToolsClaimedEvent,
@@ -1121,6 +1122,27 @@ export type ToolNameAlias = {
   name: string;
 };
 
+/** Limits for the tool artifacts that stay in the requests of a run. */
+export interface KeepArtifactsConfig {
+  /** The most images shown in full by results the model has already seen. */
+  images: number;
+  /** The most characters those artifacts may hold together, encoded images included. */
+  chars: number;
+  /** How many of the oldest leave together once a limit is exceeded. */
+  dropAtOnce: number;
+  /** The most previews that stand in for artifacts that have left. */
+  previews: number;
+}
+
+/**
+ * Set as `artifact.keep` on a tool result, it keeps `artifact.content` in the
+ * requests after the next step, where `AgentInputs.keepArtifacts` allows it.
+ */
+export interface ArtifactKeep {
+  /** Shown once the artifact has left, such as a much smaller copy of an image. */
+  preview?: MessageContentComplex[];
+}
+
 interface AgentInputFields {
   agentId: string;
   /**
@@ -1196,6 +1218,12 @@ interface AgentInputFields {
    * sends images unchanged.
    */
   vision?: boolean;
+  /**
+   * Keeps tool artifacts marked with `keep` (see {@link ArtifactKeep}) in the
+   * requests of the whole run, within these limits. Unset sends an artifact
+   * only in the step right after its tool, like every unmarked one.
+   */
+  keepArtifacts?: KeepArtifactsConfig;
   /**
    * Tool definitions for all tools, including deferred and programmatic.
    * Used for tool search and programmatic tool calling.

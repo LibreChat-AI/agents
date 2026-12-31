@@ -1,4 +1,5 @@
 export * from './core';
+export * from './keptArtifacts';
 export * from './ids';
 export * from './prune';
 export { syncBudgetDerivedFields } from './budget';

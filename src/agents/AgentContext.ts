@@ -372,6 +372,7 @@ export class AgentContext {
       providerReasoningReplay,
       useLegacyContent,
       vision,
+      keepArtifacts,
       discoveredTools,
       summarizationEnabled,
       summarizeOnly,
@@ -412,6 +413,7 @@ export class AgentContext {
       tokenCounter,
       useLegacyContent,
       vision,
+      keepArtifacts,
       discoveredTools,
       summarizationEnabled,
       summarizeOnly,
@@ -705,6 +707,10 @@ export class AgentContext {
   useLegacyContent: boolean = false;
   /** `false` when this agent's model cannot read images (see `AgentInputs.vision`) */
   vision?: boolean;
+  /** Limits for artifacts that stay in later requests (see `AgentInputs.keepArtifacts`) */
+  private keepArtifacts?: t.KeepArtifactsConfig;
+  /** A provider refused a request that repeated artifacts, so this run repeats none. */
+  private repeatedArtifactsRefused: boolean = false;
   /** Enables graph-level summarization for this agent */
   summarizationEnabled?: boolean;
   /** Summarize-only run: request a summary on the first model step and end after it */
@@ -825,6 +831,7 @@ export class AgentContext {
     instructionTokens,
     useLegacyContent,
     vision,
+    keepArtifacts,
     discoveredTools,
     summarizationEnabled,
     summarizeOnly,
@@ -856,6 +863,7 @@ export class AgentContext {
     instructionTokens?: number;
     useLegacyContent?: boolean;
     vision?: boolean;
+    keepArtifacts?: t.KeepArtifactsConfig;
     discoveredTools?: string[];
     summarizationEnabled?: boolean;
     summarizeOnly?: boolean;
@@ -901,6 +909,7 @@ export class AgentContext {
 
     this.useLegacyContent = useLegacyContent ?? false;
     this.vision = vision;
+    this.keepArtifacts = keepArtifacts;
     this.summarizationEnabled = summarizationEnabled;
     this.summarizeOnly = summarizeOnly;
     this.summarizationConfig = summarizationConfig;
@@ -1949,6 +1958,7 @@ export class AgentContext {
     this.lastCallUsage = undefined;
     this.totalTokensFresh = false;
     this.restoreContextBudgetAfterOverflow();
+    this.repeatedArtifactsRefused = false;
 
     if (this.tokenCounter) {
       this.initializeSystemRunnable();
@@ -2817,6 +2827,18 @@ export class AgentContext {
     }
     const messageTokens = Math.max(0, promptTokens - this.instructionTokens);
     return this.instructionTokens + messageTokens / this.calibrationRatio;
+  }
+
+  /** The limits in force, or `undefined` where artifacts are sent for one step only. */
+  get artifactLimits(): t.KeepArtifactsConfig | undefined {
+    return this.vision === false || this.repeatedArtifactsRefused
+      ? undefined
+      : this.keepArtifacts;
+  }
+
+  /** Sends artifacts for one step only from here to the end of the run. */
+  stopRepeatingArtifacts(): void {
+    this.repeatedArtifactsRefused = true;
   }
 
   /**

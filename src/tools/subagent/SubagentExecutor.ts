@@ -533,6 +533,7 @@ const MEMBER_IDENTITY_EXCLUSIONS = new Set([
   'subagentConfigs',
   'maxSubagentDepth',
   'langfuse',
+  'keepArtifacts',
 ]);
 
 /** Sessions refresh on resume; scrubbed parent state and tracing are non-authoritative. */
