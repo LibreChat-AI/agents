@@ -49,6 +49,7 @@ import type {
   FormattingOverflow,
 } from '@/llm/contextOverflowRecovery';
 import type { GoogleGroundingMetadata } from '@/tools/search/types';
+import type { KeptArtifacts } from '@/messages/keptArtifacts';
 import type { FallbackErrorContext } from '@/llm/invoke';
 import type { HandoffRouting } from './handoff';
 import type { HookRegistry } from '@/hooks';
@@ -62,6 +63,10 @@ import {
   extractToolDiscoveries,
   addBedrockTailCacheControl,
   projectArtifactPayload,
+  projectKeptArtifacts,
+  resolveKeptArtifacts,
+  shrinkKeptArtifacts,
+  repeatsArtifacts,
   formatContentStrings,
   cloneMessage,
   CALIBRATION_RATIO_MAX,
@@ -89,6 +94,18 @@ import {
   sliceResponsesToolRound,
 } from '@/messages';
 import {
+  resetIfNotEmpty,
+  isAnthropicLike,
+  isOpenAILike,
+  isGoogleLike,
+  apportionTokenCounts,
+  calculateMaxToolResultChars,
+  composeAbortSignals,
+  isRefusedRequest,
+  joinKeys,
+  sleep,
+} from '@/utils';
+import {
   Constants,
   GraphNodeKeys,
   ContentTypes,
@@ -99,17 +116,6 @@ import {
   AGENT_MODEL_CALL_RUN_NAME,
   PREEMPT_BOUNDARY_HOOK_TIMEOUT_MS,
 } from '@/common';
-import {
-  resetIfNotEmpty,
-  isAnthropicLike,
-  isOpenAILike,
-  isGoogleLike,
-  apportionTokenCounts,
-  calculateMaxToolResultChars,
-  composeAbortSignals,
-  joinKeys,
-  sleep,
-} from '@/utils';
 import {
   resolveStreamLimits,
   StreamLimitExceededError,
@@ -3769,8 +3775,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     };
   }
 
-  createCallModel(agentId = 'default') {
-    return async (
+  createCallModel(
+    agentId = 'default'
+  ): (
+    state: t.AgentSubgraphState,
+    config?: RunnableConfig
+  ) => Promise<Partial<t.AgentSubgraphState>> {
+    const callModel = async (
       state: t.AgentSubgraphState,
       config?: RunnableConfig
     ): Promise<Partial<t.AgentSubgraphState>> => {
@@ -4412,15 +4423,21 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         candidate: BaseMessage[],
         provider: t.ProviderName,
         clientOptions: t.ClientOptions | undefined,
-        maxChars: number
+        maxChars: number,
+        kept?: KeptArtifacts
       ): BaseMessage[] => {
-        if (!(candidate[candidate.length - 1] instanceof ToolMessage)) {
+        if (
+          kept == null &&
+          !(candidate[candidate.length - 1] instanceof ToolMessage)
+        ) {
           return candidate;
         }
         if (isAnthropicLike(provider, clientOptions as { model?: string })) {
           return trackProviderMessageOrigins(
             candidate,
-            projectAnthropicArtifactContent(candidate, maxChars)
+            kept == null
+              ? projectAnthropicArtifactContent(candidate, maxChars)
+              : projectKeptArtifacts(candidate, kept, 'tool', maxChars)
           );
         }
         if (
@@ -4429,7 +4446,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         ) {
           return trackProviderMessageOrigins(
             candidate,
-            projectArtifactPayload(candidate, maxChars)
+            kept == null
+              ? projectArtifactPayload(candidate, maxChars)
+              : projectKeptArtifacts(candidate, kept, 'user', maxChars)
           );
         }
         return candidate;
@@ -4481,17 +4500,43 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           : candidate;
       };
 
+      /** Decided on graph state, not on the pruned window, so a host that
+       *  trims a stored state by the same rule keeps what a request shows. */
+      const artifactLimits = agentContext.artifactLimits;
+      const resolvedArtifacts =
+        artifactLimits == null
+          ? undefined
+          : resolveKeptArtifacts(messages, artifactLimits);
+      const keptArtifacts =
+        resolvedArtifacts?.size === 0 ? undefined : resolvedArtifacts;
+      const shrinkArtifacts = (
+        kept: KeptArtifacts
+      ): KeptArtifacts | undefined =>
+        artifactLimits == null
+          ? undefined
+          : shrinkKeptArtifacts(kept, artifactLimits);
+      let servedArtifacts = keptArtifacts;
+      let repeatedArtifactsServed = false;
+
       let artifactBaseMessages: BaseMessage[] | undefined;
-      if (lastMessageY instanceof ToolMessage) {
-        const artifactCandidate = projectServingArtifacts(
-          finalMessages,
-          agentContext.provider,
-          agentContext.clientOptions,
-          maxProviderToolResultChars
-        );
+      if (keptArtifacts != null || lastMessageY instanceof ToolMessage) {
+        const projectArtifacts = (): BaseMessage[] =>
+          projectServingArtifacts(
+            finalMessages,
+            agentContext.provider,
+            agentContext.clientOptions,
+            maxProviderToolResultChars,
+            servedArtifacts
+          );
+        let artifactCandidate = projectArtifacts();
 
         if (artifactCandidate !== finalMessages) {
-          const projection = measureProviderPayload(artifactCandidate);
+          let projection = measureProviderPayload(artifactCandidate);
+          while (!projection.fits && servedArtifacts != null) {
+            servedArtifacts = shrinkArtifacts(servedArtifacts);
+            artifactCandidate = projectArtifacts();
+            projection = measureProviderPayload(artifactCandidate);
+          }
           if (projection.fits) {
             artifactBaseMessages = finalMessages;
             finalMessages = artifactCandidate;
@@ -4516,6 +4561,23 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       );
       let finalProjection = measureProviderPayload(finalMessages);
       if (artifactBaseMessages != null) {
+        while (!finalProjection.fits && servedArtifacts != null) {
+          servedArtifacts = shrinkArtifacts(servedArtifacts);
+          finalMessages = projectProviderReferences(
+            applyProviderMessageTransforms(
+              projectServingArtifacts(
+                artifactBaseMessages,
+                agentContext.provider,
+                agentContext.clientOptions,
+                maxProviderToolResultChars,
+                servedArtifacts
+              )
+            )
+          );
+          finalProjection = measureProviderPayload(finalMessages);
+        }
+        repeatedArtifactsServed =
+          finalProjection.fits && repeatsArtifacts(servedArtifacts);
         if (!finalProjection.fits) {
           finalMessages = projectProviderReferences(
             applyProviderMessageTransforms(artifactBaseMessages)
@@ -4914,6 +4976,32 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         }
       }
       const metadata = config.metadata as Record<string, unknown>;
+      /**
+       * A provider may refuse a request for the number or the size of its
+       * images, in words of its own. A request that repeated artifacts is
+       * sent once more without them, and the rest of the run repeats none, so
+       * a refusal costs one request and never the run.
+       */
+      const canRetryWithoutRepeatedArtifacts = (error: unknown): boolean => {
+        if (
+          !repeatedArtifactsServed ||
+          invokeConfig.signal?.aborted === true ||
+          !isRefusedRequest(error)
+        ) {
+          return false;
+        }
+        agentContext.stopRepeatingArtifacts();
+        emitAgentLog(
+          config,
+          'warn',
+          'graph',
+          'Provider refused a request that repeated tool artifacts; sending each only once from now on',
+          undefined,
+          invokeMeta,
+          { force: true }
+        );
+        return true;
+      };
 
       try {
         if (preInvokeContextOverflowError != null) {
@@ -4990,6 +5078,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           if (trippedReason != null) {
             throw trippedReason;
           }
+        }
+        if (canRetryWithoutRepeatedArtifacts(primaryError)) {
+          return await callModel(state, config);
         }
         /**
          * A context overflow is a deterministic consequence of the payload,
@@ -5251,12 +5342,16 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                       fallbackProvider
                     )
                   );
-                  const artifactSource = projectServingArtifacts(
-                    boundedSource,
-                    fallbackProvider,
-                    fallbackClientOptions,
-                    fallbackToolResultChars
-                  );
+                  let fallbackArtifacts = keptArtifacts;
+                  const projectFallbackArtifacts = (): BaseMessage[] =>
+                    projectServingArtifacts(
+                      boundedSource,
+                      fallbackProvider,
+                      fallbackClientOptions,
+                      fallbackToolResultChars,
+                      fallbackArtifacts
+                    );
+                  const artifactSource = projectFallbackArtifacts();
                   const transformFallback = (
                     candidate: BaseMessage[]
                   ): BaseMessage[] =>
@@ -5324,6 +5419,18 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                     servingFallbackMessages
                   );
                   let projection = preparedFallbackRequest.projection;
+                  while (!projection.fits && fallbackArtifacts != null) {
+                    fallbackArtifacts = shrinkArtifacts(fallbackArtifacts);
+                    servingFallbackMessages = transformFallback(
+                      projectFallbackArtifacts()
+                    );
+                    preparedFallbackRequest = prepareFallback(
+                      servingFallbackMessages
+                    );
+                    projection = preparedFallbackRequest.projection;
+                  }
+                  repeatedArtifactsServed ||=
+                    projection.fits && repeatsArtifacts(fallbackArtifacts);
                   if (!projection.fits && artifactSource !== boundedSource) {
                     servingFallbackMessages = transformFallback(boundedSource);
                     preparedFallbackRequest = prepareFallback(
@@ -5379,6 +5486,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             if (trippedReason != null) {
               throw trippedReason;
             }
+          }
+          if (canRetryWithoutRepeatedArtifacts(fallbackError)) {
+            return await callModel(state, config);
           }
           const overflowCandidates =
             getFallbackOverflowCandidates(fallbackError);
@@ -5703,6 +5813,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
       this.cleanupSignalListener();
       return result;
     };
+    return callModel;
   }
 
   /**
