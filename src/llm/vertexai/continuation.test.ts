@@ -274,6 +274,13 @@ describe('Gemini 4 Carbon long decode', () => {
     expect(bodies[1].continuationToken).toBe('segment-2');
   });
 
+  it('uses v1beta1 by default for Gemini Helium', () => {
+    expect(apiVersion({ model: 'gemini-helium' })).toBe('v1beta1');
+    expect(apiVersion({ model: 'gemini-helium-001' })).toBe('v1beta1');
+    expect(apiVersion({ model: 'gemini-helium', apiVersion: 'v1' })).toBe('v1');
+    expect(apiVersion({ model: 'gemini-flash-latest' })).toBe('v1');
+  });
+
   it('uses v1beta1 by default only for Gemini 4 models', () => {
     expect(apiVersion({ model: 'gemini-4-carbon' })).toBe('v1beta1');
     expect(apiVersion({ model: 'gemini-2.5-flash' })).toBe('v1');

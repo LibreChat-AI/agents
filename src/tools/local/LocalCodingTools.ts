@@ -1,6 +1,8 @@
+import { once } from 'node:events';
 import { basename, dirname } from 'path';
 import { createTwoFilesPatch } from 'diff';
 import { tool } from '@langchain/core/tools';
+import { Worker } from 'node:worker_threads';
 import type { DynamicStructuredTool } from '@langchain/core/tools';
 import type * as t from '@/types';
 import {
@@ -875,30 +877,38 @@ const SKIP_DIRS = new Set([
   '.ruff_cache',
 ]);
 
-function globToRegExp(pattern: string): RegExp {
-  let result = '^';
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i];
-    if (c === '*') {
-      if (pattern[i + 1] === '*') {
-        result += '.*';
-        i += 1;
-        if (pattern[i + 1] === '/') {
-          i += 1;
-        }
-      } else {
-        result += '[^/]*';
+/** `**`, `*` and `?` stand for path characters; every other token is literal. */
+function acceptsChar(token: string, char: string): boolean {
+  if (token === '**') return !/[\n\r\u2028\u2029]/.test(char);
+  return token === '*' || token === '?' ? char !== '/' : token === char;
+}
+
+/** Compiles a glob to a matcher whose work grows only with path length times glob length. */
+function compileGlob(pattern: string): (path: string) => boolean {
+  const tokens = Array.from(pattern.matchAll(/\*\*\/?|[^]/g), ([token]) =>
+    token.startsWith('**') ? '**' : token
+  );
+  const isStar = tokens.map((token) => token === '*' || token === '**');
+  return (path) => {
+    /** `reached[i]`: the first `i` tokens can match the path read so far. */
+    let reached = [true];
+    for (let i = 0; i < tokens.length; i++)
+      reached.push(reached[i] && isStar[i]);
+    for (let at = 0; at < path.length; at++) {
+      const next = [false];
+      let alive = false;
+      for (let i = 0; i < tokens.length; i++) {
+        const from = isStar[i] ? reached[i + 1] : reached[i];
+        const matched =
+          (isStar[i] && next[i]) || (from && acceptsChar(tokens[i], path[at]));
+        next.push(matched);
+        alive ||= matched;
       }
-    } else if (c === '?') {
-      result += '[^/]';
-    } else if ('.+^$|(){}[]\\'.includes(c)) {
-      result += '\\' + c;
-    } else {
-      result += c;
+      if (!alive) return false;
+      reached = next;
     }
-  }
-  result += '$';
-  return new RegExp(result);
+    return reached[tokens.length];
+  };
 }
 
 async function* walkFiles(
@@ -950,11 +960,10 @@ async function* walkFiles(
  *      the form `(...+|*)([+*]|{n,})` — the standard pathological
  *      shape. Still a heuristic (not a full safety proof), but blocks
  *      every common DoS construction we've seen in coding-agent logs.
- *   3. Wall-clock budget for the overall search: each file's regex
- *      pass is checked against a deadline; once exceeded the search
- *      bails with a partial result. Doesn't interrupt a stuck
- *      `exec()` call, but stops a slow pattern from making the whole
- *      Run hang once the first hung file finishes.
+ *   3. Wall-clock budget for the overall search: lines are matched on
+ *      a worker thread, which is stopped at the deadline even in the
+ *      middle of an `exec()`. The search then returns what it found
+ *      with a note that the results may be incomplete.
  *
  * Hosts that need bulletproof regex safety should install `rg` —
  * ripgrep uses RE2 internally and has no backtracking.
@@ -1044,6 +1053,58 @@ function compileFallbackRegex(pattern: string): RegExp {
  * diagnostic skip-sentinels (Codex P2 [43]). */
 type FallbackGrepResult = { matches: string[]; skipped: string[] };
 
+const FALLBACK_GREP_TIMEOUT_NOTICE = `[results may be incomplete: the search stopped after ${FALLBACK_GREP_BUDGET_MS / 1000} s. Narrow the path or glob, or simplify the pattern]`;
+
+/** A line number, starting at 1, and the text of that line. */
+type LineMatch = [line: number, text: string];
+
+/** Plain JavaScript, so it runs without a file of its own in every bundle format. */
+const LINE_MATCHER_SOURCE = `
+const { parentPort, workerData: rx } = require('node:worker_threads');
+parentPort.on('message', ({ content, limit }) => {
+  const found = [];
+  const lines = content.split('\\n');
+  for (let i = 0; i < lines.length && found.length < limit; i++) {
+    if (rx.test(lines[i])) found.push([i + 1, lines[i]]);
+  }
+  parentPort.postMessage(found);
+});
+`;
+
+interface LineMatcher {
+  /** Resolves to `undefined` when time ran out. */
+  match(content: string, limit: number): Promise<LineMatch[] | undefined>;
+  stop(): void;
+}
+
+/** Matches lines off the main thread until `signal` aborts. */
+function createLineMatcher(rx: RegExp, signal: AbortSignal): LineMatcher {
+  let worker: Worker | undefined;
+  return {
+    match: async (content, limit): Promise<LineMatch[] | undefined> => {
+      worker ??= new Worker(LINE_MATCHER_SOURCE, {
+        eval: true,
+        workerData: rx,
+        execArgv: [],
+        env: {},
+      });
+      worker.postMessage({ content, limit });
+      try {
+        const [found]: LineMatch[][] = await once(worker, 'message', {
+          signal,
+        });
+        return found;
+      } catch (error) {
+        if (signal.aborted) return undefined;
+        throw error;
+      }
+    },
+    stop: (): void => {
+      void worker?.terminate();
+    },
+  };
+}
+
 /** Renders fallback-grep output: real matches first, skip diagnostics appended. */
 function formatFallbackGrepDisplay(result: FallbackGrepResult): string {
   if (result.matches.length > 0) {
@@ -1083,18 +1144,17 @@ function capFallbackGrepDisplay(
   return skipText === '' ? matchText : `${matchText}\n${skipText}`;
 }
 
-async function fallbackGrep(
+async function grepFiles(
   root: string,
-  pattern: string,
+  matcher: LineMatcher,
   globFilter: string | undefined,
   maxResults: number,
   fs: import('./workspaceFS').WorkspaceFS
 ): Promise<FallbackGrepResult> {
-  const rx = compileFallbackRegex(pattern);
   const deadline = Date.now() + FALLBACK_GREP_BUDGET_MS;
-  const globRx =
+  const matchesGlob =
     globFilter != null && globFilter !== ''
-      ? globToRegExp(globFilter)
+      ? compileGlob(globFilter)
       : undefined;
   const matches: string[] = [];
   // Track skipped (oversize) files separately so they don't consume
@@ -1105,17 +1165,21 @@ async function fallbackGrep(
   // scanned. Now diagnostics are appended after real matches and
   // independent of the budget.
   const skippedDiagnostics: string[] = [];
+  const outOfTime = (): FallbackGrepResult => ({
+    matches,
+    skipped: [FALLBACK_GREP_TIMEOUT_NOTICE, ...skippedDiagnostics],
+  });
   for await (const file of walkFiles(root, fs)) {
     if (Date.now() > deadline) {
       // Wall-clock budget exceeded — return partial results rather
       // than letting a slow pattern hang the Run.
-      return { matches, skipped: skippedDiagnostics };
+      return outOfTime();
     }
-    if (globRx != null) {
+    if (matchesGlob != null) {
       const rel = file.startsWith(root + '/')
         ? file.slice(root.length + 1)
         : file;
-      if (!globRx.test(rel)) {
+      if (!matchesGlob(rel)) {
         continue;
       }
     }
@@ -1157,19 +1221,38 @@ async function fallbackGrep(
     // Re-check the deadline AFTER the read — a slow disk on one
     // file can blow the budget without us noticing.
     if (Date.now() > deadline) {
-      return { matches, skipped: skippedDiagnostics };
+      return outOfTime();
     }
-    const lines = content.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (rx.test(lines[i])) {
-        matches.push(`${file}:${i + 1}:${lines[i]}`);
-        if (matches.length >= maxResults) {
-          return { matches, skipped: skippedDiagnostics };
-        }
-      }
+    const found = await matcher.match(content, maxResults - matches.length);
+    if (found == null) {
+      return outOfTime();
+    }
+    for (const [line, text] of found) {
+      matches.push(`${file}:${line}:${text}`);
+    }
+    if (matches.length >= maxResults) {
+      return { matches, skipped: skippedDiagnostics };
     }
   }
   return { matches, skipped: skippedDiagnostics };
+}
+
+async function fallbackGrep(
+  root: string,
+  pattern: string,
+  globFilter: string | undefined,
+  maxResults: number,
+  fs: import('./workspaceFS').WorkspaceFS
+): Promise<FallbackGrepResult> {
+  const matcher = createLineMatcher(
+    compileFallbackRegex(pattern),
+    AbortSignal.timeout(FALLBACK_GREP_BUDGET_MS)
+  );
+  try {
+    return await grepFiles(root, matcher, globFilter, maxResults, fs);
+  } finally {
+    matcher.stop();
+  }
 }
 
 async function fallbackGlob(
@@ -1178,13 +1261,13 @@ async function fallbackGlob(
   maxResults: number,
   fs: import('./workspaceFS').WorkspaceFS
 ): Promise<string[]> {
-  const rx = globToRegExp(pattern);
+  const matchesGlob = compileGlob(pattern);
   const out: string[] = [];
   for await (const file of walkFiles(root, fs)) {
     const rel = file.startsWith(root + '/')
       ? file.slice(root.length + 1)
       : file;
-    if (rx.test(rel)) {
+    if (matchesGlob(rel)) {
       out.push(file);
       if (out.length >= maxResults) {
         break;
