@@ -180,6 +180,7 @@ import { stableStringify } from '@/tools/eagerEventExecution';
 import { convertInjectedMessages } from '@/messages/injected';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { composeAbortSignals } from '@/utils/misc';
+import { withParentLangfuseRun } from '@/langfuse';
 import { HandlerRegistry } from '@/events';
 import { sleep } from '@/utils/run';
 
@@ -1097,6 +1098,14 @@ export type SubagentExecuteParams = {
    * rather than sharing parent's host context.
    */
   parentConfigurable?: Record<string, unknown>;
+  /**
+   * Callbacks of the parent `subagent` tool invocation. Their Langfuse
+   * handlers trace the child run beneath that invocation's observation, so a
+   * subagent's model and tool calls nest under the call that started them;
+   * no other parent handler reaches the child. Ignored when a child agent
+   * has Langfuse settings of its own: its run keeps its own tracing.
+   */
+  parentCallbacks?: Callbacks;
   /** Dedicated hook session used by a detached task. @internal */
   hookSessionId?: string;
   /** Process-local task controls consumed by the child graph. @internal */
@@ -1628,6 +1637,8 @@ export class SubagentExecutor {
           ...params,
           signal: undefined,
           breaker: undefined,
+          /** The parent's call has returned by the time a task runs. */
+          parentCallbacks: undefined,
           hookSessionId: taskHookSessionId,
           taskRuntime: runtime,
           parentConfigurable: {
@@ -3368,7 +3379,16 @@ export class SubagentExecutor {
           })
         );
       }
-      const callbacks: Callbacks = callbackHandlers;
+      /**
+       * A child agent with its own Langfuse settings may export elsewhere or
+       * redact differently, so only children on the run's settings are traced
+       * through the parent's handlers.
+       */
+      const callbacks: Callbacks = childPlan.agents.every(
+        (agent) => agent.langfuse == null
+      )
+        ? withParentLangfuseRun(callbackHandlers, params.parentCallbacks)
+        : callbackHandlers;
       /**
        * Inherit the parent's host `configurable` while binding LangGraph's
        * checkpoint identity to a stable child id derived from the durable

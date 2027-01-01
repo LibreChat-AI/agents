@@ -319,7 +319,10 @@ function expectNoCrossTenantTrace({
   );
 }
 
-function createAgent(tenantId: string): t.AgentInputs {
+function createAgent(
+  tenantId: string,
+  researcherLangfuse?: t.LangfuseConfig
+): t.AgentInputs {
   return {
     agentId: 'parent',
     name: `Parent ${tenantId}`,
@@ -340,6 +343,9 @@ function createAgent(tenantId: string): t.AgentInputs {
           clientOptions: { modelName: 'gpt-4o-mini', apiKey: 'test-key' },
           instructions: 'Answer delegated tasks briefly.',
           maxContextTokens: 8000,
+          ...(researcherLangfuse == null
+            ? {}
+            : { langfuse: researcherLangfuse }),
         },
       },
     ],
@@ -390,13 +396,16 @@ function createGraphSubagentParent(tenantId: string): t.AgentInputs {
   };
 }
 
-async function runTenantFlow(tenantId: string): Promise<void> {
+async function runTenantFlow(
+  tenantId: string,
+  researcherLangfuse?: t.LangfuseConfig
+): Promise<void> {
   const runId = `routing-${tenantId}`;
   const run = await Run.create<t.IState>({
     runId,
     graphConfig: {
       type: 'standard',
-      agents: [createAgent(tenantId)],
+      agents: [createAgent(tenantId, researcherLangfuse)],
     },
     langfuse: tenantLangfuse(tenantId),
     returnContent: true,
@@ -1733,5 +1742,69 @@ describe('Langfuse per-run routing integration', () => {
         }),
       ])
     );
+  });
+
+  it('traces a subagent run beneath the subagent call that started it', async () => {
+    await runTenantFlow('tenant-subagent-tree');
+
+    const traceId = traceIdFromSeed('routing-tenant-subagent-tree');
+    const starts = startsForTenant('tenant-subagent-tree').filter(
+      (record) => record.traceId === traceId
+    );
+    const byId = new Map(starts.map((record) => [record.spanId, record]));
+    const ancestorsOf = (record: SpanStartRecord): string[] => {
+      const names: string[] = [];
+      let parent = byId.get(record.parentSpanId ?? '');
+      while (parent != null) {
+        names.push(parent.name);
+        parent = byId.get(parent.parentSpanId ?? '');
+      }
+      return names;
+    };
+
+    expect(
+      starts.filter((record) => record.parentSpanId == null).map((r) => r.name)
+    ).toEqual(['AgentGraph']);
+    const childRoot = starts.find(
+      (record) => record.name === 'subagent:researcher'
+    );
+    expect(byId.get(childRoot?.parentSpanId ?? '')?.name).toBe(
+      Constants.SUBAGENT
+    );
+    const childModel = starts.find(
+      (record) => record.name === 'RoutingProviderFakeChatModel'
+    );
+    expect(childModel).toBeDefined();
+    expect(ancestorsOf(childModel as SpanStartRecord)).toEqual(
+      expect.arrayContaining(['subagent:researcher', Constants.SUBAGENT])
+    );
+  });
+
+  it('keeps the tracing of a subagent with Langfuse settings of its own', async () => {
+    await runTenantFlow(
+      'tenant-parent-only',
+      tenantLangfuse('tenant-researcher')
+    );
+
+    const runTraceId = traceIdFromSeed('routing-tenant-parent-only');
+    const parentStarts = startsForTenant('tenant-parent-only').filter(
+      (record) => record.traceId === runTraceId
+    );
+    expect(parentStarts.some((record) => record.name === 'AgentGraph')).toBe(
+      true
+    );
+    expect(
+      parentStarts.some((record) => record.name === 'subagent:researcher')
+    ).toBe(false);
+    expect(
+      parentStarts.some(
+        (record) => record.name === 'RoutingProviderFakeChatModel'
+      )
+    ).toBe(false);
+    expect(
+      startsForTenant('tenant-researcher').some(
+        (record) => record.name === 'RoutingProviderFakeChatModel'
+      )
+    ).toBe(true);
   });
 });
