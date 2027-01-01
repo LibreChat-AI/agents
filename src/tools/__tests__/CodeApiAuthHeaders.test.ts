@@ -1316,7 +1316,7 @@ describe('CodeAPI auth header injection', () => {
     expect(new CodeApiRequestError(message).retryable).toBe(false);
   });
 
-  it.each([404, 409, 415, 451])(
+  it.each([404, 405, 410, 415])(
     'does not invite a repeat of a request refused with %i',
     async (status) => {
       const message = await buildCodeApiHttpErrorMessage(
@@ -1344,6 +1344,12 @@ describe('CodeAPI auth header injection', () => {
     [429, '', 'soon', `${limited} Please retry shortly.`],
     [503, '', '7', `${unavailable} Retry after 7 seconds.`],
     [503, '', null, unavailable],
+    [408, '', null, unavailable],
+    [408, '', '7', `${unavailable} Retry after 7 seconds.`],
+    [409, '', null, unavailable],
+    [409, '', '7', `${unavailable} Retry after 7 seconds.`],
+    [423, '', null, unavailable],
+    [425, '', null, unavailable],
     [500, '', '7', unavailable],
   ])(
     'answers %i with body %j and Retry-After %j',

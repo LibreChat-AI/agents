@@ -145,6 +145,9 @@ type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
 
 const MAX_RETRY_AFTER_SECONDS = 3600;
 
+/** Refusals that can pass on a new try, unlike every other 4xx. */
+const RETRYABLE_REFUSALS: ReadonlySet<number> = new Set([408, 409, 423, 425]);
+
 export const CODE_API_UNAVAILABLE_ERROR_MESSAGE =
   'Code execution is temporarily unavailable. Please retry.';
 export const CODE_API_AUTHORIZATION_ERROR_MESSAGE =
@@ -467,10 +470,11 @@ export async function buildCodeApiHttpErrorMessage(
   if (response.status === 413) {
     return CODE_API_REQUEST_TOO_LARGE_ERROR_MESSAGE;
   }
-  if (response.status >= 400 && response.status < 500) {
+  const canPassLater = RETRYABLE_REFUSALS.has(response.status);
+  if (response.status >= 400 && response.status < 500 && !canPassLater) {
     return CODE_API_REFUSED_ERROR_MESSAGE;
   }
-  if (response.status === 503) {
+  if (response.status === 503 || canPassLater) {
     const retryAfterSeconds = getRetryAfterSeconds(responseBody, response);
     if (retryAfterSeconds != null) {
       return `${CODE_API_UNAVAILABLE_ERROR_MESSAGE} Retry after ${retryAfterSeconds} seconds.`;
