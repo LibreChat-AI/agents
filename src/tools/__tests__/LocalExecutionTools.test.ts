@@ -899,7 +899,8 @@ describe('local search fallback', () => {
     const cwd = await createTempDir();
     await mkdir(join(cwd, 'later'));
     await fsWriteFile(join(cwd, 'a.txt'), 'first\nan x here\n');
-    await fsWriteFile(join(cwd, 'later', 'b.txt'), 'a'.repeat(600));
+    /** The pattern needs days for a line this long, on any machine. */
+    await fsWriteFile(join(cwd, 'later', 'b.txt'), 'a'.repeat(10_000));
 
     const { text, elapsed, longestPause } = await search('grep_search', cwd, {
       pattern: '.*.*.*x',

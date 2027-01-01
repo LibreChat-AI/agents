@@ -39,6 +39,11 @@ import {
   stripUnsupportedAssistantPrefill,
 } from './utils/message_inputs';
 import {
+  THINKING_BINDING_BETA,
+  isThinkingRejection,
+  withoutReturnedThinking,
+} from './utils/thinkingRetry';
+import {
   bindsThinkingByDefault,
   isAdaptiveOnlyModel,
   rejectsForcedToolUse,
@@ -77,9 +82,11 @@ type BoundThinkingConfig = Anthropic.ThinkingConfigParam & {
   block_binding: { prefix_mismatch_behavior: 'drop_block' };
 };
 
-/** The `block_binding` field is a 400 without this beta header, so they are sent together. */
-const THINKING_BINDING_BETA =
-  'thinking-binding-controls-2026-08-01' as AnthropicBeta;
+/**
+ * Options whose requests had returned thinking rejected. A run builds a model per step from the
+ * same options, so its later steps leave the thinking out at once.
+ */
+const rejectedOptions = new WeakSet<object>();
 
 const ANTHROPIC_TOOL_BETAS: Partial<Record<string, AnthropicBeta>> = {
   tool_search_tool_regex_20251119: 'advanced-tool-use-2025-11-20',
@@ -525,12 +532,14 @@ export class CustomAnthropic extends ChatAnthropicMessages {
   dropMismatchedThinkingBlocks?: boolean;
   /** A client the host builds itself (Vertex AI) owns its headers. */
   private readonly hasHostClient: boolean;
+  private readonly options: object;
   constructor(fields?: CustomAnthropicInput) {
     super(fields);
     if (fields?.maxTokens == null) {
       this.maxTokens = resolveDefaultMaxTokens(this.model, this.maxTokens);
     }
     this.hasHostClient = fields?.createClient != null;
+    this.options = fields ?? this;
     // Summaries, pruning and tool changes edit earlier turns, which these
     // models may answer with a 400 unless told to drop the affected blocks.
     this.dropMismatchedThinkingBlocks =
@@ -757,9 +766,9 @@ export class CustomAnthropic extends ChatAnthropicMessages {
     request: AnthropicStreamingMessageCreateParams,
     options?: AnthropicRequestOptions
   ): ReturnType<ChatAnthropicMessages['createStreamWithRetry']> {
-    return super.createStreamWithRetry(
+    return this.sendOnceMoreWithoutThinking(
       stripUnsupportedAssistantPrefill(request),
-      options
+      (params) => super.createStreamWithRetry(params, options)
     );
   }
 
@@ -767,10 +776,37 @@ export class CustomAnthropic extends ChatAnthropicMessages {
     request: AnthropicMessageCreateParams,
     options: AnthropicRequestOptions
   ): ReturnType<ChatAnthropicMessages['completionWithRetry']> {
-    return super.completionWithRetry(
+    return this.sendOnceMoreWithoutThinking(
       stripUnsupportedAssistantPrefill(request),
-      options
+      (params) => super.completionWithRetry(params, options)
     );
+  }
+
+  /**
+   * Sends a request again once, without returned thinking, when the provider rejected that
+   * thinking or the fields that bind it. `send` settles before any output is read.
+   */
+  private async sendOnceMoreWithoutThinking<
+    P extends
+      | AnthropicMessageCreateParams
+      | AnthropicStreamingMessageCreateParams,
+    R,
+  >(request: P, send: (request: P) => Promise<R>): Promise<R> {
+    const first = rejectedOptions.has(this.options)
+      ? withoutReturnedThinking(request)
+      : request;
+    try {
+      return await send(first);
+    } catch (error) {
+      const second = isThinkingRejection(error)
+        ? withoutReturnedThinking(first)
+        : first;
+      if (second === first) {
+        throw error;
+      }
+      rejectedOptions.add(this.options);
+      return send(second);
+    }
   }
 
   /**
