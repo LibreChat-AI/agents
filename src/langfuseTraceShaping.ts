@@ -9,6 +9,7 @@ import {
   REASONING_LABEL_RUN_NAME,
   ACTIVITY_PHASE_RUN_NAME,
   ACTIVITY_PHASE_LABEL_RUN_NAME,
+  LANGFUSE_AGENT_NODE_METADATA_KEY,
 } from '@/common';
 import { LANGFUSE_OPERATION_METADATA_KEY } from '@/langfuseOperation';
 
@@ -156,9 +157,7 @@ function redactCompactionSemanticIndexValue(
 
 function redactCompactionSemanticIndexInput(span: MutableSpan): void {
   const entryCount =
-    span.attributes[
-      OBSERVATION_METADATA_COMPACTION_SEMANTIC_INDEX_ENTRIES
-    ];
+    span.attributes[OBSERVATION_METADATA_COMPACTION_SEMANTIC_INDEX_ENTRIES];
   const numericEntryCount = Number(entryCount);
   if (!Number.isFinite(numericEntryCount) || numericEntryCount <= 0) {
     return;
@@ -665,21 +664,38 @@ function extractEphemeralAgentSender(name: string): string | undefined {
   return sender === '' ? undefined : sender;
 }
 
+/** The agent name the graph attached to this node, then removed: descendants
+ *  inherit node metadata, so it only counts on the node it was written for. */
+function takeAgentNodeName(span: MutableSpan): string | undefined {
+  const key = `${LangfuseOtelSpanAttributes.OBSERVATION_METADATA}.${LANGFUSE_AGENT_NODE_METADATA_KEY}`;
+  const value = parseAttributeValue(span.attributes[key]);
+  delete span.attributes[key];
+  return isRecord(value) &&
+    value.id === span.name &&
+    typeof value.name === 'string'
+    ? value.name
+    : undefined;
+}
+
 /** Workflow-agent node spans are always children of the run's root chain and
  *  always carry `langgraph_node` metadata equal to their name, so host-named
  *  run roots (`LibreChat Agent: <name>`) and ordinary chains that merely look
  *  like encoded ids (`pipeline__stage___EU`) are never rename candidates.
- *  Successful decodes become `agent` observations, matching the inner
- *  `agent=<id>` node shaping. */
-function shapeEphemeralAgentNodeSpan(span: MutableSpan): void {
+ *  An ephemeral id names itself; any other id takes the agent's name. Renamed
+ *  nodes become `agent` observations, matching the inner `agent=<id>` node
+ *  shaping. */
+function shapeWorkflowAgentNodeSpan(
+  span: MutableSpan,
+  agentName: string | undefined
+): void {
   if (isToolSpan(span) || isRootSpan(span) || !isWorkflowNodeSpan(span)) {
     return;
   }
-  const sender = extractEphemeralAgentSender(span.name);
-  if (sender == null) {
+  const name = extractEphemeralAgentSender(span.name) ?? agentName;
+  if (name == null) {
     return;
   }
-  span.name = sender;
+  span.name = name;
   span.attributes[LangfuseOtelSpanAttributes.OBSERVATION_TYPE] =
     ROOT_OBSERVATION_TYPE;
 }
@@ -717,8 +733,8 @@ function shapeRootObservationType(span: MutableSpan): void {
  * Reshapes spans per Langfuse-team feedback before export:
  * - `agent=<id>` / `tools=<id>` node names carry the ephemeral agent id
  *   (`provider__model`) — strip it so switching models doesn't break
- *   name-based logic (item 1). The outer workflow node is named with the
- *   bare agent id; ephemeral ids reduce to their stable sender name.
+ *   name-based logic (item 1). The outer workflow node is named after the
+ *   agent; ephemeral ids reduce to their stable sender name.
  * - Graph and prompt-to-model framework names become stable SDK operations:
  *   `AgentGraph` / `MultiAgentGraph` and `AgentModelCall`.
  * - LLM generation spans keep the provider client class name (`ChatOpenAI`,
@@ -738,6 +754,7 @@ export function shapeLangfuseSpan(span: ReadableSpan): void {
   delete mutable.attributes[DEPRECATED_TRACE_INPUT_ATTRIBUTE];
   delete mutable.attributes[DEPRECATED_TRACE_OUTPUT_ATTRIBUTE];
   redactCompactionSemanticIndexInput(mutable);
+  const agentNodeName = takeAgentNodeName(mutable);
   const isGraphObservation = isGraphSpan(mutable);
   if (mutable.name.startsWith(LANGGRAPH_AGENT_NODE_PREFIX)) {
     shapeAgentNodeSpan(mutable);
@@ -752,7 +769,7 @@ export function shapeLangfuseSpan(span: ReadableSpan): void {
   } else if (isGenerationSpan(mutable)) {
     shapeGenerationSpan(mutable);
   } else {
-    shapeEphemeralAgentNodeSpan(mutable);
+    shapeWorkflowAgentNodeSpan(mutable, agentNodeName);
   }
   if (!isRootSpan(span)) {
     if (isGraphObservation) {

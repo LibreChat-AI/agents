@@ -67,6 +67,8 @@ export const DEFAULT_RECURSION_LIMIT = 50;
 export const STANDARD_GRAPH_RUN_NAME = 'AgentGraph';
 export const MULTI_AGENT_GRAPH_RUN_NAME = 'MultiAgentGraph';
 export const AGENT_MODEL_CALL_RUN_NAME = 'AgentModelCall';
+/** Node metadata that names an agent's workflow span; removed again before export. */
+export const LANGFUSE_AGENT_NODE_METADATA_KEY = 'librechat.sdk.agent_node';
 export const ACTIVITY_LABEL_RUN_NAME = 'StepLabel';
 export const REASONING_LABEL_RUN_NAME = 'ReasoningLabel';
 export const ACTIVITY_PHASE_RUN_NAME = 'MultiStepLabel';

@@ -114,6 +114,7 @@ import {
   StepTypes,
   STANDARD_GRAPH_RUN_NAME,
   AGENT_MODEL_CALL_RUN_NAME,
+  LANGFUSE_AGENT_NODE_METADATA_KEY,
   PREEMPT_BOUNDARY_HOOK_TIMEOUT_MS,
 } from '@/common';
 import {
@@ -6714,6 +6715,19 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     );
   }
 
+  /** Lets trace export name an agent's workflow node after the agent. */
+  protected agentNodeOptions(agentId: string): {
+    metadata?: Record<string, { id: string; name: string }>;
+  } {
+    const name = this.agentContexts.get(agentId)?.name?.trim();
+    if (name == null || name === '') {
+      return {};
+    }
+    return {
+      metadata: { [LANGFUSE_AGENT_NODE_METADATA_KEY]: { id: agentId, name } },
+    };
+  }
+
   createWorkflow(): t.CompiledStateWorkflow {
     this.hasCompiledCheckpointer = this.compileOptions?.checkpointer != null;
     if (
@@ -6806,7 +6820,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
               t.AgentSubgraphState,
               Partial<t.AgentSubgraphState>
             >),
-        { ends: [END] }
+        { ends: [END], ...this.agentNodeOptions(this.defaultAgentId) }
       )
       .addEdge(START, this.defaultAgentId);
 
