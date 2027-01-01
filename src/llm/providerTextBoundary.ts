@@ -36,6 +36,10 @@ import {
   ProviderTextProtectionError,
 } from '@/protection/providerText';
 import {
+  OPENAI_TOOL_CALL_SIGNATURE_ORIGIN_KEY,
+  isToolCallSignatureOrigin,
+} from '@/llm/openai/streamMetadata';
+import {
   GEMINI_PARTS,
   GEMINI_REPLAY_UNSUPPORTED,
   isGeminiReplayParts,
@@ -185,6 +189,8 @@ function validateMetadata(
       valid =
         hasKeys(value, ['kind', 'id', 'index']) &&
         getStreamedToolCallSeal(metadata) != null;
+    } else if (key === OPENAI_TOOL_CALL_SIGNATURE_ORIGIN_KEY) {
+      valid = isToolCallSignatureOrigin(value);
     } else if (key === 'messageStart') {
       valid = hasKeys(value, ['role']) && value.role === 'assistant';
     } else if (key === 'messageStop') {
