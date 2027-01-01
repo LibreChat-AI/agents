@@ -39,6 +39,7 @@ import {
   appendExecutionArtifactFileSummary,
   stripCodeSessionFileSummary,
 } from '../CodeSessionFileSummary';
+import { ToolMessage } from '@/langchain/messages';
 import { HookRegistry } from '@/hooks';
 import { Constants } from '@/common';
 
@@ -479,6 +480,72 @@ describe('ProgrammaticToolCalling', () => {
       expect(results[0].result.temperature).toBe(65);
       expect(results[1].result.temperature).toBe(75);
       expect(results[2].result.temperature).toBe(55);
+    });
+
+    it('reports returned tool errors without reinterpreting business data', async () => {
+      const failure = new ToolMessage({
+        tool_call_id: 'inner',
+        content: 'Invalid date',
+        status: 'error',
+      });
+      const mcpError = {
+        isError: true,
+        content: [{ type: 'text', text: 'Invalid date' }],
+      };
+      const business = {
+        status: 'error',
+        isError: true,
+        error: 'last job failed',
+      };
+      const responses = [
+        failure,
+        [failure, {}],
+        failure.toJSON(),
+        mcpError,
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32602, message: 'Invalid date' },
+        },
+        business,
+        [JSON.stringify(mcpError), {}],
+        { content: [], structuredContent: mcpError },
+        new ToolMessage({
+          tool_call_id: 'next',
+          content: 'ok',
+          status: 'success',
+        }),
+      ];
+      const probe = Object.assign(
+        tool(async ({ index }) => responses[index], {
+          name: 'probe',
+          description: 'fixture',
+          schema: z.object({ index: z.number() }),
+        }),
+        { mcp: true }
+      );
+      const calls = responses.map((_, index) => ({
+        id: String(index),
+        name: probe.name,
+        input: { index },
+      }));
+      const results = await executeTools(calls, new Map([[probe.name, probe]]));
+      expect(results.filter((r) => r.is_error).map((r) => r.call_id)).toEqual([
+        '0',
+        '1',
+        '2',
+        '3',
+        '4',
+      ]);
+      expect(results[1].result).toBe(failure);
+      expect(results[1].error_message).toBe('Tool reported an error.');
+      expect(results[6].result).toEqual(mcpError);
+      probe.mcp = false;
+      const plain = await executeTools(
+        [calls[0], calls[3]],
+        new Map([[probe.name, probe]])
+      );
+      expect(plain.map((r) => r.is_error)).toEqual([true, false]);
     });
 
     it('handles tool not found error', async () => {
