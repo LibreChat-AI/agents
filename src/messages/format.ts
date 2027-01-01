@@ -3483,9 +3483,6 @@ export const formatAgentMessages = (
       continue;
     }
 
-    // For assistant messages, track the starting index before processing
-    const startMessageIndex = messages.length;
-
     /**
      * If tools set is provided, process tool_calls:
      * - Keep valid tool_calls (tools in the set, SDK-managed, or dynamically discovered)
@@ -3501,7 +3498,8 @@ export const formatAgentMessages = (
         getBoundedProviderPairingArrayProperty(message, 'content'),
         sourceContentPartOffset
       );
-    let pendingSkillNames: Set<string> | undefined;
+    /** Skill loads of this message, by the id of their tool call. */
+    let skillCalls: Map<string, string> | undefined;
     if (discoveredTools) {
       const content = message.content;
       if (content != null && Array.isArray(content)) {
@@ -3583,7 +3581,10 @@ export const formatAgentMessages = (
             ) {
               const skillName = extractSkillName(resolvedArgs) ?? '';
               if (skillName) {
-                (pendingSkillNames ??= new Set()).add(skillName);
+                (skillCalls ??= new Map()).set(
+                  part.tool_call.id ?? '',
+                  skillName
+                );
               }
             }
           } else if (
@@ -3645,7 +3646,7 @@ export const formatAgentMessages = (
           }
           const skillName = extractSkillName(resolvedArgs) ?? '';
           if (skillName) {
-            (pendingSkillNames ??= new Set()).add(skillName);
+            (skillCalls ??= new Map()).set(part.tool_call.id ?? '', skillName);
           }
         }
       }
@@ -3723,47 +3724,52 @@ export const formatAgentMessages = (
     if (formattedMessages.length > 0) {
       flushSteerAnchor(formattedMessages[0]);
     }
+    const resultIndices: number[] = [];
+    /** Skills the current batch of tool results loaded, whose bodies follow its last result. */
+    const loadedSkills = new Set<string>();
+    const emitSkillBodies = (): void => {
+      for (const skillName of loadedSkills) {
+        const body = skills?.get(skillName) ?? '';
+        if (!body || options?.skipSkillBodyNames?.has(skillName) === true) {
+          continue;
+        }
+        const skillMessage = withMessageRole(
+          new HumanMessage({
+            content: body,
+            additional_kwargs: {
+              role: 'user',
+              isMeta: true,
+              source: 'skill',
+              skillName,
+            },
+          }),
+          'user'
+        );
+        stampSourceMessageIdentity(skillMessage, undefined, 0, 'synthetic');
+        emitFormattedMessage(skillMessage);
+      }
+      loadedSkills.clear();
+    };
     for (const formattedMessage of formattedMessages) {
+      const isToolResult = formattedMessage instanceof ToolMessage;
+      if (!isToolResult) {
+        emitSkillBodies();
+      }
+      /** Skill bodies get no index, so they take no share of the assistant's token count. */
+      resultIndices.push(messages.length);
       emitFormattedMessage(formattedMessage);
+      const skillName = isToolResult
+        ? skillCalls?.get(formattedMessage.tool_call_id)
+        : undefined;
+      if (skillName != null) {
+        loadedSkills.add(skillName);
+      }
     }
+    emitSkillBodies();
     if (endsWithSteerMessage(formattedMessages)) {
       pendingSteerAnchor = true;
     }
 
-    // Capture index range BEFORE skill body injection so injected
-    // HumanMessages are excluded from the assistant's token distribution.
-    const endMessageIndex = messages.length;
-
-    if (pendingSkillNames?.size != null && pendingSkillNames.size > 0) {
-      const skipSkillBodyNames = options?.skipSkillBodyNames;
-      for (const skillName of pendingSkillNames) {
-        if (skipSkillBodyNames != null && skipSkillBodyNames.has(skillName)) {
-          continue;
-        }
-        const body = skills?.get(skillName) ?? '';
-        if (body) {
-          const skillMessage = withMessageRole(
-            new HumanMessage({
-              content: body,
-              additional_kwargs: {
-                role: 'user',
-                isMeta: true,
-                source: 'skill',
-                skillName,
-              },
-            }),
-            'user'
-          );
-          stampSourceMessageIdentity(skillMessage, undefined, 0, 'synthetic');
-          emitFormattedMessage(skillMessage);
-        }
-      }
-    }
-
-    const resultIndices = [];
-    for (let j = startMessageIndex; j < endMessageIndex; j++) {
-      resultIndices.push(j);
-    }
     indexMapping[i] = resultIndices;
   }
 
