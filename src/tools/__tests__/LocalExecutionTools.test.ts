@@ -13,6 +13,7 @@ import {
   jest,
 } from '@jest/globals';
 import {
+  mkdir,
   mkdtemp,
   rm,
   stat,
@@ -859,6 +860,102 @@ describe('local search fallback', () => {
     const result = await grepTool!.invoke({ pattern: 'needle' });
     expect(String(result)).toContain('a.ts');
     expect(String(result)).toContain('needle');
+  });
+
+  const search = async (
+    name: string,
+    cwd: string,
+    args: Record<string, unknown>
+  ): Promise<{ text: string; elapsed: number; longestPause: number }> => {
+    const { tools } = createLocalCodingToolBundle({
+      cwd,
+      env: { PATH: '/nonexistent' },
+    });
+    const start = performance.now();
+    let last = start;
+    let longestPause = 0;
+    const tick = (): void => {
+      const now = performance.now();
+      longestPause = Math.max(longestPause, now - last);
+      last = now;
+    };
+    const timer = setInterval(tick, 10);
+    try {
+      const result = await tools
+        .find((candidate) => candidate.name === name)!
+        .invoke(args);
+      tick();
+      return {
+        text: String(result),
+        elapsed: performance.now() - start,
+        longestPause,
+      };
+    } finally {
+      clearInterval(timer);
+    }
+  };
+
+  it('ends within its time limit and keeps what it found', async () => {
+    const cwd = await createTempDir();
+    await mkdir(join(cwd, 'later'));
+    await fsWriteFile(join(cwd, 'a.txt'), 'first\nan x here\n');
+    await fsWriteFile(join(cwd, 'later', 'b.txt'), 'a'.repeat(600));
+
+    const { text, elapsed, longestPause } = await search('grep_search', cwd, {
+      pattern: '.*.*.*x',
+    });
+
+    expect(text).toContain('a.txt:2:an x here');
+    expect(text).toContain('results may be incomplete');
+    expect(elapsed).toBeLessThan(8_000);
+    expect(longestPause).toBeLessThan(1_000);
+  });
+
+  it.each([
+    ['grep_search', { pattern: 'needle', glob: '**/**/**/**/**/*.ts' }],
+    ['glob_search', { pattern: '**/**/**/**/**/*.ts' }],
+  ])('%s ends in time with many wildcards in a glob', async (name, args) => {
+    const cwd = await createTempDir();
+    const long = `${'long-name-'.repeat(12)}.txt`;
+    await fsWriteFile(join(cwd, long), 'needle\n');
+    await fsWriteFile(join(cwd, 'a.ts'), 'needle\n');
+
+    const { text, longestPause } = await search(name, cwd, args);
+
+    expect(text).toContain('a.ts');
+    expect(text).not.toContain(long);
+    expect(longestPause).toBeLessThan(1_000);
+  });
+
+  it.each([
+    ['*.ts', ['a.ts', 'b+(1).ts']],
+    ['**/*.ts', ['a.ts', 'b+(1).ts', 'src/c.ts', 'src/deep/d.ts']],
+    ['src/*', ['src/c.ts', 'src/e.js']],
+    ['src/**', ['src/c.ts', 'src/deep/d.ts', 'src/e.js']],
+    ['**', ['a.ts', 'b+(1).ts', 'src/c.ts', 'src/deep/d.ts', 'src/e.js']],
+    ['?.ts', ['a.ts']],
+    ['src?c.ts', []],
+    ['b+(1).*', ['b+(1).ts']],
+    ['a.t', []],
+    ['.ts', []],
+  ])('glob %s matches the same files as before', async (pattern, expected) => {
+    const cwd = await createTempDir();
+    await mkdir(join(cwd, 'src', 'deep'), { recursive: true });
+    for (const file of [
+      'a.ts',
+      'b+(1).ts',
+      'src/c.ts',
+      'src/e.js',
+      'src/deep/d.ts',
+    ])
+      await fsWriteFile(join(cwd, file), 'x\n');
+
+    const { text } = await search('glob_search', cwd, { pattern });
+
+    const found = text.split('\n').filter((line) => line.startsWith(cwd));
+    expect(found.map((file) => file.slice(cwd.length + 1)).sort()).toEqual(
+      expected
+    );
   });
 });
 

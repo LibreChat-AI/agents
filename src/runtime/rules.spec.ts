@@ -535,6 +535,28 @@ describe('answers of a person to the calls of a worker', () => {
     expect(ran).toEqual([reference]);
   });
 
+  it.each<[string, RemoteSdkResumeState['pause']]>([
+    [
+      'a plain question',
+      { type: 'ask_user_question', question: { question: 'Which one?' } },
+    ],
+    [
+      'an approval without calls',
+      { type: 'tool_approval', action_requests: [], review_configs: [] },
+    ],
+  ])('takes no approval from the answer to %s', async (_name, pause) => {
+    for (const resume of [{ answer: 'b' }, [{ type: 'approve' }]]) {
+      const { ran, failed } = await play(review, {
+        judge: ask,
+        humanInTheLoop,
+        resume,
+        pause,
+      });
+      expect(failed).toBeUndefined();
+      expect(ran).toEqual([]);
+    }
+  });
+
   it('finds the edited call in a list, whichever call is judged first', async () => {
     const edited = { ...reference, count: 7 };
     const { ran } = await play(

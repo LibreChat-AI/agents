@@ -72,6 +72,7 @@ function readAnswers(
     if (Array.isArray(value)) {
       value.forEach((decision, index) => {
         if (!isDecision(decision)) return;
+        if (pause?.type === 'ask_user_question') return;
         if (pause?.type !== 'tool_approval') {
           /** The worker answers the other calls itself and never sends them. */
           if (decision.type === 'approve' || decision.type === 'edit')

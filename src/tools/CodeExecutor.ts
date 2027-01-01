@@ -2,6 +2,7 @@ import { config } from 'dotenv';
 import fetch, { RequestInit } from 'node-fetch';
 import { getEnvironmentVariable } from '@langchain/core/utils/env';
 import { tool, DynamicStructuredTool } from '@langchain/core/tools';
+import { parseRetryAfterMs } from '@langchain/core/utils/async_caller';
 import type { Readable } from 'node:stream';
 import type { CodeApiMethod } from '@/tools/diagnostics';
 import type * as t from '@/types';
@@ -153,6 +154,10 @@ export const CODE_API_INVALID_REQUEST_ERROR_MESSAGE =
   'The code execution request was rejected. Please check the tool input and try again.';
 export const CODE_API_RATE_LIMITED_ERROR_MESSAGE =
   'Code execution is temporarily rate-limited. Please retry shortly.';
+export const CODE_API_REQUEST_TOO_LARGE_ERROR_MESSAGE =
+  'The code execution request is too large. Send less in one request, for example by splitting the work into smaller steps.';
+export const CODE_API_REFUSED_ERROR_MESSAGE =
+  'The code execution request was refused. Do not send the same request again.';
 
 const SAFE_CODE_API_EXECUTION_ERROR_DETAILS: Readonly<
   Partial<Record<string, string>>
@@ -230,7 +235,13 @@ export class CodeApiRequestError extends Error {
   }
 }
 
-function getRetryAfterSeconds(responseBody: string): number | undefined {
+function toRetryAfterSeconds(seconds: number): number | undefined {
+  return Number.isFinite(seconds) && seconds > 0
+    ? Math.min(Math.ceil(seconds), MAX_RETRY_AFTER_SECONDS)
+    : undefined;
+}
+
+function getBodyRetryAfterSeconds(responseBody: string): number | undefined {
   try {
     const parsed = JSON.parse(responseBody) as {
       error?: unknown;
@@ -238,19 +249,25 @@ function getRetryAfterSeconds(responseBody: string): number | undefined {
     };
     if (
       parsed.error !== 'rate_limited' ||
-      typeof parsed.retry_after_seconds !== 'number' ||
-      !Number.isFinite(parsed.retry_after_seconds) ||
-      parsed.retry_after_seconds <= 0
+      typeof parsed.retry_after_seconds !== 'number'
     ) {
       return undefined;
     }
-    return Math.min(
-      Math.ceil(parsed.retry_after_seconds),
-      MAX_RETRY_AFTER_SECONDS
-    );
+    return toRetryAfterSeconds(parsed.retry_after_seconds);
   } catch {
     return undefined;
   }
+}
+
+/** The wait the body names, else the one in the `Retry-After` header. */
+function getRetryAfterSeconds(
+  responseBody: string,
+  response: CodeApiErrorResponse
+): number | undefined {
+  const inBody = getBodyRetryAfterSeconds(responseBody);
+  if (inBody != null) return inBody;
+  const waitMs = parseRetryAfterMs(response.headers?.get('retry-after'));
+  return waitMs == null ? undefined : toRetryAfterSeconds(waitMs / 1000);
 }
 
 export function normalizeCodeApiRequestError(
@@ -337,6 +354,7 @@ export function addCodeApiExecutionProfileHeader(
 type CodeApiErrorResponse = {
   status: number;
   text: () => Promise<string>;
+  headers?: { get(name: string): string | null };
   /** node-fetch types this as `NodeJS.ReadableStream`, which does not declare
    * `destroy`; every runtime instance is a `Readable`, and a test double may
    * supply nothing at all. */
@@ -435,7 +453,7 @@ export async function buildCodeApiHttpErrorMessage(
     return capabilityError;
   }
   if (response.status === 429) {
-    const retryAfterSeconds = getRetryAfterSeconds(responseBody);
+    const retryAfterSeconds = getRetryAfterSeconds(responseBody, response);
     return retryAfterSeconds != null
       ? `Code execution is temporarily rate-limited. Retry after ${retryAfterSeconds} seconds.`
       : CODE_API_RATE_LIMITED_ERROR_MESSAGE;
@@ -445,6 +463,18 @@ export async function buildCodeApiHttpErrorMessage(
   }
   if (response.status === 400 || response.status === 422) {
     return CODE_API_INVALID_REQUEST_ERROR_MESSAGE;
+  }
+  if (response.status === 413) {
+    return CODE_API_REQUEST_TOO_LARGE_ERROR_MESSAGE;
+  }
+  if (response.status >= 400 && response.status < 500) {
+    return CODE_API_REFUSED_ERROR_MESSAGE;
+  }
+  if (response.status === 503) {
+    const retryAfterSeconds = getRetryAfterSeconds(responseBody, response);
+    if (retryAfterSeconds != null) {
+      return `${CODE_API_UNAVAILABLE_ERROR_MESSAGE} Retry after ${retryAfterSeconds} seconds.`;
+    }
   }
   return CODE_API_UNAVAILABLE_ERROR_MESSAGE;
 }

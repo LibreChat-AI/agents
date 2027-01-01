@@ -17,6 +17,7 @@ import type {
   EventHandler,
   IState,
   HookEvent,
+  AskUserQuestionInterruptPayload,
   ToolApprovalInterruptPayload,
   ToolInputInterruptPayload,
 } from '@/index';
@@ -176,7 +177,8 @@ export interface RemoteSdkFactoryInput {
 /** What a person was shown before they answered. */
 export type RemoteSdkPause =
   | ToolApprovalInterruptPayload
-  | ToolInputInterruptPayload;
+  | ToolInputInterruptPayload
+  | AskUserQuestionInterruptPayload;
 
 export interface RemoteSdkResumeState {
   content: NonNullable<RemoteSdkSnapshot['content']>;

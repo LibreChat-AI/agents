@@ -18,6 +18,8 @@ import {
 import {
   CodeApiRequestError,
   buildCodeApiHttpErrorMessage,
+  CODE_API_REFUSED_ERROR_MESSAGE,
+  CODE_API_REQUEST_TOO_LARGE_ERROR_MESSAGE,
   createCodeExecutionTool,
   resolveCodeApiAuthHeaders,
 } from '../CodeExecutor';
@@ -95,7 +97,10 @@ function completedResponse(stdout = 'ok'): unknown {
   });
 }
 
-function errorResponse(status: number, body: string): unknown {
+function errorResponse(
+  status: number,
+  body: string
+): { ok: boolean; status: number; text: () => Promise<string> } {
   return {
     ok: false,
     status,
@@ -943,7 +948,7 @@ describe('CodeAPI auth header injection', () => {
 
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain(
-      'Code execution is temporarily unavailable. Please retry.'
+      CODE_API_REFUSED_ERROR_MESSAGE
     );
     expect((error as Error).message).not.toContain('/exec');
     expect((error as Error).message).not.toContain('Cannot POST');
@@ -1299,6 +1304,67 @@ describe('CodeAPI auth header injection', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('asks for less when the request is too large', async () => {
+    const message = await buildCodeApiHttpErrorMessage(
+      'POST',
+      '',
+      errorResponse(413, '')
+    );
+    expect(message).toBe(CODE_API_REQUEST_TOO_LARGE_ERROR_MESSAGE);
+    expect(new CodeApiRequestError(message).retryable).toBe(false);
+  });
+
+  it.each([404, 409, 415, 451])(
+    'does not invite a repeat of a request refused with %i',
+    async (status) => {
+      const message = await buildCodeApiHttpErrorMessage(
+        'POST',
+        '',
+        errorResponse(status, '')
+      );
+      expect(message).toBe(CODE_API_REFUSED_ERROR_MESSAGE);
+      expect(new CodeApiRequestError(message).retryable).toBe(false);
+    }
+  );
+
+  const limited = 'Code execution is temporarily rate-limited.';
+  const unavailable = 'Code execution is temporarily unavailable. Please retry.';
+  const inBody = JSON.stringify({
+    error: 'rate_limited',
+    retry_after_seconds: 3,
+  });
+  it.each([
+    [429, '', '7', `${limited} Retry after 7 seconds.`],
+    [429, '', '1.2', `${limited} Retry after 2 seconds.`],
+    [429, '', '86400', `${limited} Retry after 3600 seconds.`],
+    [429, inBody, '7', `${limited} Retry after 3 seconds.`],
+    [429, '', '0', `${limited} Please retry shortly.`],
+    [429, '', 'soon', `${limited} Please retry shortly.`],
+    [503, '', '7', `${unavailable} Retry after 7 seconds.`],
+    [503, '', null, unavailable],
+    [500, '', '7', unavailable],
+  ])(
+    'answers %i with body %j and Retry-After %j',
+    async (status, body, header, expected) => {
+      const message = await buildCodeApiHttpErrorMessage('POST', '', {
+        ...errorResponse(status, body),
+        headers: new Headers(header == null ? {} : { 'retry-after': header }),
+      });
+      expect(message).toBe(expected);
+      expect(new CodeApiRequestError(message).retryable).toBe(true);
+    }
+  );
+
+  it('reads a Retry-After date', async () => {
+    const message = await buildCodeApiHttpErrorMessage('POST', '', {
+      ...errorResponse(429, ''),
+      headers: new Headers({
+        'retry-after': new Date(Date.now() + 60_000).toUTCString(),
+      }),
+    });
+    expect(message).toMatch(/Retry after (?:59|60) seconds\.$/);
   });
 
   it('logs the rejection before the response body is drained', async () => {

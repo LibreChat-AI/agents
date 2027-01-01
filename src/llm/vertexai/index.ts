@@ -185,6 +185,9 @@ type VertexResponseData = Omit<
   >;
 };
 
+/** Models with long decode, which Vertex serves only on `v1beta1`. */
+const LONG_DECODE_MODEL = /^gemini-(?:4-|helium(?:-|$))/;
+
 /** Upper bound on long-decode segments in one response (each up to 65,536 output tokens). */
 const MAX_LONG_DECODE_SEGMENTS = 8;
 type ContinuationParams = { continuationToken?: string };
@@ -686,7 +689,7 @@ export class ChatVertexAI extends ChatGoogle {
       .pop();
     const apiVersion =
       fields?.apiVersion ??
-      (model?.startsWith('gemini-4-') === true ? 'v1beta1' : undefined);
+      (model != null && LONG_DECODE_MODEL.test(model) ? 'v1beta1' : undefined);
     super({
       ...fields,
       ...(apiVersion != null ? { apiVersion } : {}),
