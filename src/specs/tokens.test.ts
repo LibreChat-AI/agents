@@ -1062,6 +1062,38 @@ describe('getTokenCountForMessage', () => {
       expect(toJSONCalls).toBe(0);
     }
   );
+  describe('kept thinking', () => {
+    const count = (thinking: string, signature?: string): number =>
+      getTokenCountForMessage(
+        new AIMessage({ content: [{ type: 'thinking', thinking, signature }] }),
+        (text) => text.length
+      );
+    const signatureOf = (bytes: number): string =>
+      Buffer.alloc(bytes, 7).toString('base64');
+
+    /** Measured with `count_tokens` on claude-opus-5-6, with and without the block. */
+    test.each([
+      [1_891, 802],
+      [2_404, 1_202],
+      [6_108, 3_622],
+      [31_202, 20_001],
+    ])(
+      'counts a signature of %i bytes as at least its %i real tokens',
+      (bytes, real) => {
+        const counted = count('', signatureOf(bytes)) - count('');
+        expect(counted).toBeGreaterThanOrEqual(real);
+        expect(counted).toBeLessThanOrEqual(real * 1.15);
+      }
+    );
+
+    test('counts the larger of visible text and signature, not both', () => {
+      const signature = signatureOf(2_404);
+      const long = 'a'.repeat(5_000);
+      expect(count('Short summary.', signature)).toBe(count('', signature));
+      expect(count(long, signature)).toBe(count(long));
+    });
+  });
+
   describe('provider file shapes', () => {
     const count = (
       block: Record<string, unknown>,

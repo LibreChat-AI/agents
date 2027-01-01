@@ -89,6 +89,12 @@ const BASE64_BYTES_PER_PDF_PAGE = 75_000;
 const URL_DOCUMENT_FALLBACK_TOKENS = 2000;
 /** Approximate decoded bytes per token for a binary (Office) document. */
 const BINARY_DOCUMENT_BYTES_PER_TOKEN = 4;
+/**
+ * A thinking signature holds the full thinking, encrypted, so its decoded size tells the block's
+ * real tokens. Measured with `count_tokens` on claude-opus-5-6, from 802 to 20,001 tokens.
+ */
+const SIGNATURE_OVERHEAD_BYTES = 560;
+const SIGNATURE_BYTES_PER_TOKEN = 1.53;
 
 /**
  * Timed media (video/audio) is priced by DURATION, not size, and the content
@@ -1267,6 +1273,13 @@ export function readTokenMetadataProperty(
   return undefined;
 }
 
+function estimateSignatureTokens(signature: string): number {
+  const bytes = Buffer.byteLength(signature, 'base64');
+  return Math.ceil(
+    (bytes - SIGNATURE_OVERHEAD_BYTES) / SIGNATURE_BYTES_PER_TOKEN
+  );
+}
+
 export function getTokenCountForMessage(
   message: BaseMessage,
   getTokenCount: (text: string) => number,
@@ -1413,6 +1426,19 @@ export function getTokenCountForMessage(
           if (output != null) {
             processValue(output, `${path}[${index}].tool_call.output`);
           }
+          continue;
+        }
+
+        if (
+          item.type === ContentTypes.THINKING &&
+          typeof item.thinking === 'string' &&
+          typeof item.signature === 'string'
+        ) {
+          /** The visible text is a summary of what the signature holds, or empty. */
+          numTokens += Math.max(
+            countText(item.thinking),
+            estimateSignatureTokens(item.signature)
+          );
           continue;
         }
 
