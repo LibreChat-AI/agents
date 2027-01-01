@@ -179,6 +179,7 @@ import { seedAgentInitialSessions } from '@/utils/toolSessions';
 import { stableStringify } from '@/tools/eagerEventExecution';
 import { convertInjectedMessages } from '@/messages/injected';
 import { resolveClientOptionsModel } from '@/llm/request';
+import { getProviderCost } from '@/llm/providerCost';
 import { composeAbortSignals } from '@/utils/misc';
 import { HandlerRegistry } from '@/events';
 import { sleep } from '@/utils/run';
@@ -4196,6 +4197,7 @@ function createUsageCaptureHandler(args: {
           }
           const eventSeq = seq++;
           const responseMetadata = getRawUsage(message?.response_metadata);
+          const cost = getProviderCost(message);
           /**
            * Awaited so async host sinks (billing/persistence) complete
            * before the model call resolves — `awaitHandlers` only waits on
@@ -4207,6 +4209,7 @@ function createUsageCaptureHandler(args: {
             await sink({
               usage,
               ...(responseMetadata != null && { responseMetadata }),
+              ...(cost != null && { cost }),
               model,
               provider: callProvider,
               subagentType,

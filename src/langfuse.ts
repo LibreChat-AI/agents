@@ -64,6 +64,7 @@ import {
 import { filterCallbacks, findCallback } from '@/utils/callbacks';
 import { AGENT_MODEL_CALL_RUN_NAME, Constants } from '@/common';
 import { isPresent, parseBooleanEnv } from '@/utils/misc';
+import { getProviderCost } from '@/llm/providerCost';
 
 export {
   hasLangfuseConfigCredentials,
@@ -747,21 +748,41 @@ class ScopedLangfuseCallbackHandler extends CallbackHandler {
   }
 
   /** Written before the base handler ends the span, and from the unmasked message. */
-  private recordDroppedThinking(output: LLMResult, runId: string): void {
+  private recordGenerationDetails(output: LLMResult, runId: string): void {
     const generation = output.generations.at(-1)?.at(-1) as
       | Partial<ChatGeneration>
       | undefined;
     const metadata = getDroppedThinkingMetadata(generation?.message);
+    const cost =
+      this.langfuse?.useProviderCost === true
+        ? getProviderCost(generation?.message)
+        : undefined;
+    if (metadata == null && cost == null) return;
+    const observation = this['runMap'].get(runId) as
+      | LangfuseGeneration
+      | undefined;
+    if (observation == null) return;
     if (metadata != null) {
-      const observation = this['runMap'].get(runId) as
-        | LangfuseGeneration
-        | undefined;
-      if (observation == null) {
-        return;
-      }
       markDroppedThinkingMetadata(observation.otelSpan, metadata);
       observation.update({ metadata });
     }
+    if (cost == null) return;
+    const {
+      inputUSD,
+      outputUSD,
+      totalUSD,
+      generationId,
+      servedProvider,
+      isByok,
+    } = cost;
+    observation.update({
+      costDetails: {
+        total: totalUSD,
+        ...(inputUSD != null && { input: inputUSD }),
+        ...(outputUSD != null && { output: outputUSD }),
+      },
+      metadata: { generationId, servedProvider, isByok },
+    });
   }
 
   /** Keeps usage and response metadata so cost tracking survives the mask. */
@@ -878,7 +899,7 @@ class ScopedLangfuseCallbackHandler extends CallbackHandler {
     runId: string,
     parentRunId?: string
   ): Promise<void> {
-    this.recordDroppedThinking(output, runId);
+    this.recordGenerationDetails(output, runId);
     return super.handleLLMEnd(
       this.maskGenerations(normalizeBedrockUsageForLangfuse(output)),
       runId,

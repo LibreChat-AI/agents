@@ -69,7 +69,11 @@ function rawChunk(finish: boolean, extra: Partial<RawChunk> = {}): RawChunk {
   };
 }
 
-function createModel(provider: 'openai' | 'openrouter', streaming = true) {
+function createModel(
+  provider: 'openai' | 'openrouter',
+  streaming = true,
+  reportedUsage: RawChunk['usage'] = usage
+) {
   const fields = {
     model: base.model,
     apiKey: 'offline-test',
@@ -89,7 +93,7 @@ function createModel(provider: 'openai' | 'openrouter', streaming = true) {
     async *[Symbol.asyncIterator]() {
       yield rawChunk(false);
       yield rawChunk(true);
-      yield rawChunk(true, { usage });
+      yield rawChunk(true, { usage: reportedUsage });
     },
   });
   // Token estimation otherwise downloads tokenizer data.
@@ -97,10 +101,23 @@ function createModel(provider: 'openai' | 'openrouter', streaming = true) {
   return model;
 }
 
-function expectMetadata(message: BaseMessage | undefined): void {
+function expectMetadata(
+  message: BaseMessage | undefined,
+  provider: 'openai' | 'openrouter'
+): void {
   expect(message?.content).toBe('Hi');
   expect(message != null && isAIMessage(message)).toBe(true);
   if (message == null || !isAIMessage(message)) return;
+  expect(message.response_metadata.provider_cost).toEqual(
+    provider === 'openrouter'
+      ? {
+        source: 'openrouter',
+        totalUSD: usage.cost,
+        generationId: base.id,
+        servedProvider: base.provider,
+      }
+      : undefined
+  );
   expect(message.response_metadata).toMatchObject({
     provider: 'Google',
     usage,
@@ -125,16 +142,19 @@ describe.each(['openai', 'openrouter'] as const)(
         callback.lc_prefer_streaming = entry === 'callback-stream';
         for (let run = 0; run < 2; run++) {
           if (entry !== 'stream') {
-            expectMetadata(await model.invoke('hi', { callbacks: [callback] }));
+            expectMetadata(
+              await model.invoke('hi', { callbacks: [callback] }),
+              provider
+            );
           } else {
             const stream = await model.stream('hi', { callbacks: [callback] });
             let result: AIMessageChunk | undefined;
             for await (const chunk of stream) {
               result = result == null ? chunk : concat(result, chunk);
             }
-            expectMetadata(result);
+            expectMetadata(result, provider);
           }
-          expectMetadata(callback.message);
+          expectMetadata(callback.message, provider);
         }
       }
     );
@@ -151,8 +171,11 @@ describe.each(['openai', 'openrouter'] as const)(
         },
       ]);
       const callback = new MetadataCallback();
-      expectMetadata(await bound.invoke('hi', { callbacks: [callback] }));
-      expectMetadata(callback.message);
+      expectMetadata(
+        await bound.invoke('hi', { callbacks: [callback] }),
+        provider
+      );
+      expectMetadata(callback.message, provider);
     });
 
     test('deduplicates each completion independently in streaming generate', async () => {
@@ -176,6 +199,9 @@ describe.each(['openai', 'openrouter'] as const)(
       const result = await model.generate([[new HumanMessage('hi')]]);
       expect(result.generations[0]).toHaveLength(2);
       for (const generation of result.generations[0] as ChatGeneration[]) {
+        expect(generation.message.response_metadata).not.toHaveProperty(
+          'provider_cost'
+        );
         expect(generation.message.response_metadata).toMatchObject({
           provider: 'Google',
           model_name: base.model,
@@ -205,8 +231,60 @@ describe.each(['openai', 'openrouter'] as const)(
         usage,
       });
       const callback = new MetadataCallback();
-      expectMetadata(await model.invoke('hi', { callbacks: [callback] }));
-      expectMetadata(callback.message);
+      expectMetadata(
+        await model.invoke('hi', { callbacks: [callback] }),
+        provider
+      );
+      expectMetadata(callback.message, provider);
     });
+  }
+);
+
+test('adds a BYOK fee once and preserves the provider breakdown', async () => {
+  const reported = {
+    ...usage,
+    cost: 0.125,
+    is_byok: true,
+    cost_details: {
+      upstream_inference_cost: 0.75,
+      upstream_inference_prompt_cost: 0.25,
+      upstream_inference_completions_cost: 0.5,
+    },
+  };
+  const message = await createModel('openrouter', true, reported).invoke('hi');
+  expect(message.response_metadata.provider_cost).toEqual({
+    source: 'openrouter',
+    totalUSD: 0.875,
+    inputUSD: 0.25,
+    outputUSD: 0.5,
+    isByok: true,
+    generationId: base.id,
+    servedProvider: base.provider,
+  });
+  expect(message.response_metadata.usage).toEqual(reported);
+});
+
+test.each([
+  [{ cost: 0, is_byok: false }, 0],
+  [{ cost: 0, is_byok: true, cost_details: { upstream_inference_cost: 0 } }, 0],
+  [{ cost: 0, is_byok: true, cost_details: {} }, undefined],
+  [
+    { cost: 0, is_byok: true, cost_details: { upstream_inference_cost: null } },
+    undefined,
+  ],
+  [{ cost: undefined }, undefined],
+  [{ cost: -1 }, undefined],
+  [{ cost: Infinity }, undefined],
+] as const)(
+  'distinguishes zero and unknown cost for %j',
+  async (details, totalUSD) => {
+    const model = createModel('openrouter', true, { ...usage, ...details });
+    const message = await model.invoke('hi');
+    const cost = message.response_metadata.provider_cost;
+    if (totalUSD == null) {
+      expect(cost).toBeUndefined();
+      return;
+    }
+    expect(cost).toMatchObject({ totalUSD });
   }
 );

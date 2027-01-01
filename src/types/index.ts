@@ -13,3 +13,5 @@ export * from './summarize';
 export * from './activityLabel';
 export * from './assistantPhase';
 export * from './reasoningLabel';
+
+export type { ProviderCost } from '@/llm/providerCost';
