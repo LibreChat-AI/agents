@@ -635,20 +635,27 @@ export function unwrapToolResponse(
   result: unknown,
   isMCPTool: boolean
 ): unknown {
-  // Only unwrap if this is an MCP tool and result is a tuple
+  // Only MCP tools use this response format.
   if (!isMCPTool) {
     return result;
   }
 
   /**
-   * Checks if a value is a content block object (has type and text).
+   * A typed artifact in [block, artifact] must stay outside the result.
    */
   const isContentBlock = (value: unknown): boolean => {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
       return false;
     }
     const obj = value as Record<string, unknown>;
-    return typeof obj.type === 'string';
+    return (
+      obj.type === 'text' ||
+      obj.type === 'image' ||
+      obj.type === 'image_url' ||
+      obj.type === 'audio' ||
+      obj.type === 'resource' ||
+      obj.type === 'resource_link'
+    );
   };
 
   /**
@@ -673,7 +680,7 @@ export function unwrapToolResponse(
 
   /**
    * Extracts text from content blocks (array or single object).
-   * Returns combined text or null if no text blocks found.
+   * Only flatten all-text content. Mixed content must keep its block order.
    */
   const extractTextFromContent = (content: unknown): string | null => {
     // Single content block object: { type: 'text', text: '...' }
@@ -688,12 +695,8 @@ export function unwrapToolResponse(
 
     // Array of content blocks: [{ type: 'text', text: '...' }, ...]
     if (Array.isArray(content) && content.length > 0) {
-      const texts = content
-        .map(extractTextFromBlock)
-        .filter((t): t is string => t !== null);
-      if (texts.length > 0) {
-        return texts.join('\n');
-      }
+      const texts = content.map(extractTextFromBlock);
+      return texts.includes(null) ? null : texts.join('\n');
     }
 
     return null;
@@ -717,10 +720,8 @@ export function unwrapToolResponse(
   // Handle array of content blocks at top level FIRST
   // (before checking for tuple, since both are arrays)
   if (Array.isArray(result) && isContentBlockArray(result)) {
-    const extractedText = extractTextFromContent(result);
-    if (extractedText !== null) {
-      return maybeParseJSON(extractedText);
-    }
+    const text = extractTextFromContent(result);
+    return text === null ? result : maybeParseJSON(text);
   }
 
   // Check if result is a tuple/array with [content, artifacts]
