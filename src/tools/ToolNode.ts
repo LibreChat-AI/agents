@@ -55,6 +55,7 @@ import type {
 import type {
   SettledToolBatchResult,
   WaitingToolCall,
+  DirectResume,
   ToolInputPause,
 } from '@/tools/toolBatchReplay';
 import type { ToolExecutionRequestPlan } from '@/tools/eagerEventExecution';
@@ -151,6 +152,7 @@ import {
   inspectToolOutput,
   inspectToolText,
 } from '@/protection/toolResult';
+import { isBackgroundDenyMode, isAskUserQuestionInterrupt, isToolApprovalInterrupt } from '@/types/hitl';
 import {
   DEFAULT_TOOL_INPUT_ROUNDS,
   toolInputLimitMessage,
@@ -182,7 +184,6 @@ import { Constants, GraphEvents, CODE_EXECUTION_TOOLS } from '@/common';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { attachRunStepResumeState } from '@/tools/runStepResume';
-import { isBackgroundDenyMode } from '@/types/hitl';
 import { hasInputFile } from '@/utils/toolFile';
 import { isPauseTurn } from '@/llm/truncation';
 
@@ -1056,6 +1057,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   >();
   /** Host-run calls that wait for input, until their batch is entered again. */
   private toolInputPauses = new Map<string, ToolInputPause>();
+  private directResumes = new Map<string, DirectResume>();
   /** Tool registry for filtering (lazy computation of programmatic maps) */
   private toolRegistry?: t.LCToolRegistry;
   private liveToolRegistry?: t.LCToolRegistry;
@@ -1398,6 +1400,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         for (const {
           batch,
           results,
+          direct,
           pause,
           turnState,
           referenceState,
@@ -1406,6 +1409,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             continue;
           }
           this.settledDirectResultsByBatch.set(batch, new Map(results));
+          if (direct != null) this.directResumes.set(batch, direct);
           if (pause != null) {
             this.toolInputPauses.set(batch, pause);
           }
@@ -1454,7 +1458,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
                   replayOwner,
                   activeBatches,
                   turnState,
-                  referenceReplay.state
+                  referenceReplay.state,
+                  activeReplayKey == null
+                    ? undefined
+                    : this.directResumes.get(activeReplayKey)
                 );
                 return {
                   ...pendingInterrupt,
@@ -1757,12 +1764,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     this.directPathTurns.clear();
     this.settledDirectResultsByBatch.clear();
     this.toolInputPauses.clear();
+    this.directResumes.clear();
   }
 
   private releaseBatch(batch: string | undefined): void {
     if (batch == null) return;
     this.settledDirectResultsByBatch.delete(batch);
     this.toolInputPauses.delete(batch);
+    this.directResumes.delete(batch);
   }
 
   private getLiveResolvedToolRegistry(): t.LCToolRegistry | undefined {
@@ -6670,30 +6679,29 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     config: RunnableConfig,
     baseContext: Omit<RunToolBatchContext<T>, 'batchIndex'>
   ): Promise<(BaseMessage | Command)[]> {
+    const batch = baseContext.replayBatchKey;
+    const pending = batch == null ? undefined : this.directResumes.get(batch);
+    const key = (position: number): string => {
+      const call = directCalls[position];
+      return directReplayKey(
+        call,
+        baseContext.replayCallPositions?.get(call) ?? batchIndices[position]
+      );
+    };
     const settledBatchResults =
-      baseContext.replayBatchKey == null
+      batch == null
         ? undefined
-        : (this.settledDirectResultsByBatch.get(baseContext.replayBatchKey) ??
+        : (this.settledDirectResultsByBatch.get(batch) ??
           new Map<string, SettledDirectToolResult>());
     const cacheResult = (
-      call: ToolCall,
       position: number,
       result: SettledDirectToolResult
     ): void => {
-      if (baseContext.replayBatchKey == null || settledBatchResults == null) {
+      if (batch == null || settledBatchResults == null) {
         return;
       }
-      settledBatchResults.set(
-        directReplayKey(
-          call,
-          baseContext.replayCallPositions?.get(call) ?? batchIndices[position]
-        ),
-        result
-      );
-      this.settledDirectResultsByBatch.set(
-        baseContext.replayBatchKey,
-        settledBatchResults
-      );
+      settledBatchResults.set(key(position), result);
+      this.settledDirectResultsByBatch.set(batch, settledBatchResults);
     };
     const restoreResult = (
       call: ToolCall,
@@ -6727,12 +6735,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       call: ToolCall,
       position: number
     ): Promise<SettledDirectToolResult> => {
-      const cachedResult = settledBatchResults?.get(
-        directReplayKey(
-          call,
-          baseContext.replayCallPositions?.get(call) ?? batchIndices[position]
-        )
-      );
+      const cachedResult = settledBatchResults?.get(key(position));
       if (cachedResult != null) {
         if (
           cachedResult.proposal.name !== call.name ||
@@ -6786,8 +6789,87 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           refMeta._refKey
         );
       }
-      cacheResult(call, position, result);
+      cacheResult(position, result);
       return restoreResult(call, result);
+    };
+
+    const pad = config.configurable?.__pregel_scratchpad as
+      | { resume: unknown[]; interruptCounter: number; nullResume?: unknown }
+      | undefined;
+    /** LangGraph retains every answer in the task. Cached calls no longer enter
+     * interrupt(), so start after their actual answers, including before event approvals. */
+    if (pending && pad && Array.isArray(pad.resume)) {
+      if (pending.consumed > pad.resume.length)
+        throw new Error('Missing retained tool replies');
+      pad.interruptCounter =
+        (pending.call == null ? pending.consumed : pad.resume.length) - 1;
+    }
+    /** A restored approval must block unreviewed siblings. If a question
+     * also suspended, finish it before presenting the approval. */
+    const failure = (
+      positions: number[],
+      results: PromiseSettledResult<SettledDirectToolResult>[]
+    ): PromiseRejectedResult | undefined => {
+      let selected: PromiseRejectedResult | undefined;
+      let position = -1;
+      let approval = false;
+      for (let i = 0; i < results.length; i++) {
+        const result = results[i];
+        if (result.status !== 'rejected') continue;
+        if (!isGraphInterrupt(result.reason)) return result;
+        if (
+          selected == null ||
+          (approval &&
+            isAskUserQuestionInterrupt(result.reason.interrupts[0]?.value))
+        ) {
+          selected = result;
+          approval = isToolApprovalInterrupt(
+            result.reason.interrupts[0]?.value
+          );
+          position = positions[i];
+        }
+      }
+      if (selected && batch != null && Array.isArray(pad?.resume)) {
+        const call = key(position);
+        this.directResumes.set(batch, {
+          call,
+          consumed:
+            pending?.call === call ? pending.consumed : pad.resume.length,
+        });
+      }
+      return selected;
+    };
+    /** Give the suspended call exclusive access to its reply before concurrent
+     * siblings can enter interrupt(). It may itself pause again. */
+    const runGroup = async (
+      positions: number[]
+    ): Promise<PromiseSettledResult<SettledDirectToolResult>[]> => {
+      const owner =
+        pending?.call == null
+          ? undefined
+          : positions.find((pos) => key(pos) === pending.call);
+      if (
+        owner == null ||
+        batch == null ||
+        !pad ||
+        !Array.isArray(pad.resume) ||
+        (pad.resume.length === pending?.consumed &&
+          pad.nullResume === undefined)
+      ) {
+        return Promise.allSettled(
+          positions.map((pos) => runOne(directCalls[pos], pos))
+        );
+      }
+      pad.interruptCounter = pending!.consumed - 1;
+      const result = await runOne(directCalls[owner], owner);
+      this.throwIfBreakerTripped(config);
+      pad.interruptCounter = pad.resume.length - 1;
+      this.directResumes.set(batch, { consumed: pad.resume.length });
+      return Promise.allSettled(
+        positions.map((pos) =>
+          pos === owner ? result : runOne(directCalls[pos], pos)
+        )
+      );
     };
 
     /** Runs positions concurrently and returns their outputs in order, preferring a real failure
@@ -6795,18 +6877,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const settle = async (
       positions: number[]
     ): Promise<(BaseMessage | Command)[]> => {
-      const results = await Promise.allSettled(
-        positions.map((pos) => runOne(directCalls[pos], pos))
-      );
+      const results = await runGroup(positions);
       this.throwIfBreakerTripped(config);
-      const failed =
-        results.find(
-          (result) =>
-            result.status === 'rejected' && !isGraphInterrupt(result.reason)
-        ) ?? results.find((result) => result.status === 'rejected');
-      if (failed?.status === 'rejected') {
-        throw failed.reason;
-      }
+      const failed = failure(positions, results);
+      if (failed) throw failed.reason;
       return results.map((result) => {
         if (result.status === 'rejected') {
           throw result.reason;
@@ -6868,28 +6942,14 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     // Interrupting group first. Wait for every sibling to settle before
     // propagating an interrupt so approved subagents cannot keep running in
     // the background while the parent exposes the next pending approval.
-    const interruptingResults = await Promise.allSettled(
-      interruptingPositions.map((i) => runOne(directCalls[i], i))
-    );
+    const interruptingResults = await runGroup(interruptingPositions);
     /** A sibling may have tripped the run-wide breaker while another raised
      * a GraphInterrupt. Safety failures take precedence over approval pauses
      * regardless of input order. */
     this.throwIfBreakerTripped(config);
-    let hasInterruptingError = false;
-    let interruptingError: unknown;
-    for (let i = 0; i < interruptingResults.length; i++) {
-      const result = interruptingResults[i];
-      if (result.status === 'rejected') {
-        if (!hasInterruptingError) {
-          hasInterruptingError = true;
-          interruptingError = result.reason;
-        }
-        continue;
-      }
-      const position = interruptingPositions[i];
-      outputs[position] = result.value.output;
-    }
-    if (hasInterruptingError) {
+    const failed = failure(interruptingPositions, interruptingResults);
+    if (failed) {
+      const interruptingError: unknown = failed.reason;
       if (isGraphInterrupt(interruptingError)) {
         const controllers = new Set<
           NonNullable<ReplayableSubagentTool[typeof SUBAGENT_REPLAY_CONTROLLER]>
@@ -6939,6 +6999,12 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         }
       }
       throw interruptingError;
+    }
+
+    for (let i = 0; i < interruptingResults.length; i++) {
+      const result = interruptingResults[i];
+      if (result.status === 'fulfilled')
+        outputs[interruptingPositions[i]] = result.value.output;
     }
 
     /** The breaker can trip while the interrupting group is awaited — e.g.

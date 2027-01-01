@@ -80,7 +80,14 @@ export interface ToolInputPause {
 /** Saved beside the finished calls. A version that does not know it refuses the record. */
 export const TOOL_INPUT_PAUSE_KEY = 'tool_input_pause';
 
+/** The direct call still awaiting a reply and the prefix consumed by completed calls. */
+export interface DirectResume {
+  call?: string;
+  consumed: number;
+}
+
 export interface ToolBatchReplayRecord {
+  direct?: DirectResume;
   owner: string;
   batch: string;
   encoding: string;
@@ -737,6 +744,11 @@ export function getToolBatchReplayState(
         typeof record.batch !== 'string' ||
         typeof record.encoding !== 'string' ||
         typeof record.data !== 'string' ||
+        (record.direct != null &&
+          (!Number.isSafeInteger(record.direct.consumed) ||
+            record.direct.consumed < 0 ||
+            (record.direct.call != null &&
+              typeof record.direct.call !== 'string'))) ||
         (record.turnState != null &&
           !isToolNodeResumeState(record.turnState)) ||
         (record.referenceState != null &&
@@ -780,7 +792,8 @@ export async function attachToolBatchReplayState(
   owner: string,
   batches: ReadonlyMap<string, ReadonlyMap<string, object>>,
   turnState?: SubagentToolNodeResumeState,
-  referenceState?: ToolOutputReferenceState
+  referenceState?: ToolOutputReferenceState,
+  direct?: DirectResume
 ): Promise<unknown> {
   const publicPayload = stripRunStepResumeState(payload);
   const previous = getToolBatchReplayState(publicPayload);
@@ -793,6 +806,7 @@ export async function attachToolBatchReplayState(
       batch,
       encoding,
       data: Buffer.from(bytes).toString('base64'),
+      ...(direct == null ? {} : { direct }),
       ...(turnState == null ? {} : { turnState }),
       ...(referenceState == null ? {} : { referenceState }),
     });
@@ -834,6 +848,7 @@ export async function restoreToolBatchReplayState(
     batch: string;
     results: Array<[string, SettledToolBatchResult]>;
     pause?: ToolInputPause;
+    direct?: DirectResume;
     turnState?: SubagentToolNodeResumeState;
     referenceState?: ToolOutputReferenceState;
   }>
@@ -939,6 +954,7 @@ export async function restoreToolBatchReplayState(
         );
         return {
           batch: record.batch,
+          direct: record.direct,
           results,
           pause: isToolInputPause(pause) ? pause : undefined,
           turnState: record.turnState,

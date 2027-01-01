@@ -2456,8 +2456,31 @@ export class Run<_T extends t.BaseGraphState> {
       const checkpointId = checkpointConfigurable.checkpoint_id;
       const checkpointNs = checkpointConfigurable.checkpoint_ns;
       if (typeof checkpointId === 'string' && checkpointId.length > 0) {
+        const pending = interrupt.pendingInterrupts;
+        /** History also contains completed tasks. Align the displayed pause
+         * with the rebuilt Run, selecting only from this stream's open calls. */
+        const active =
+          pending != null && pending.length > 1
+            ? new Map(pending.map((entry) => [entry.interruptId, entry]))
+            : undefined;
+        const first =
+          active == null
+            ? undefined
+            : getFirstPersistedInterrupt(snapshot)?.pending.find(({ id }) =>
+              active.has(id)
+            );
+        const shown = first && active?.get(first.id);
         this._interrupt = {
           ...interrupt,
+          ...(shown != null &&
+            shown.interruptId !== interruptId && {
+            ...shown,
+            payload: cloneToolApprovalInterruptPayload(shown.payload),
+            pendingInterrupts: [
+              shown,
+              ...pending!.filter((other) => other !== shown),
+            ],
+          }),
           checkpointId,
           ...(typeof checkpointNs === 'string' ? { checkpointNs } : {}),
         };
