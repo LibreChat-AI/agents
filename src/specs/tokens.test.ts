@@ -1062,6 +1062,20 @@ describe('getTokenCountForMessage', () => {
       expect(toJSONCalls).toBe(0);
     }
   );
+  test('counts the signature of kept thinking by its decoded size', () => {
+    const count = (signature?: string) =>
+      getTokenCountForMessage(
+        new AIMessage({
+          content: [{ type: 'thinking', thinking: 'Check.', signature }],
+        }),
+        (text) => text.length
+      );
+    const signature = Buffer.alloc(3000, 7).toString('base64');
+
+    expect(signature).toHaveLength(4000);
+    expect(count(signature) - count()).toBe(750);
+  });
+
   describe('provider file shapes', () => {
     const count = (
       block: Record<string, unknown>,
