@@ -1,3 +1,8 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type * as t from '@/types';
 import {
@@ -1194,4 +1199,88 @@ describe('Cloudflare bridge runtime', () => {
       'not a directory'
     );
   });
+});
+
+describe('glob_search inside a generated program', () => {
+  const run = promisify(execFile);
+  const pattern = `${'**/'.repeat(6)}*.ts`;
+  let root = '';
+
+  /** Runs the generated program for real, with a shorter search limit. */
+  const runtime = createRuntime({
+    writeFile: async (path, content) => {
+      await writeFile(path, shorten(String(content)));
+      return { ok: true };
+    },
+    mkdir: async (path) => {
+      await mkdir(path, { recursive: true });
+      return { ok: true };
+    },
+    exec: async (command) => {
+      const { stdout, stderr } = await run(
+        'bash',
+        ['-c', shorten(command.replace(/^timeout -k \S+ \S+ /, ''))],
+        { cwd: root, timeout: 10_000 }
+      );
+      return { exitCode: 0, stdout, stderr };
+    },
+  });
+
+  function shorten(source: string): string {
+    return source
+      .replace('SEARCH_LIMIT_MS = 5000', 'SEARCH_LIMIT_MS = 300')
+      .replace('/tmp/lc-tools', join(root, 'lc-tools'));
+  }
+
+  const list = async (lang: string, glob: string): Promise<string> => {
+    const config = { sandbox: runtime, workspaceRoot: root };
+    const toolCall = {
+      name: 'program',
+      args: {},
+      toolDefs: [{ name: Constants.GLOB_SEARCH }],
+    } satisfies ToolCall & Partial<t.ProgrammaticCache>;
+    const result =
+      lang === 'python'
+        ? await createCloudflareProgrammaticToolCallingTool(config).invoke(
+          { lang: 'py', code: `print(await glob_search("${glob}"))` },
+          { toolCall }
+        )
+        : await createCloudflareBashProgrammaticToolCallingTool(config).invoke(
+          { code: `glob_search '{"pattern":"${glob}"}'` },
+          { toolCall }
+        );
+    return String(result);
+  };
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'lc-glob-'));
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['bash', 'a/'.repeat(6)],
+    ['python', ''],
+  ])(
+    '%s ends within its time limit and keeps what it found',
+    async (lang, folder) => {
+      const hit = join(root, folder, 'hit.ts');
+      await mkdir(join(root, folder), { recursive: true });
+      await writeFile(hit, '');
+      expect(await list(lang, '**/*.ts')).not.toContain('incomplete');
+
+      const deep = join(root, 'z/'.repeat(100));
+      await mkdir(deep, { recursive: true });
+      await writeFile(join(deep, 'x.txt'), '');
+      const text = await list(lang, pattern);
+
+      expect(text).toContain(hit);
+      expect(text).toContain(
+        '[results may be incomplete: the search stopped after 5 s.'
+      );
+    },
+    30_000
+  );
 });
