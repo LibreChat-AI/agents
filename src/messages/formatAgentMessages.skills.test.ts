@@ -1,4 +1,4 @@
-import { HumanMessage } from '@langchain/core/messages';
+import { HumanMessage, ToolMessage } from '@langchain/core/messages';
 import type { TPayload } from '@/types';
 import { ContentTypes, Constants } from '@/common';
 import { formatAgentMessages } from './format';
@@ -508,6 +508,116 @@ describe('formatAgentMessages skill body reconstruction', () => {
       );
 
       expect(injectedSkillBodies(messages)).toHaveLength(0);
+    });
+  });
+
+  describe('position', () => {
+    const tools = new Set([Constants.SKILL_TOOL, 'read_file']);
+    const text = (value: string): Record<string, unknown> => ({
+      type: ContentTypes.TEXT,
+      [ContentTypes.TEXT]: value,
+    });
+    const readCall = (id: string): Record<string, unknown> => ({
+      type: ContentTypes.TOOL_CALL,
+      tool_call: { id, name: 'read_file', args: '{}', output: 'contents' },
+    });
+    /** Each message as its type, the tool call it answers or the skill it carries. */
+    const outline = (content: Record<string, unknown>[], active?: Set<string>) =>
+      formatAgentMessages(
+        [
+          { role: 'user', content: 'Go' },
+          { role: 'assistant', content },
+          { role: 'user', content: 'Next' },
+        ] as TPayload,
+        { 0: 10, 1: 400, 2: 10 },
+        active,
+        skillBodies
+      );
+    const describeMessages = (
+      messages: ReturnType<typeof outline>['messages']
+    ): string[] =>
+      messages.map((message) => {
+        if (message instanceof ToolMessage) {
+          return `tool:${message.tool_call_id}`;
+        }
+        const { skillName } = message.additional_kwargs;
+        return skillName == null ? message.getType() : `skill:${skillName}`;
+      });
+
+    it.each([
+      ['with a tool filter', tools],
+      ['without a tool filter', undefined],
+    ])('puts the body right behind its tool result %s', (_, active) => {
+      const { messages, indexTokenCountMap } = outline(
+        [
+          skillToolCall('call_1', 'pdf-analyzer'),
+          text('Now the file.'),
+          readCall('call_2'),
+          text('Done.'),
+        ],
+        active
+      );
+
+      expect(describeMessages(messages)).toEqual([
+        'human',
+        'ai',
+        'tool:call_1',
+        'skill:pdf-analyzer',
+        'ai',
+        'tool:call_2',
+        'ai',
+        'human',
+      ]);
+      expect(indexTokenCountMap).not.toHaveProperty('3');
+      const counts = [1, 2, 4, 5, 6].map((i) => indexTokenCountMap?.[i] ?? 0);
+      expect(counts.reduce((sum, count) => sum + count, 0)).toBe(400);
+      expect(indexTokenCountMap?.[7]).toBe(10);
+    });
+
+    it('waits for the last result of parallel calls', () => {
+      const { messages } = outline(
+        [
+          text('Both.'),
+          skillToolCall('call_1', 'pdf-analyzer'),
+          readCall('call_2'),
+          text('Done.'),
+        ],
+        tools
+      );
+
+      expect(describeMessages(messages)).toEqual([
+        'human',
+        'ai',
+        'tool:call_1',
+        'tool:call_2',
+        'skill:pdf-analyzer',
+        'ai',
+        'human',
+      ]);
+    });
+
+    it('repeats the body where a later step loads the skill again', () => {
+      const { messages } = outline(
+        [
+          skillToolCall('call_1', 'pdf-analyzer'),
+          text('Again.'),
+          skillToolCall('call_2', 'pdf-analyzer'),
+          text('Done.'),
+        ],
+        tools
+      );
+
+      expect(describeMessages(messages)).toEqual([
+        'human',
+        'ai',
+        'tool:call_1',
+        'skill:pdf-analyzer',
+        'ai',
+        'tool:call_2',
+        'skill:pdf-analyzer',
+        'ai',
+        'human',
+      ]);
     });
   });
 });
