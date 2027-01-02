@@ -610,9 +610,18 @@ export function sanitizeOrphanToolBlocks(
 ): BaseMessage[] {
   const allToolCallIds = new Set<string>();
   const allToolResultIds = new Set<string>();
+  const toolMessageResultIds = new Set<string>();
 
   for (const msg of messages) {
     const msgAny = msg as unknown as Record<string, unknown>;
+    const msgType =
+      typeof (msg as { getType?: unknown }).getType === 'function'
+        ? msg.getType()
+        : ((msgAny.role as string | undefined) ??
+          (msgAny._type as string | undefined));
+    const isAiMessage =
+      msgType === 'ai' || msgType === 'assistant' || msg instanceof AIMessage;
+
     if (typeof (msg as { getType?: unknown }).getType === 'function') {
       for (const id of getToolCallIds(msg)) {
         allToolCallIds.add(id);
@@ -631,20 +640,43 @@ export function sanitizeOrphanToolBlocks(
       }
     }
     if (Array.isArray(msgAny.content)) {
-      for (const block of msgAny.content as Array<Record<string, unknown>>) {
+      for (const rawBlock of msgAny.content as unknown[]) {
+        if (rawBlock == null || typeof rawBlock !== 'object') {
+          continue;
+        }
+        const block = rawBlock as Record<string, unknown>;
         if (
-          typeof block === 'object' &&
           (block.type === 'tool_use' || block.type === 'tool_call') &&
           typeof block.id === 'string' &&
           !block.id.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX)
         ) {
           allToolCallIds.add(block.id);
+        } else if (!isAiMessage) {
+          if (
+            block.type === 'tool_result' &&
+            typeof block.tool_use_id === 'string' &&
+            block.tool_use_id.length > 0
+          ) {
+            allToolResultIds.add(block.tool_use_id);
+          } else if (
+            block.toolResult != null &&
+            typeof block.toolResult === 'object'
+          ) {
+            const toolUseId = (block.toolResult as { toolUseId?: unknown })
+              .toolUseId;
+            if (typeof toolUseId === 'string' && toolUseId.length > 0) {
+              allToolResultIds.add(toolUseId);
+            }
+          }
         }
       }
     }
     const toolCallId = msgAny.tool_call_id as string | undefined;
     if (typeof toolCallId === 'string' && toolCallId.length > 0) {
       allToolResultIds.add(toolCallId);
+      if (msgType === 'tool' || msg instanceof ToolMessage) {
+        toolMessageResultIds.add(toolCallId);
+      }
     }
   }
 
@@ -656,7 +688,7 @@ export function sanitizeOrphanToolBlocks(
     }
   }
   if (!hasOrphans) {
-    for (const id of allToolResultIds) {
+    for (const id of toolMessageResultIds) {
       if (!allToolCallIds.has(id)) {
         hasOrphans = true;
         break;

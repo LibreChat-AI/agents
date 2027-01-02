@@ -19,6 +19,7 @@ import { ToolOutputReferenceRegistry } from '@/tools/toolOutputReferences';
 import { _convertMessagesToOpenAIParams } from '@/llm/openai/utils';
 import { createContextPressureMeter } from './contextPressureMeter';
 import { foldToolBlocksForToollessAgent } from '@/messages/format';
+import { pinFirstPartyAnthropicEnv } from '@/test/openaiEnv';
 import { OMITTED_IMAGE_TEXT } from '@/messages/vision';
 import { attemptInvoke } from '@/llm/invoke';
 import { Providers } from '@/common';
@@ -49,6 +50,7 @@ function createCapturingModel(): CapturingModel {
 }
 
 describe('prepareProviderRequest', () => {
+  pinFirstPartyAnthropicEnv();
   it.each([Providers.OPENAI, Providers.ANTHROPIC, Providers.BEDROCK])(
     'measures the instructionless handoff cue for %s without modifying its source',
     (provider) => {

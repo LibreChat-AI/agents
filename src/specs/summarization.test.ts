@@ -26,6 +26,7 @@ import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
 import { CustomAnthropic } from '@/llm/anthropic';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
 import * as providers from '@/llm/providers';
+import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { hasAnyEnv, hasEnv, hasEveryEnv } from './spec.utils';
 
 /** Extract plain text from a SummaryContentBlock's content array (test helper). */
@@ -2082,6 +2083,7 @@ describe('Cross-run summary lifecycle (no API keys)', () => {
 
 describe('Tight context with oversized tool results (no API keys)', () => {
   jest.setTimeout(60_000);
+  pinFirstPartyOpenAIEnv();
 
   const INSTRUCTIONS = 'You are a helpful assistant. Be concise.';
   const SUMMARY_RESPONSE =

@@ -19,6 +19,7 @@ import type { ExactTokenCountCache } from '@/llm/contextPressureMeter';
 import type * as t from '@/types';
 import {
   addTailCacheControl,
+  hasVolatileCacheBlock,
   isSyntheticMetaMessage,
   addBedrockTailCacheControl,
   isNovaModelId,
@@ -45,6 +46,18 @@ import {
   resolveEffectiveToolDefinition,
 } from '@/tools/CallerCapabilities';
 import {
+  DEFAULT_RESERVE_RATIO,
+  ORIGINAL_CONTENT_MAX_CHARS,
+  clampCalibrationRatio,
+  coalesceAdjacentUserTurns,
+  shouldPreserveCoalescedBlocks,
+  createPruneMessages,
+  findLastIndex,
+  getProviderMessageProvenance,
+  isSyntheticProviderContextMessage,
+  syncBudgetDerivedFields,
+} from '@/messages';
+import {
   bindableToolNames,
   filterBindableTools,
   isProgrammaticRunnerAutoBound,
@@ -53,16 +66,6 @@ import {
   resolveLocalImplementationNames,
   resolveLocalToolRegistry,
 } from '@/tools/local/resolveLocalExecutionTools';
-import {
-  DEFAULT_RESERVE_RATIO,
-  ORIGINAL_CONTENT_MAX_CHARS,
-  clampCalibrationRatio,
-  createPruneMessages,
-  findLastIndex,
-  getProviderMessageProvenance,
-  isSyntheticProviderContextMessage,
-  syncBudgetDerivedFields,
-} from '@/messages';
 import {
   ANTHROPIC_TOOL_TOKEN_MULTIPLIER,
   DEFAULT_TOOL_TOKEN_MULTIPLIER,
@@ -90,6 +93,7 @@ import { markStableInstructions } from '@/messages/stableInstructions';
 import { markProviderTextInput } from '@/protection/providerTextInput';
 import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { buildSummaryCarrierText } from '@/summarization/shared';
+import { requiresStrictAlternation } from '@/llm/providers';
 import { createSchemaOnlyTools } from '@/tools/schema';
 import { apportionTokenCounts } from '@/utils/tokens';
 import { isThinkingEnabled } from '@/llm/request';
@@ -311,6 +315,9 @@ const MAX_SUMMARIZATION_FAILURES = 3;
 function isProviderContextMessage(message: BaseMessage): boolean {
   if (isSyntheticProviderContextMessage(message)) {
     return true;
+  }
+  if (hasVolatileCacheBlock(message)) {
+    return false;
   }
   const parts = getProviderMessageProvenance(message)?.parts ?? [];
   return (
@@ -1435,9 +1442,18 @@ export class AgentContext {
           this._summaryLocation === 'user_message' &&
           this.hasSummary();
 
+        const strictAlternation = requiresStrictAlternation(this.provider, {
+          clientOptions: this.clientOptions,
+        });
+        const coalesceOptions = {
+          separateBlocks: shouldPreserveCoalescedBlocks(
+            this.provider,
+            this.useLegacyContent
+          ),
+        };
+
         if (anchorsOnUser) {
-          return [
-            ...(systemMessage ? [systemMessage] : []),
+          let body = [
             ...(summaryMessageFirst
               ? [this.buildSummaryHumanMessage(undefined)]
               : []),
@@ -1450,6 +1466,10 @@ export class AgentContext {
               ttl: this.getPromptCacheTtl(promptCacheProvider),
             }),
           ];
+          if (strictAlternation) {
+            body = coalesceAdjacentUserTurns(body, coalesceOptions);
+          }
+          return systemMessage ? [systemMessage, ...body] : body;
         }
 
         const bodyWithSummary =
@@ -1473,7 +1493,8 @@ export class AgentContext {
         if (
           promptCacheProvider != null &&
           dynamicTail.length === 0 &&
-          body.length >= 2
+          (body.length >= 2 ||
+            (body.length === 1 && hasVolatileCacheBlock(body[0])))
         ) {
           body = addTailCacheControl(
             body,
@@ -1513,6 +1534,9 @@ export class AgentContext {
           (stablePoints > 0 ? 0 : toolPoints);
         if (bedrockCache && excess > 0) {
           body = dropEarliestCachePoints(body, excess);
+        }
+        if (strictAlternation) {
+          body = coalesceAdjacentUserTurns(body, coalesceOptions);
         }
         return system ? [system, ...body] : body;
       })

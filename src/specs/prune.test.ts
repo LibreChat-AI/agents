@@ -3114,6 +3114,124 @@ describe('sanitizeOrphanToolBlocks', () => {
     // The stripped AI message was the last message → dropped (incomplete tool call)
     expect(result).toHaveLength(1);
   });
+
+  it('counts Anthropic tool_result blocks in user messages as paired results', () => {
+    const messages: BaseMessage[] = [
+      new HumanMessage('Search'),
+      new AIMessage({
+        content: [
+          { type: 'tool_use', id: 't1', name: 'search', input: { q: 'docs' } },
+        ],
+        tool_calls: [
+          { id: 't1', name: 'search', args: { q: 'docs' }, type: 'tool_call' },
+        ],
+      }),
+      new HumanMessage({
+        content: [
+          { type: 'tool_result', tool_use_id: 't1', content: 'Found docs' },
+        ],
+      }),
+    ];
+
+    const result = sanitizeOrphanToolBlocks(messages);
+    expect(result).toBe(messages);
+    expect(result).toHaveLength(3);
+    expect((result[1] as AIMessage).tool_calls).toHaveLength(1);
+  });
+
+  it('counts Bedrock toolResult blocks in user messages as paired results', () => {
+    const typedBedrock: BaseMessage[] = [
+      new HumanMessage('Search'),
+      new AIMessage({
+        content: [
+          { type: 'tool_use', id: 'b1', name: 'search', input: { q: 'docs' } },
+        ],
+        tool_calls: [
+          { id: 'b1', name: 'search', args: { q: 'docs' }, type: 'tool_call' },
+        ],
+      }),
+      new HumanMessage({
+        content: [
+          {
+            type: 'toolResult',
+            toolResult: {
+              toolUseId: 'b1',
+              content: [{ text: 'Found docs' }],
+            },
+          },
+        ],
+      }),
+    ];
+    expect(sanitizeOrphanToolBlocks(typedBedrock)).toBe(typedBedrock);
+
+    const bareBedrock: BaseMessage[] = [
+      new HumanMessage('Search'),
+      new AIMessage({
+        content: [{ type: 'tool_use', id: 'b2', name: 'search', input: {} }],
+        tool_calls: [
+          { id: 'b2', name: 'search', args: {}, type: 'tool_call' },
+        ],
+      }),
+      new HumanMessage({
+        content: [
+          {
+            toolResult: {
+              toolUseId: 'b2',
+              content: [{ text: 'Found docs' }],
+            },
+          },
+        ] as unknown as BaseMessage['content'],
+      }),
+    ];
+    expect(sanitizeOrphanToolBlocks(bareBedrock)).toBe(bareBedrock);
+  });
+
+  it('still strips real orphan tool_use while keeping calls paired with user tool_result blocks', () => {
+    const messages: BaseMessage[] = [
+      new HumanMessage('Run two tools'),
+      new AIMessage({
+        content: [
+          { type: 'tool_use', id: 't_paired', name: 'search', input: {} },
+          { type: 'tool_use', id: 't_orphan', name: 'calc', input: {} },
+        ],
+        tool_calls: [
+          { id: 't_paired', name: 'search', args: {}, type: 'tool_call' },
+          { id: 't_orphan', name: 'calc', args: {}, type: 'tool_call' },
+        ],
+      }),
+      new HumanMessage({
+        content: [
+          { type: 'tool_result', tool_use_id: 't_paired', content: 'ok' },
+        ],
+      }),
+    ];
+
+    const result = sanitizeOrphanToolBlocks(messages);
+    expect(result).toHaveLength(3);
+    const ai = result[1] as AIMessage;
+    expect(ai.tool_calls?.map((tc) => tc.id)).toEqual(['t_paired']);
+    expect(ai.content).toEqual([
+      { type: 'tool_use', id: 't_paired', name: 'search', input: {} },
+    ]);
+  });
+
+  it('leaves a user message whose only content is an orphan tool_result untouched', () => {
+    const messages: BaseMessage[] = [
+      new HumanMessage('Hello'),
+      new HumanMessage({
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'missing_call',
+            content: 'orphan result',
+          },
+        ],
+      }),
+    ];
+
+    const result = sanitizeOrphanToolBlocks(messages);
+    expect(result).toBe(messages);
+  });
 });
 
 describe('prunedMemory ordering with thinking enabled', () => {

@@ -1,5 +1,9 @@
 import type { MessageContentComplex } from '@langchain/core/messages';
-import { getCacheControl, withCacheControl } from './cache';
+import {
+  getCacheControl,
+  preserveVolatileCacheBlock,
+  withCacheControl,
+} from './cache';
 import { getMediaMimeType } from '@/utils/tokens';
 
 /** Stands in for each image a model without image input cannot read. */
@@ -36,7 +40,10 @@ export function toOmittedImageBlock(
     text: OMITTED_IMAGE_TEXT,
   };
   const marker = getCacheControl(image);
-  return marker == null ? text : withCacheControl(text, marker);
+  return preserveVolatileCacheBlock(
+    image,
+    marker == null ? text : withCacheControl(text, marker)
+  );
 }
 
 /**
@@ -52,7 +59,9 @@ export function omitImageBlock(
   }
   if (block.type === 'tool_result' && Array.isArray(block.content)) {
     const nested = omitImageBlocks(block.content as MessageContentComplex[]);
-    return nested == null ? block : { ...block, content: nested };
+    return nested == null
+      ? block
+      : preserveVolatileCacheBlock(block, { ...block, content: nested });
   }
   const source =
     block.type === 'document'
@@ -69,7 +78,10 @@ export function omitImageBlock(
   const nested = omitImageBlocks(source.content as MessageContentComplex[]);
   return nested == null
     ? block
-    : { ...block, source: { ...source, content: nested } };
+    : preserveVolatileCacheBlock(block, {
+      ...block,
+      source: { ...source, content: nested },
+    });
 }
 
 /**

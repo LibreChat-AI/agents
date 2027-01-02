@@ -20,6 +20,7 @@ import { addBedrockTailCacheControl } from '@/messages/cache';
 import { createSummarizeNode } from '@/summarization/node';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { CustomChatBedrockConverse } from '@/llm/bedrock';
+import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { resolveStreamLimits } from '@/llm/streamLimits';
 import { AgentContext } from '@/agents/AgentContext';
 import { createTokenCounter } from '@/utils/tokens';
@@ -30,6 +31,8 @@ import { ChatOpenAI } from '@/llm/openai';
 import * as events from '@/utils/events';
 import * as init from '@/llm/init';
 import { Run } from '@/run';
+
+pinFirstPartyOpenAIEnv();
 
 const count: t.TokenCounter = (message) =>
   Math.ceil(JSON.stringify(message.content).length / 4) + 4;
@@ -2294,20 +2297,18 @@ describe('compaction request windows', () => {
     primary.failure = () => new Error('Primary failed');
     const truncated = new SummaryModel();
     Object.defineProperty(truncated, 'stream', { value: undefined });
-    jest
-      .spyOn(truncated, 'invoke')
-      .mockResolvedValue(
-        new AIMessageChunk({
-          content: '',
-          tool_calls: [{ id: 'truncated', name: 'search', args: {} }],
-          response_metadata: { stopReason: 'max_tokens' },
-          usage_metadata: {
-            input_tokens: 100,
-            output_tokens: 50,
-            total_tokens: 150,
-          },
-        })
-      );
+    jest.spyOn(truncated, 'invoke').mockResolvedValue(
+      new AIMessageChunk({
+        content: '',
+        tool_calls: [{ id: 'truncated', name: 'search', args: {} }],
+        response_metadata: { stopReason: 'max_tokens' },
+        usage_metadata: {
+          input_tokens: 100,
+          output_tokens: 50,
+          total_tokens: 150,
+        },
+      })
+    );
     const successful = new SummaryModel();
     successful.summaryUsage = {
       input_tokens: 321,

@@ -8,6 +8,7 @@ import { _convertMessagesToAnthropicPayload } from '@/llm/anthropic/utils/messag
 import { partitionAndMarkAnthropicToolCache } from '@/messages/anthropicToolCache';
 import { _convertMessagesToOpenAIParams } from '@/llm/openai/utils';
 import { foldToolBlocksForToollessAgent } from '@/messages/format';
+import { pinFirstPartyAnthropicEnv } from '@/test/openaiEnv';
 import { formatContentStrings } from '@/messages/content';
 import { projectArtifactPayload } from '@/messages/core';
 import { AgentContext } from '../AgentContext';
@@ -15,6 +16,8 @@ import { Providers } from '@/common';
 
 const providers = [Providers.ANTHROPIC, Providers.OPENROUTER] as const;
 const ttls = ['5m', '1h'] as const;
+
+pinFirstPartyAnthropicEnv();
 
 function createContext(
   provider: (typeof providers)[number],
@@ -58,6 +61,21 @@ function markedMessages(messages: BaseMessage[]): BaseMessage[] {
 
 function shape(messages: BaseMessage[]): string[] {
   return messages.map((message) => {
+    if (Array.isArray(message.content)) {
+      const blocks = (message.content as MessageContentComplex[]).map(
+        (block) => {
+          const mark = 'cache_control' in block ? '*' : '';
+          const raw =
+            'text' in block && typeof block.text === 'string'
+              ? block.text.split('\n')[0]
+              : '';
+          return `${raw}${mark}`;
+        }
+      );
+      if (blocks.length > 1) {
+        return `${message.getType()}:[${blocks.join('|')}]`;
+      }
+    }
     const marker = markedBlocks(message).length > 0 ? '*' : '';
     const text = message.text === '' ? '' : `:${message.text.split('\n')[0]}`;
     return `${message.getType()}${marker}${text}`;
@@ -104,9 +122,7 @@ describe.each(providers)('%s dynamic prompt caching', (provider) => {
         expect(result.at(-1)).toBeInstanceOf(ToolMessage);
         expect((result.at(-1) as ToolMessage).tool_call_id).toBe(id);
         expect(JSON.stringify(history)).toBe(before);
-        expect(result.map((message) => message.text)).toContain(
-          'Current timestamp: Monday'
-        );
+        expect(JSON.stringify(result)).toContain('Current timestamp: Monday');
       }
     }
   );
@@ -134,7 +150,14 @@ describe.each(providers)('%s dynamic prompt caching', (provider) => {
       'Current timestamp: Tuesday'
     ).systemRunnable!.invoke(history);
     expect(changed.slice(0, 5)).toEqual(result.slice(0, 5));
-    expect(changed[5].content).toBe('Current timestamp: Tuesday');
+    expect(changed[5].content).toEqual(
+      provider === Providers.OPENROUTER
+        ? [
+          { type: 'text', text: 'Current timestamp: Tuesday' },
+          { type: 'text', text: 'Research the task' },
+        ]
+        : 'Current timestamp: Tuesday'
+    );
     expect(markedMessages(changed).map((message) => message.text)).toEqual([
       'Stable instructions',
       'Second answer',
@@ -250,19 +273,23 @@ describe.each(providers)('%s dynamic prompt caching', (provider) => {
   it('preserves single-message instruction ordering without anchoring dynamic text', async () => {
     const ctx = createContext(provider);
     const result = await ctx.systemRunnable!.invoke([new HumanMessage('Task')]);
+    if (provider === Providers.OPENROUTER) {
+      expect(result).toHaveLength(2);
+      expect(result[1].content).toEqual([
+        { type: 'text', text: 'Task' },
+        { type: 'text', text: 'Current timestamp: Monday' },
+      ]);
+      expect(markedMessages(result).map((message) => message.text)).toEqual([
+        'Stable instructions',
+      ]);
+      return;
+    }
     const bodyText = result.slice(1).map((message) => message.text);
-    expect(bodyText).toEqual(
-      provider === Providers.ANTHROPIC
-        ? ['Current timestamp: Monday', 'Task']
-        : ['Task', 'Current timestamp: Monday']
-    );
-    const expectedAnchors =
-      provider === Providers.ANTHROPIC
-        ? ['Stable instructions', 'Task']
-        : ['Stable instructions'];
-    expect(markedMessages(result).map((message) => message.text)).toEqual(
-      expectedAnchors
-    );
+    expect(bodyText).toEqual(['Current timestamp: Monday', 'Task']);
+    expect(markedMessages(result).map((message) => message.text)).toEqual([
+      'Stable instructions',
+      'Task',
+    ]);
   });
 
   it('does not anchor instruction-only or summary-only bodies', async () => {
@@ -302,8 +329,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
     ]);
     expect(shape(opening)).toEqual([
       'system*:Stable instructions',
-      'human*:Q1',
-      'human:Current timestamp: Monday',
+      'human:[Q1*|Current timestamp: Monday]',
     ]);
 
     const later = await openRouterPrompt(model, [
@@ -315,8 +341,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
       'system*:Stable instructions',
       'human:Q1',
       'ai:A1',
-      'human*:Q2',
-      'human:Current timestamp: Monday',
+      'human:[Q2*|Current timestamp: Monday]',
     ]);
   });
 
@@ -349,16 +374,15 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
       'system*:Stable instructions',
       'human:Earlier',
       'ai:Earlier answer',
-      'human*:Latest',
-      'human:Current timestamp: Monday',
+      'human:[Latest*|Current timestamp: Monday]',
       'ai',
       'tool*:Result call_1',
     ]);
-    expect(markedMessages(result).map((message) => message.text)).toEqual([
-      'Stable instructions',
-      'Latest',
-      'Result call_1',
-    ]);
+    expect(
+      result
+        .flatMap(markedBlocks)
+        .map((block) => ('text' in block ? block.text : ''))
+    ).toEqual(['Stable instructions', 'Latest', 'Result call_1']);
   });
 
   it('skips synthetic human messages when choosing the conversation breakpoint', async () => {
@@ -376,15 +400,13 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
 
     expect(shape(result)).toEqual([
       'system*:Stable instructions',
-      'human*:User task',
-      'human:Current timestamp: Monday',
-      'human:Skill context',
-      'human:Meta context',
+      'human:[User task*|Current timestamp: Monday|Skill context|Meta context]',
     ]);
-    expect(markedMessages(result).map((message) => message.text)).toEqual([
-      'Stable instructions',
-      'User task',
-    ]);
+    expect(
+      result
+        .flatMap(markedBlocks)
+        .map((block) => ('text' in block ? block.text : ''))
+    ).toEqual(['Stable instructions', 'User task']);
   });
 
   it('anchors on the user message rather than a tool artifact payload', async () => {
@@ -410,20 +432,17 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
 
     expect(shape(await openRouterPrompt(model, history))).toEqual([
       'system*:Stable instructions',
-      'human*:Q1',
-      'human:Current timestamp: Monday',
+      'human:[Q1*|Current timestamp: Monday]',
       'ai',
       'tool:Tool response is included in the next message as a Human message',
-      'human*:Chart 1',
+      'human:[Chart 1|*]',
     ]);
   });
 
   it('anchors on the user message rather than tool history folded for a tool-less agent', async () => {
     const expected = [
       'system*:Stable instructions',
-      'human*:Q1',
-      'human:Current timestamp: Monday',
-      'human*:[Previous tool interaction]',
+      'human:[Q1*|Current timestamp: Monday|[Previous tool interaction]*]',
     ];
     const histories = [
       [new HumanMessage('Q1'), ...toolExchange('call_1')],
@@ -465,8 +484,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
 
     expect(shape(await openRouterPrompt(model, history))).toEqual([
       'system*:Stable instructions',
-      'human*:Q1',
-      'human:Current timestamp: Monday',
+      'human:[Q1*|Current timestamp: Monday]',
       'ai:Predecessor answer',
       'human:Continue as the receiving agent.',
     ]);
@@ -501,8 +519,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
     ]);
     expect(shape(handoff)).toEqual([
       'system*:Stable instructions',
-      'human*:Q1',
-      'human:Current timestamp: Monday',
+      'human:[Q1*|Current timestamp: Monday]',
       'ai:Predecessor answer',
       'human:Continue as the receiving agent.',
       'ai',
@@ -518,8 +535,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
     ]);
     expect(shape(steps)).toEqual([
       'system*:Stable instructions',
-      'human*:Q1',
-      'human:Current timestamp: Monday',
+      'human:[Q1*|Current timestamp: Monday]',
       'ai:Checking',
       'tool*:Result 1',
       'ai:One more',
@@ -537,8 +553,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
     expect(shape(result)).toEqual([
       'human:Q1',
       'ai:A1',
-      'human*:Q2',
-      'human:Current timestamp: Monday',
+      'human:[Q2*|Current timestamp: Monday]',
     ]);
     expect(result.some((message) => message.getType() === 'system')).toBe(
       false
@@ -560,14 +575,37 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
         new AIMessage('A1'),
         new HumanMessage('Q2'),
       ]);
-      const summaryIndex = result.findIndex((message) =>
-        message.text.includes('Compacted history')
-      );
-      const anchorIndex = result.findIndex((message) => message.text === 'Q2');
-
-      expect(summaryIndex).toBe(precedesMessages ? 1 : anchorIndex - 1);
-      expect(markedBlocks(result[anchorIndex])).toHaveLength(1);
-      expect(result[anchorIndex + 1].text).toBe('Current timestamp: Monday');
+      expect(result.map((message) => message.getType())).toEqual([
+        'system',
+        'human',
+        'ai',
+        'human',
+      ]);
+      if (precedesMessages) {
+        const openingBlocks = result[1].content as Array<{ text?: string }>;
+        expect(openingBlocks[0].text).toContain('Compacted history');
+        expect(openingBlocks[1]).toEqual({ type: 'text', text: 'Q1' });
+        expect(result[3].content).toEqual([
+          {
+            type: 'text',
+            text: 'Q2',
+            cache_control: { type: 'ephemeral', ttl: '1h' },
+          },
+          { type: 'text', text: 'Current timestamp: Monday' },
+        ]);
+      } else {
+        const tailBlocks = result[3].content as Array<Record<string, unknown>>;
+        expect(String(tailBlocks[0].text)).toContain('Compacted history');
+        expect(tailBlocks[1]).toEqual({
+          type: 'text',
+          text: 'Q2',
+          cache_control: { type: 'ephemeral', ttl: '1h' },
+        });
+        expect(tailBlocks[2]).toEqual({
+          type: 'text',
+          text: 'Current timestamp: Monday',
+        });
+      }
     }
   );
 
@@ -611,9 +649,15 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
       new AIMessage('A2'),
       new HumanMessage('Q3'),
     ]);
-    const anchor = previous.findIndex((message) => message.text === 'Q2');
+    const anchor = previous.length - 1;
 
-    expect(markedBlocks(previous[anchor])).toHaveLength(1);
+    expect(markedBlocks(previous[anchor])).toEqual([
+      {
+        type: 'text',
+        text: 'Q2',
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      },
+    ]);
     expect(JSON.stringify(next.slice(0, anchor))).toBe(
       JSON.stringify(previous.slice(0, anchor))
     );
@@ -631,8 +675,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
       'system*:Stable instructions',
       'human:Q1',
       'ai*:A1',
-      'human:Current timestamp: Monday',
-      'human*:Q2',
+      'human:[Current timestamp: Monday|Q2*]',
     ]);
 
     const gemini = await openRouterPrompt(
@@ -645,8 +688,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
     expect(shape(gemini)).toEqual([
       'human:Q1',
       'ai*:A1',
-      'human:Current timestamp: Monday',
-      'human*:Q2',
+      'human:[Current timestamp: Monday|Q2*]',
     ]);
   });
 });

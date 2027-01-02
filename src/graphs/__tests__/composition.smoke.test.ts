@@ -9,10 +9,13 @@ import type { ToolCall } from '@langchain/core/messages/tool';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
 import { getProviderMessageProvenance } from '@/messages/provenance';
+import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { MultiAgentGraph } from '../MultiAgentGraph';
 import { Constants, Providers } from '@/common';
 import { FakeChatModel } from '@/llm/fake';
 import { StandardGraph } from '../Graph';
+
+pinFirstPartyOpenAIEnv();
 
 const CHAIN_PROMPT_PREFIX = 'Previous context:\n';
 
@@ -415,10 +418,7 @@ describe('LangGraph composition smoke tests', () => {
     const model = new HandoffBridgeChatModel();
     const graph = new MultiAgentGraph({
       runId: 'handoff-provenance-smoke',
-      agents: [
-        { ...makeAgent('A'), graphTools: [lookup] },
-        makeAgent('B'),
-      ],
+      agents: [{ ...makeAgent('A'), graphTools: [lookup] }, makeAgent('B')],
       edges: [
         {
           from: 'A',
@@ -438,9 +438,7 @@ describe('LangGraph composition smoke tests', () => {
       );
 
     const recipientMessages = model.invocations.find((messages) =>
-      messages.some(
-        (message) => message.additional_kwargs.source === 'routing'
-      )
+      messages.some((message) => message.additional_kwargs.source === 'routing')
     );
     const routingPrompt = recipientMessages?.find(
       (message) => message.additional_kwargs.source === 'routing'
@@ -556,7 +554,9 @@ describe('LangGraph composition smoke tests', () => {
     const routingPrompt = model.invocations[1].find(
       (message) => message.additional_kwargs.source === 'routing'
     );
-    expect(routingPrompt?.content).toEqual(expect.stringContaining('truncated'));
+    expect(routingPrompt?.content).toEqual(
+      expect.stringContaining('truncated')
+    );
     expect(String(routingPrompt?.content).length).toBeLessThan(500);
     expect(largeResult).toContain('large routed result');
   });
@@ -597,7 +597,9 @@ describe('LangGraph composition smoke tests', () => {
     const routingPrompt = model.invocations[1].find(
       (message) => message.additional_kwargs.source === 'routing'
     );
-    expect(routingPrompt?.content).toEqual(expect.stringContaining('truncated'));
+    expect(routingPrompt?.content).toEqual(
+      expect.stringContaining('truncated')
+    );
     expect(String(routingPrompt?.content).length).toBeLessThan(500);
     expect(largeResult).toContain('large routed result');
   });
@@ -816,7 +818,9 @@ describe('LangGraph composition smoke tests', () => {
     const routingPrompt = model.invocations
       .flat()
       .find((message) => message.additional_kwargs.source === 'routing');
-    expect(routingPrompt?.content).toEqual(expect.stringContaining('truncated'));
+    expect(routingPrompt?.content).toEqual(
+      expect.stringContaining('truncated')
+    );
     expect(String(routingPrompt?.content).length).toBeLessThan(500);
     expect(largeInstructions.length).toBeGreaterThan(40_000);
   });

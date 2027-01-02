@@ -13,12 +13,15 @@ import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager
 import type { ChatGenerationChunk } from '@langchain/core/outputs';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
+import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { OMITTED_IMAGE_TEXT } from '@/messages/vision';
 import { MultiAgentGraph } from '../MultiAgentGraph';
 import { Constants, Providers } from '@/common';
 import { FakeChatModel } from '@/llm/fake';
 import * as init from '@/llm/init';
 import { Run } from '@/run';
+
+pinFirstPartyOpenAIEnv();
 
 const image = {
   type: 'image_url',

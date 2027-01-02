@@ -531,7 +531,7 @@ export class CustomAnthropic extends ChatAnthropicMessages {
   contextManagement?: AnthropicContextManagementConfigParam;
   dropMismatchedThinkingBlocks?: boolean;
   /** A client the host builds itself (Vertex AI) owns its headers. */
-  private readonly hasHostClient: boolean;
+  readonly hasHostClient: boolean;
   private readonly options: object;
   constructor(fields?: CustomAnthropicInput) {
     super(fields);

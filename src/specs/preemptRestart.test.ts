@@ -21,10 +21,13 @@ import type { BaseMessage } from '@langchain/core/messages';
 import type { LLMResult } from '@langchain/core/outputs';
 import type { HookCallback } from '@/hooks/types';
 import type * as t from '@/types';
+import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { HookRegistry } from '@/hooks/HookRegistry';
 import { GraphEvents, Providers } from '@/common';
 import { FakeChatModel } from '@/llm/fake';
 import { Run } from '@/run';
+
+pinFirstPartyOpenAIEnv();
 
 const RESTARTED_RESPONSE = 'Answering the steer instead.';
 
@@ -289,11 +292,22 @@ async function createRestartRun(options: {
       instructions: 'Answer plainly.',
     },
     hooks: registry,
-    ...(options.protectedText === true ? { providerTextProtection: {
-      version: 1 as const, timeoutMs: 10000, maxAttemptBytes: 65536, maxBufferedBytes: 262144,
-      classify: (): 'prose' => 'prose',
-      inspect: ({ content }: { content: string }) => ({ version: 1 as const, ok: true as const, value: { content, replacements: 0, categories: [] } }),
-    } } : {}),
+    ...(options.protectedText === true
+      ? {
+        providerTextProtection: {
+          version: 1 as const,
+          timeoutMs: 10000,
+          maxAttemptBytes: 65536,
+          maxBufferedBytes: 262144,
+          classify: (): 'prose' => 'prose',
+          inspect: ({ content }: { content: string }) => ({
+            version: 1 as const,
+            ok: true as const,
+            value: { content, replacements: 0, categories: [] },
+          }),
+        },
+      }
+      : {}),
     preemption: options.preemption,
     /**
      * Required for a discarded turn to report usage at all: a turn that ends
@@ -329,83 +343,99 @@ function userTexts(messages: BaseMessage[]): string[] {
 }
 
 describe('cooperative restart (end-to-end via Run)', () => {
-  it.each([false, true])('discards a silent turn and re-issues it with the steer appended (protected=%s)', async (protectedText) => {
-    const host = createHost(0);
-    /**
-     * The screenshot case: the provider has accepted the request and gone
-     * quiet. No chunk will ever arrive to poll on, so the wake is the only
-     * thing that can reach this turn.
-     */
-    const model = new SilentThenAnsweringModel({
-      responses: [RESTARTED_RESPONSE],
-    });
-    const run = await createRestartRun({
-      runId: `restart-silent-${protectedText}`,
-      protectedText,
-      preemption: host.preemption,
-      model,
-      hook: () => {
-        host.disarm();
-        return {
-          injectedMessages: [
-            { role: 'user' as const, content: 'actually, be brief' },
-          ],
-        };
-      },
-    });
-    model.onFirstStream = protectedText ? () => { setImmediate(host.arm); } : host.arm;
+  it.each([false, true])(
+    'discards a silent turn and re-issues it with the steer appended (protected=%s)',
+    async (protectedText) => {
+      const host = createHost(0);
+      /**
+       * The screenshot case: the provider has accepted the request and gone
+       * quiet. No chunk will ever arrive to poll on, so the wake is the only
+       * thing that can reach this turn.
+       */
+      const model = new SilentThenAnsweringModel({
+        responses: [RESTARTED_RESPONSE],
+      });
+      const run = await createRestartRun({
+        runId: `restart-silent-${protectedText}`,
+        protectedText,
+        preemption: host.preemption,
+        model,
+        hook: () => {
+          host.disarm();
+          return {
+            injectedMessages: [
+              { role: 'user' as const, content: 'actually, be brief' },
+            ],
+          };
+        },
+      });
+      model.onFirstStream = protectedText
+        ? () => {
+          setImmediate(host.arm);
+        }
+        : host.arm;
 
-    await run.processStream(
-      { messages: [new HumanMessage('tell me a long story')] },
-      streamConfig
-    );
+      await run.processStream(
+        { messages: [new HumanMessage('tell me a long story')] },
+        streamConfig
+      );
 
-    expect(model.prompts).toHaveLength(2);
-    /**
-     * The whole safety argument in one assertion: the discarded turn leaves no
-     * assistant message behind, so the injected turn sits directly after the
-     * original question. Adjacent user turns are native on Anthropic, OpenAI
-     * and Gemini, and normalized for the strict-alternation providers.
-     */
-    expect(userTexts(model.prompts[1])).toEqual([
-      'tell me a long story',
-      'actually, be brief',
-    ]);
-    expect(
-      model.prompts[1].some((message) => message.getType() === 'ai')
-    ).toBe(false);
-  });
+      expect(model.prompts).toHaveLength(2);
+      /**
+       * The whole safety argument in one assertion: the discarded turn leaves no
+       * assistant message behind, so the injected turn sits directly after the
+       * original question. Adjacent user turns are native on Anthropic, OpenAI
+       * and Gemini, and normalized for the strict-alternation providers.
+       */
+      expect(userTexts(model.prompts[1])).toEqual([
+        'tell me a long story',
+        'actually, be brief',
+      ]);
+      expect(
+        model.prompts[1].some((message) => message.getType() === 'ai')
+      ).toBe(false);
+    }
+  );
 
-  it.each([false, true])('discards a thinking-only turn once the request outlives the grace (protected=%s)', async (protectedText) => {
-    const host = createHost(0);
-    const model = new ThinkingThenAnsweringModel({
-      responses: [RESTARTED_RESPONSE],
-    });
-    const run = await createRestartRun({
-      runId: `restart-thinking-${protectedText}`,
-      protectedText,
-      preemption: host.preemption,
-      model,
-      hook: () => {
-        host.disarm();
-        return {
-          injectedMessages: [{ role: 'user' as const, content: 'stop there' }],
-        };
-      },
-    });
-    model.onFirstStream = protectedText ? () => { setImmediate(host.arm); } : host.arm;
+  it.each([false, true])(
+    'discards a thinking-only turn once the request outlives the grace (protected=%s)',
+    async (protectedText) => {
+      const host = createHost(0);
+      const model = new ThinkingThenAnsweringModel({
+        responses: [RESTARTED_RESPONSE],
+      });
+      const run = await createRestartRun({
+        runId: `restart-thinking-${protectedText}`,
+        protectedText,
+        preemption: host.preemption,
+        model,
+        hook: () => {
+          host.disarm();
+          return {
+            injectedMessages: [
+              { role: 'user' as const, content: 'stop there' },
+            ],
+          };
+        },
+      });
+      model.onFirstStream = protectedText
+        ? () => {
+          setImmediate(host.arm);
+        }
+        : host.arm;
 
-    await run.processStream(
-      { messages: [new HumanMessage('think it through')] },
-      streamConfig
-    );
+      await run.processStream(
+        { messages: [new HumanMessage('think it through')] },
+        streamConfig
+      );
 
-    expect(model.prompts).toHaveLength(2);
-    expect(userTexts(model.prompts[1])).toEqual([
-      'think it through',
-      'stop there',
-    ]);
-  });
+      expect(model.prompts).toHaveLength(2);
+      expect(userTexts(model.prompts[1])).toEqual([
+        'think it through',
+        'stop there',
+      ]);
+    }
+  );
 
   it('prefers a seal when text arrives inside the grace window', async () => {
     const host = createHost(60_000);
@@ -440,9 +470,9 @@ describe('cooperative restart (end-to-end via Run)', () => {
      * grace window is what guarantees it: reasoning alone must not convert a
      * turn whose text was moments away.
      */
-    expect(
-      model.prompts[1].some((message) => message.getType() === 'ai')
-    ).toBe(true);
+    expect(model.prompts[1].some((message) => message.getType() === 'ai')).toBe(
+      true
+    );
   });
 
   it('re-issues the call when a restart boundary injects nothing', async () => {
@@ -901,10 +931,13 @@ describe('a failure concurrent with a restart', () => {
     };
 
     await expect(
-      run.processStream({ messages: [new HumanMessage('go')] }, {
-        ...streamConfig,
-        signal: controller.signal,
-      })
+      run.processStream(
+        { messages: [new HumanMessage('go')] },
+        {
+          ...streamConfig,
+          signal: controller.signal,
+        }
+      )
     ).rejects.toBeDefined();
 
     /**

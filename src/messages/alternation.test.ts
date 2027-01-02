@@ -13,34 +13,36 @@ import { getLegacyFunctionCallId } from './toolResultTypes';
 import { Providers } from '@/common';
 
 describe('strictAlternationProviders', () => {
-  it('covers the providers that reject consecutive user turns', () => {
+  it('covers the built-in providers that require strict alternation', () => {
     expect(strictAlternationProviders.has(Providers.BEDROCK)).toBe(true);
     expect(strictAlternationProviders.has(Providers.MISTRAL)).toBe(true);
     expect(strictAlternationProviders.has(Providers.MISTRALAI)).toBe(true);
+    expect(strictAlternationProviders.has(Providers.OPENROUTER)).toBe(true);
+    expect(strictAlternationProviders.has(Providers.DEEPSEEK)).toBe(true);
+    expect(strictAlternationProviders.has(Providers.MOONSHOT)).toBe(true);
+    expect(strictAlternationProviders.has(Providers.GOOGLE)).toBe(true);
+    expect(strictAlternationProviders.has(Providers.VERTEXAI)).toBe(true);
   });
 
-  it('leaves providers that accept them alone', () => {
+  it('leaves first-party tolerant providers alone', () => {
     expect(strictAlternationProviders.has(Providers.ANTHROPIC)).toBe(false);
     expect(strictAlternationProviders.has(Providers.OPENAI)).toBe(false);
-    expect(strictAlternationProviders.has(Providers.GOOGLE)).toBe(false);
+    expect(strictAlternationProviders.has(Providers.AZURE)).toBe(false);
+    expect(strictAlternationProviders.has(Providers.XAI)).toBe(false);
   });
 });
 
 describe('coalesceAdjacentUserTurns', () => {
-  it('leaves an already-alternating run untouched, returning the SAME array', () => {
+  it('leaves an already-alternating run untouched, returning the SAME array in both string and block modes', () => {
     const messages = [
       new HumanMessage({ content: 'question' }),
       new AIMessage({ content: 'answer' }),
       new HumanMessage({ content: 'follow-up' }),
     ];
-    const result = coalesceAdjacentUserTurns(messages);
-    /**
-     * Identity, not just equality: the pass runs twice for a primary
-     * Bedrock/Mistral call (createCallModel, then the attemptInvoke funnel),
-     * so the normalized second pass must not reallocate a context-sized
-     * array — and origin tracking early-exits on `before === after`.
-     */
-    expect(result).toBe(messages);
+    expect(coalesceAdjacentUserTurns(messages)).toBe(messages);
+    expect(coalesceAdjacentUserTurns(messages, { separateBlocks: true })).toBe(
+      messages
+    );
   });
 
   it('is idempotent by identity: re-coalescing merged output is a no-op', () => {
@@ -157,9 +159,7 @@ describe('coalesceAdjacentUserTurns', () => {
     const result = coalesceAdjacentUserTurns([
       new AIMessage({
         content: '',
-        tool_calls: [
-          { id: 't1', name: 'lookup', args: {}, type: 'tool_call' },
-        ],
+        tool_calls: [{ id: 't1', name: 'lookup', args: {}, type: 'tool_call' }],
       }),
       new HumanMessage({
         content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
@@ -274,13 +274,13 @@ describe('coalesceAdjacentUserTurns', () => {
     const result = coalesceAdjacentUserTurns([
       new AIMessage({
         content: '',
-        tool_calls: [
-          { id: 't1', name: 'lookup', args: {}, type: 'tool_call' },
-        ],
+        tool_calls: [{ id: 't1', name: 'lookup', args: {}, type: 'tool_call' }],
       }),
       firstResult,
       new HumanMessage({
-        content: [{ type: 'tool_result', tool_use_id: 't1', content: 'second' }],
+        content: [
+          { type: 'tool_result', tool_use_id: 't1', content: 'second' },
+        ],
       }),
       new HumanMessage({ content: 'steer' }),
     ]);
@@ -568,30 +568,33 @@ describe('coalesceAdjacentUserTurns', () => {
     ['system source', { source: 'system' }],
     ['meta flag', { isMeta: true }],
     ['injected flag', { injected: true }],
-  ])('defaults an unstamped human with a caller-controlled %s to user', (_, metadata) => {
-    const result = coalesceAdjacentUserTurns([
-      new HumanMessage({
-        content: 'caller bytes',
-        additional_kwargs: {
-          ...metadata,
-          sourceMessageId: 'caller-row',
-        },
-      }),
-      new HumanMessage({
-        content: 'next',
-        additional_kwargs: { sourceMessageId: 'next-row' },
-      }),
-    ]);
+  ])(
+    'defaults an unstamped human with a caller-controlled %s to user',
+    (_, metadata) => {
+      const result = coalesceAdjacentUserTurns([
+        new HumanMessage({
+          content: 'caller bytes',
+          additional_kwargs: {
+            ...metadata,
+            sourceMessageId: 'caller-row',
+          },
+        }),
+        new HumanMessage({
+          content: 'next',
+          additional_kwargs: { sourceMessageId: 'next-row' },
+        }),
+      ]);
 
-    expect(result).toHaveLength(1);
-    expect(result[0].additional_kwargs.provenance).toEqual({
-      version: 1,
-      parts: [
-        { attribution: 'user', sourceMessageId: 'caller-row' },
-        { attribution: 'user', sourceMessageId: 'next-row' },
-      ],
-    });
-  });
+      expect(result).toHaveLength(1);
+      expect(result[0].additional_kwargs.provenance).toEqual({
+        version: 1,
+        parts: [
+          { attribution: 'user', sourceMessageId: 'caller-row' },
+          { attribution: 'user', sourceMessageId: 'next-row' },
+        ],
+      });
+    }
+  );
 
   it.each([
     [
@@ -651,21 +654,24 @@ describe('coalesceAdjacentUserTurns', () => {
         PROVIDER_MESSAGE_PROVENANCE_LIMITS.maxSourceMessageIds + 1
       ).fill('forged'),
     ],
-  ])('preserves %s legacy lineage invalidity across a human merge', (_, sourceMessageIds) => {
-    const result = coalesceAdjacentUserTurns([
-      new HumanMessage({
-        content: 'caller bytes',
-        additional_kwargs: { sourceMessageIds },
-      }),
-      new HumanMessage({ content: 'next' }),
-    ]);
+  ])(
+    'preserves %s legacy lineage invalidity across a human merge',
+    (_, sourceMessageIds) => {
+      const result = coalesceAdjacentUserTurns([
+        new HumanMessage({
+          content: 'caller bytes',
+          additional_kwargs: { sourceMessageIds },
+        }),
+        new HumanMessage({ content: 'next' }),
+      ]);
 
-    expect(result[0].additional_kwargs.provenance).toEqual({
-      version: 1,
-      parts: null,
-    });
-    expect(result[0].additional_kwargs.provenance).not.toBe(sourceMessageIds);
-  });
+      expect(result[0].additional_kwargs.provenance).toEqual({
+        version: 1,
+        parts: null,
+      });
+      expect(result[0].additional_kwargs.provenance).not.toBe(sourceMessageIds);
+    }
+  );
 
   it('keeps steer user attribution even when legacy metadata marks it meta', () => {
     const result = coalesceAdjacentUserTurns([
@@ -742,6 +748,18 @@ describe('coalesceAdjacentUserTurns', () => {
     expect(getProviderSourceMessageIds(result[0])).toEqual(['visible-row']);
   });
 
+  it('skips empty string turns anywhere in a coalesced string run', () => {
+    const result = coalesceAdjacentUserTurns([
+      new HumanMessage({ content: 'first' }),
+      new HumanMessage({ content: '' }),
+      new HumanMessage({ content: 'second' }),
+      new HumanMessage({ content: '' }),
+    ]);
+
+    expect(result).toHaveLength(1);
+    expect(result[0].content).toBe('first\n\nsecond');
+  });
+
   it('coalesces a large adjacent run in one pass without truncating lineage', () => {
     const count = 4_000;
     const messages = Array.from(
@@ -778,6 +796,39 @@ describe('coalesceAdjacentUserTurns', () => {
     expect(result).toHaveLength(1);
     expect(result[0].content).toHaveLength(blockCount + 1);
     expect(messages[1].content).toBe(largeContent);
+  });
+
+  it('preserves the first non-null id when an earlier joined message has no id', () => {
+    const result = coalesceAdjacentUserTurns([
+      new HumanMessage({ content: '<summary>\nprior\n</summary>' }),
+      new HumanMessage({ id: 'real-user-id', content: 'actual question' }),
+    ]);
+
+    expect(result).toHaveLength(1);
+    expect(result[0].id).toBe('real-user-id');
+  });
+
+  it('keeps name when every source shares the same name and drops it otherwise', () => {
+    const same = coalesceAdjacentUserTurns([
+      new HumanMessage({ content: 'first', name: 'alice' }),
+      new HumanMessage({ content: 'second', name: 'alice' }),
+    ]);
+    expect(same).toHaveLength(1);
+    expect(same[0].name).toBe('alice');
+
+    const different = coalesceAdjacentUserTurns([
+      new HumanMessage({ content: 'first', name: 'alice' }),
+      new HumanMessage({ content: 'second', name: 'bob' }),
+    ]);
+    expect(different).toHaveLength(1);
+    expect(different[0].name).toBeUndefined();
+
+    const partial = coalesceAdjacentUserTurns([
+      new HumanMessage({ content: 'first', name: 'alice' }),
+      new HumanMessage({ content: 'second' }),
+    ]);
+    expect(partial).toHaveLength(1);
+    expect(partial[0].name).toBeUndefined();
   });
 
   it('does not mutate the input array or its messages', () => {
