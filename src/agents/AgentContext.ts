@@ -153,11 +153,9 @@ export type InlineTextState = {
   started: boolean;
   /** Opening or closing tag text withheld until settled or flushed */
   held: string;
-  baseKey?: string;
   metadata?: Record<string, unknown>;
   closeTag?: '</think>' | '</thinking>';
   closed?: boolean;
-  nativeReasoning?: boolean;
   col?: number;
   fence?: string;
   ticks?: number;
@@ -697,9 +695,7 @@ export class AgentContext {
   conversationInstructions?: string;
   /** Reasoning key for this agent */
   reasoningKey: 'reasoning_content' | 'reasoning' = 'reasoning_content';
-  /** End of the inline `<think>` reasoning streamed so far, for finding its closing tag */
-  lastToken?: string;
-  /** Inline `<think>` detection for the current model attempt */
+  /** Inline `<think>` / `<thinking>` detection for the current model attempt */
   inlineText?: InlineTextState;
   /** Token type switch state */
   tokenTypeSwitch?: 'reasoning' | 'content';
@@ -1967,7 +1963,6 @@ export class AgentContext {
     this.deferredToolNames = [];
     this.cachedSystemRunnable = undefined;
     this.systemRunnableStale = true;
-    this.lastToken = undefined;
     this.inlineText = undefined;
     this.indexTokenCountMap = { ...this.baseIndexTokenCountMap };
     this.currentUsage = undefined;

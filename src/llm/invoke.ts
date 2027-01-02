@@ -54,11 +54,11 @@ import {
   snapshotValidatedModelChunk,
   InvalidModelToolCallError,
 } from '@/graphs/acceptedModelResponse';
+import { ChatModelStreamHandler, dispatchesChatModelStream, flushInlineText, isInlineFlushBlocked } from '@/stream';
 import {
   assertPreparedProviderRequestFor,
   prepareProviderRequest,
 } from '@/llm/prepareProviderRequest';
-import { ChatModelStreamHandler, dispatchesChatModelStream, flushInlineText } from '@/stream';
 import {
   assertNotTruncatedToolCall,
   assertSchemaEnforced,
@@ -1628,9 +1628,7 @@ async function attemptInvokeBody(
           context != null &&
           (registeredStreamHandler == null || batchAttempt != null) &&
           context.providerTextProtection == null &&
-          !(error instanceof StreamLimitExceededError) &&
-          !(error instanceof PreparedSubagentError) &&
-          !(error instanceof ProviderTextProtectionError)
+          !isInlineFlushBlocked(error)
         ) {
           await flushInlineText(context, flushMeta);
         }

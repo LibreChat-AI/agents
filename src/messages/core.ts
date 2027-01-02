@@ -441,10 +441,7 @@ export function convertMessagesToContent(
       });
     }
     const inlinePieces =
-      splitInline != null &&
-      message?._getType() === 'ai' &&
-      reasoningContent == null &&
-      !hasReasoningContent(content)
+      splitInline != null && message?._getType() === 'ai'
         ? splitInline(content)
         : undefined;
     if (inlinePieces != null) {

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { tool } from '@langchain/core/tools';
+import { ChatGenerationChunk } from '@langchain/core/outputs';
 import { AIMessageChunk, HumanMessage } from '@langchain/core/messages';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type * as t from '@/types';
@@ -27,14 +28,16 @@ const echo = tool(async () => 'ok', {
   schema: z.object({}),
 });
 
+type ChunkInput = string | Partial<AIMessageChunk>;
+
 /**
  * Streams `chunks` through a real run and returns the content a host would persist.
  * With `afterTool`, the first reply ends in a tool call and `afterTool` is the next one.
  */
 async function streamChunks(
-  chunks: string[],
+  chunks: ChunkInput[],
   afterTool?: string[],
-  options?: { abortAfter?: number; invokeOnly?: boolean; hostHandlers?: boolean }
+  options?: { abortAfter?: number; throwAfter?: number; invokeOnly?: boolean; hostHandlers?: boolean; onReasoning?: (g: NonNullable<Run<t.IState>['Graph']>) => void }
 ): Promise<{
   think: string;
   text: string;
@@ -43,12 +46,16 @@ async function streamChunks(
   stored?: t.MessageContentComplex[];
 }> {
   const { contentParts, aggregateContent } = createContentAggregator();
+  const ref: { graph?: NonNullable<Run<t.IState>['Graph']> } = {};
   const aggregate: t.EventHandler = {
     handle: (event, data) => {
       aggregateContent({
         event: event as GraphEvents,
         data: data as t.RunStep,
       });
+      if (event === GraphEvents.ON_REASONING_DELTA && ref.graph != null) {
+        options?.onReasoning?.(ref.graph);
+      }
     },
   };
   const run = await Run.create<t.IState>({
@@ -75,23 +82,32 @@ async function streamChunks(
   if (!run.Graph) {
     throw new Error('Expected a graph');
   }
+  ref.graph = run.Graph;
   const ac = new AbortController();
+  const textChunks = chunks.every((piece): piece is string => typeof piece === 'string');
   if (options?.invokeOnly === true) {
     run.Graph.overrideModel = { invoke: async () => new AIMessageChunk({ content: chunks.join('') }) } as unknown as t.ChatModelInstance;
-  } else if (options?.abortAfter != null) {
-    let seen = 0;
-    run.Graph.overrideModel = {
-      async *stream() {
-        for (const piece of chunks) {
-          yield new AIMessageChunk({ content: piece });
-          if (++seen >= options.abortAfter!) {
-            ac.abort();
-            throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
-          }
+  } else if (!textChunks || options?.abortAfter != null || options?.throwAfter != null) {
+    const model = new FakeChatModel({ responses: [''] });
+    model._streamResponseChunks = async function* (_messages, _options, runManager) {
+      let seen = 0;
+      for (const piece of chunks) {
+        const message = new AIMessageChunk(typeof piece === 'string' ? { content: piece } : (piece as Partial<AIMessageChunk>));
+        const text = typeof message.content === 'string' ? message.content : '';
+        const genChunk = new ChatGenerationChunk({ text, message });
+        yield genChunk;
+        await runManager?.handleLLMNewToken(text, undefined, undefined, undefined, undefined, { chunk: genChunk });
+        if (options?.abortAfter != null && ++seen >= options.abortAfter) {
+          ac.abort();
+          throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
         }
-      },
-      invoke: async () => new AIMessageChunk({ content: '' }),
-    } as unknown as t.ChatModelInstance;
+        if (options?.throwAfter != null && ++seen >= options.throwAfter) {
+          await new Promise((r) => setTimeout(r, 10));
+          throw new Error('provider boom');
+        }
+      }
+    };
+    run.Graph.overrideModel = model;
   } else {
     run.Graph.overrideModel = new FakeChatModel({
       responses: [chunks, afterTool ?? []].map((reply) => reply.join(CHUNK_BREAK)),
@@ -103,7 +119,7 @@ async function streamChunks(
   try {
     stored = await run.processStream({ messages: [new HumanMessage('hi')] }, { ...config, signal: ac.signal });
   } catch (err) {
-    if (options?.abortAfter == null) throw err;
+    if (options?.abortAfter == null && options?.throwAfter == null) throw err;
   }
 
   const parts = contentParts.filter(
@@ -161,7 +177,6 @@ describe('inline <think> tags', () => {
     ['fenced HTML code block', [...'Example:\n```html\n<think>demo</think>\n<thinking>x</thinking>\n```\nDone.']],
     ['tilde fenced code block', ['Example:\n~~~xml\n<think>demo</think>\n~~~\nDone.']],
     ['inline code span', ['Use `<think>demo</think>` and `<thinking>x</thinking>`.']],
-    ['multiline inline code span', [...'Use `\n<think>demo</think>\n` here.']],
     ['mid-line HTML explanation', ['In HTML, write <think>note</think> like <div>note</div>.']],
     ['indented HTML snippet', ['HTML:\n<div>\n  <thinking>note</thinking>\n</div>']],
   ])('keeps %s as the answer', async (_, chunks) => {
@@ -243,6 +258,21 @@ describe('inline <think> tags', () => {
     expect(res.stored).toEqual(res.parts);
     expect(filterSubagentResult([new AIMessageChunk({ content: '<thinking>Plan</thinking>\n\nResult.' })])).toBe('\n\nResult.');
     expect(filterSubagentResult([new AIMessageChunk({ content: [{ type: ContentTypes.TEXT, text: '<thinking>Plan</thinking>\n\nResult.' }] })])).toBe('\n\nResult.');
+    expect(filterSubagentResult([new AIMessageChunk('<thinking>Plan</thinking>\n\n')])).toBe('Task completed');
+  });
+
+  it.each<[string, ChunkInput[], { hostHandlers?: boolean; throwAfter?: number; onReasoning?: (g: NonNullable<Run<t.IState>['Graph']>) => void } | undefined, t.MessageContentComplex[]]>([
+    ['fence on same line as closing tag', ['<think>p</think>```xml\n<a>\n\n<thinking>\n</a>\n```'], undefined, [{ type: ContentTypes.THINK, think: '<think>p</think>' }, { type: ContentTypes.TEXT, text: '```xml\n<a>\n\n<thinking>\n</a>\n```' }]],
+    ['native reasoning after inline block', ['<think>a</think>', { content: '', additional_kwargs: { reasoning_content: 'r' } }, 'Hel', 'lo'], undefined, [{ type: ContentTypes.THINK, think: '<think>a</think>r' }, { type: ContentTypes.TEXT, text: 'Hello' }]],
+    ['whitespace before native reasoning', ['\n\n', { content: '', additional_kwargs: { reasoning_content: 'r' } }, 'Answer'], undefined, [{ type: ContentTypes.THINK, think: 'r' }, { type: ContentTypes.TEXT, text: '\n\nAnswer' }]],
+    ['stray backtick before block', ['Press the ` key.\n<think>x</think>y'], undefined, [{ type: ContentTypes.TEXT, text: 'Press the ` key.\n' }, { type: ContentTypes.THINK, think: '<think>x</think>' }, { type: ContentTypes.TEXT, text: 'y' }]],
+    ['empty text part mid-tag', ['<thi', { content: [{ type: ContentTypes.TEXT, text: '' }] }, 'nking>plan'], undefined, [{ type: ContentTypes.THINK, think: '<think>plan' }]],
+    ['provider error with host handlers', ['x\n<'], { hostHandlers: true, throwAfter: 1 }, [{ type: ContentTypes.TEXT, text: 'x\n<' }]],
+    ['native reasoning then inline block', [{ content: '', additional_kwargs: { reasoning_content: 'r1' } }, '<think>r2</think>Answer'], undefined, [{ type: ContentTypes.THINK, think: 'r1' }, { type: ContentTypes.THINK, think: '<think>r2</think>' }, { type: ContentTypes.TEXT, text: 'Answer' }]],
+    ['mid-stream tool finish keeps block open', ['<think>a', 'b</think>c'], { onReasoning: (g) => { g.invokedToolIds ??= new Set(['t1']); } }, [{ type: ContentTypes.THINK, think: '<think>a' }, { type: ContentTypes.THINK, think: 'b</think>' }, { type: ContentTypes.TEXT, text: 'c' }]],
+  ])('handles edge case: %s', async (_, chunks, opts, expected) => {
+    const res = await streamChunks(chunks, undefined, opts);
+    expect(res.parts).toEqual(expected);
   });
 
   it('recognizes a thinking block after a closed code fence and with host handlers', async () => {

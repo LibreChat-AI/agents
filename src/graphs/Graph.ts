@@ -619,7 +619,6 @@ async function dispatchMessageCreationStep({
 async function dispatchTextMessageContent({
   graph,
   agentContext,
-  splitInline,
   stepKey,
   provider,
   content,
@@ -627,29 +626,21 @@ async function dispatchTextMessageContent({
 }: {
   graph: StandardGraph;
   agentContext?: AgentContext;
-  splitInline?: boolean;
   stepKey: string;
   provider?: t.ProviderName;
   content: t.MessageDelta['content'];
   metadata: Record<string, unknown>;
 }): Promise<boolean> {
-  const pieces = splitInline === true && agentContext != null ? splitInlineContent(content) : undefined;
-  if (pieces != null && agentContext != null && pieces.some((piece) => piece.type === ContentTypes.THINK)) {
-    if (agentContext.inlineText != null) {
-      agentContext.inlineText.held = '';
-      agentContext.inlineText.metadata = undefined;
-    }
-    await dispatchInlinePieces(graph, agentContext, pieces, metadata);
-    return true;
-  }
-  const messageId = getMessageId(stepKey, graph) ?? '';
-  if (!messageId) {
-    return false;
-  }
+  const pieces = agentContext != null ? splitInlineContent(content) : undefined;
+  const inlinePieces = pieces?.some((piece) => piece.type === ContentTypes.THINK) === true ? pieces : undefined;
+  const messageId = inlinePieces != null ? '' : (getMessageId(stepKey, graph) ?? '');
+  if (inlinePieces == null && !messageId) return false;
   if (agentContext?.inlineText != null) {
-    agentContext.inlineText.held = '';
-    agentContext.inlineText.metadata = undefined;
-    agentContext.inlineText.started = true;
+    Object.assign(agentContext.inlineText, { held: '', metadata: undefined, started: true });
+  }
+  if (inlinePieces != null && agentContext != null) {
+    await dispatchInlinePieces(graph, agentContext, inlinePieces, metadata);
+    return true;
   }
   if (hasGoogleServerSideToolDeltaContent(provider, content)) {
     for (const contentPart of content) {
@@ -4963,6 +4954,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         return true;
       };
 
+      let prevInlineText = agentContext.inlineText;
       try {
         if (preInvokeContextOverflowError != null) {
           throw preInvokeContextOverflowError;
@@ -5002,6 +4994,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           graph: this,
           metadata,
         });
+        prevInlineText = agentContext.inlineText;
         /**
          * A tripped stream circuit breaker is a deliberate abort, not a
          * provider failure: entering overflow recovery or the fallback chain
@@ -5562,10 +5555,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         metadata,
       });
       const hasStreamedInlineText =
-        agentContext.inlineText?.started === true &&
-        agentContext.inlineText.baseKey === this.getStepBaseKey(metadata);
-      const splitInline =
-        responseReasoningContent == null && !hasStreamedReasoningDeltaStep;
+        agentContext.inlineText != null &&
+        agentContext.inlineText !== prevInlineText &&
+        agentContext.inlineText.started;
       const dispatchableFinalReasoningContent =
         getDispatchableFinalReasoningContent({
           agentContext,
@@ -5591,7 +5583,6 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           const dispatchedText = await dispatchTextMessageContent({
             graph: this,
             agentContext,
-            splitInline,
             stepKey,
             provider: agentContext.provider,
             content: textMessageContent,
@@ -5631,7 +5622,6 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           await dispatchTextMessageContent({
             graph: this,
             agentContext,
-            splitInline,
             stepKey,
             provider: agentContext.provider,
             content: textMessageContent,

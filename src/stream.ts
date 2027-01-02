@@ -88,6 +88,7 @@ type ReasoningSummaryLike = {
 const THINK_OPEN = '<think>';
 const THINK_CLOSE = '</think>';
 const OPEN_TAGS = ['<think>', '<thinking>'] as const;
+const MAX_TAG = 11;
 
 export type InlinePiece = {
   type: ContentTypes.TEXT | ContentTypes.THINK;
@@ -95,8 +96,8 @@ export type InlinePiece = {
   closed?: boolean;
 };
 
-function matchTag(text: string, tags: readonly string[]): string | 'partial' | undefined {
-  const lower = text.toLowerCase();
+function matchTag(text: string, tags: readonly string[], start = 0): string | 'partial' | undefined {
+  const lower = text.slice(start, start + MAX_TAG).toLowerCase();
   return tags.find((tag) => lower.startsWith(tag)) ?? (tags.some((tag) => tag.startsWith(lower)) ? 'partial' : undefined);
 }
 
@@ -115,7 +116,7 @@ function stepCode(s: InlineTextState, ch: string): void {
   if (ch === '`' || ch === '~') {
     if (s.runChar === ch) { s.runLen = (s.runLen ?? 0) + 1; return; }
     stepCode(s, '');
-    s.runChar = ch; s.runLen = 1; s.runStart = (s.col ?? 0) === 0; s.col = 1;
+    s.runChar = ch; s.runLen = 1; s.runStart = (s.col ?? 0) === 0 || s.col === -1; s.col = 1;
     return;
   }
   if (s.runChar != null) {
@@ -133,7 +134,7 @@ function stepCode(s: InlineTextState, ch: string): void {
   if (ch === '') return;
   if (ch === '\n') {
     if (s.col === -2) s.fence = undefined;
-    if ((s.col ?? 0) === 0 && s.fence == null) s.ticks = 0;
+    s.ticks = 0;
     s.col = 0;
   } else if (ch === ' ' || ch === '\t') {
     if (s.col !== -1 && s.col !== -2) s.col = 1;
@@ -143,18 +144,19 @@ function stepCode(s: InlineTextState, ch: string): void {
 /**
  * Splits inline `<think>` / `<thinking>` tags across chunks or a whole reply.
  * Tags match case-insensitively and normalize to `<think>` / `</think>` in
- * reasoning pieces. Opening tags match only outside Markdown code fences and at
- * a block boundary (reply start, column 0 after newline, or right after a
- * closing tag), keeping code samples and HTML explanations as text.
+ * reasoning pieces. Opening tags match only outside Markdown code fences and
+ * single-line inline code spans at a block boundary (reply start, column 0
+ * after newline, or right after a closing tag).
  */
 export function splitThinkTags(state: InlineTextState, content: string, final = false): InlinePiece[] {
   const pieces: InlinePiece[] = [];
-  let text = state.held + content;
+  const text = state.held + content;
   state.held = '';
   if (text === '') return pieces;
+  let i = 0;
   if (!state.started && state.closeTag == null) {
-    const open = text.trimStart();
-    const matched = open === '' ? 'partial' : matchTag(open, OPEN_TAGS);
+    const ws = text.search(/\S/);
+    const matched = ws === -1 ? 'partial' : matchTag(text, OPEN_TAGS, ws);
     if (matched === 'partial' && !final) {
       state.held = text;
       return pieces;
@@ -164,10 +166,9 @@ export function splitThinkTags(state: InlineTextState, content: string, final = 
     if (matched != null && matched !== 'partial') {
       state.closeTag = matched === '<think>' ? '</think>' : '</thinking>';
       pushInlinePiece(pieces, ContentTypes.THINK, THINK_OPEN);
-      text = open.slice(matched.length);
+      i = ws + matched.length;
     }
   }
-  let i = 0;
   while (i < text.length) {
     const inThink = state.closeTag != null;
     const kind = inThink ? ContentTypes.THINK : ContentTypes.TEXT;
@@ -182,9 +183,9 @@ export function splitThinkTags(state: InlineTextState, content: string, final = 
     }
     pushInlinePiece(pieces, kind, text.slice(i, lt));
     if (lt >= text.length) break;
-    const rest = text.slice(lt);
-    const matched = matchTag(rest, state.closeTag != null ? [state.closeTag] : OPEN_TAGS);
+    const matched = matchTag(text, state.closeTag != null ? [state.closeTag] : OPEN_TAGS, lt);
     if (matched === 'partial') {
+      const rest = text.slice(lt);
       if (final) pushInlinePiece(pieces, kind, rest);
       else state.held = rest;
       break;
@@ -210,13 +211,13 @@ export function splitThinkTags(state: InlineTextState, content: string, final = 
 
 export function splitInlineContent(content: unknown): InlinePiece[] | undefined {
   const text = plainInlineText(content, true);
-  if (text == null) return undefined;
+  if (text == null || text === '') return undefined;
   const pieces = splitThinkTags({ started: false, held: '' }, text, true);
   return typeof content === 'string' || pieces.some((p) => p.type === ContentTypes.THINK) ? pieces : undefined;
 }
 
 export function plainInlineText(content: unknown, allowToolUse = false): string | undefined {
-  if (typeof content === 'string') return content !== '' ? content : undefined;
+  if (typeof content === 'string') return content;
   if (!Array.isArray(content) || content.length === 0) return undefined;
   let out = '';
   for (const part of content as Array<{ type?: unknown; text?: unknown; citations?: unknown; edits?: unknown; phase?: unknown; annotations?: unknown; tool_call_ids?: unknown } | null>) {
@@ -226,27 +227,20 @@ export function plainInlineText(content: unknown, allowToolUse = false): string 
     if (part.citations != null || part.edits != null || part.phase != null || part.annotations != null || part.tool_call_ids != null) return undefined;
     out += part.text;
   }
-  return out !== '' ? out : undefined;
+  return out;
 }
 
 /** Inline `<think>` / `<thinking>` state for this model attempt; an earlier attempt's is dropped. */
 function getInlineText(
   agentContext: AgentContext,
-  attempt: number | undefined,
-  baseKey?: string
+  attempt: number | undefined
 ): InlineTextState {
   const current = agentContext.inlineText;
-  if (
-    current != null &&
-    current.attempt === attempt &&
-    (baseKey == null || current.baseKey == null || current.baseKey === baseKey)
-  ) {
-    if (baseKey != null && current.baseKey == null) current.baseKey = baseKey;
+  if (current != null && current.attempt === attempt) {
     return current;
   }
-  const inlineText: InlineTextState = { attempt, baseKey, started: false, held: '' };
+  const inlineText: InlineTextState = { attempt, started: false, held: '' };
   agentContext.inlineText = inlineText;
-  agentContext.lastToken = undefined;
   if (
     agentContext.currentTokenType === ContentTypes.THINK &&
     agentContext.tokenTypeSwitch === 'content'
@@ -340,6 +334,10 @@ export async function dispatchInlinePieces(
   }
 }
 
+export function isInlineFlushBlocked(error: unknown): boolean {
+  return error instanceof StreamLimitExceededError || error instanceof PreparedSubagentError || error instanceof ProviderTextProtectionError;
+}
+
 export async function flushInlineText(
   graph: StandardGraph,
   metadata?: Record<string, unknown>,
@@ -360,9 +358,6 @@ export async function flushInlineText(
     inlineText.metadata = undefined;
     const pieces = splitThinkTags(inlineText, '', true);
     if (target == null) continue;
-    if (inlineText.started && inlineText.baseKey == null) {
-      try { inlineText.baseKey = graph.getStepBaseKey(target); } catch { /* partial metadata */ }
-    }
     await dispatchInlinePieces(graph, agentContext, pieces, target);
   }
 }
@@ -2325,14 +2320,9 @@ export class ChatModelStreamHandler implements t.EventHandler {
   ): Promise<void> {
     const { graph, event, metadata, agentContext, observedAt } = context;
     const { runScopeInvalidated, throwIfRunBreakerTripped } = context;
-    let baseKey: string | undefined;
-    if (metadata != null) {
-      try { baseKey = graph.getStepBaseKey(metadata); } catch { /* partial metadata */ }
-    }
     const inlineText = getInlineText(
       agentContext,
-      metadata?.[STREAM_LIMIT_ATTEMPT_KEY] as number | undefined,
-      baseKey
+      metadata?.[STREAM_LIMIT_ATTEMPT_KEY] as number | undefined
     );
     const hasToolCallChunks =
       (chunk.tool_call_chunks && chunk.tool_call_chunks.length > 0) ?? false;
@@ -2342,8 +2332,9 @@ export class ChatModelStreamHandler implements t.EventHandler {
       !isToolArgs && content === chunk.content ? plainInlineText(content) : undefined;
     if (
       inlineText.held !== '' &&
-      inlineSource == null &&
-      (hasToolCallChunks || (chunk.tool_calls?.length ?? 0) > 0 || (content != null && content.length > 0))
+      (hasToolCallChunks ||
+        (chunk.tool_calls?.length ?? 0) > 0 ||
+        (inlineSource == null && content != null && content.length > 0 && (inlineText.started || inlineText.held.trim() !== '')))
     ) {
       await flushInlineText(graph, metadata);
       if (runScopeInvalidated()) return;
@@ -2534,8 +2525,16 @@ export class ChatModelStreamHandler implements t.EventHandler {
     }
 
     if (
+      inlineSource === '' &&
+      inlineText.held !== '' &&
+      (agentContext.currentTokenType === ContentTypes.TEXT ||
+        agentContext.tokenTypeSwitch === 'content')
+    ) {
+      return;
+    }
+    if (
       inlineSource != null &&
-      inlineText.nativeReasoning !== true &&
+      inlineSource !== '' &&
       (agentContext.currentTokenType === ContentTypes.TEXT ||
         agentContext.tokenTypeSwitch === 'content')
     ) {
@@ -2768,9 +2767,7 @@ hasToolCallChunks: ${hasToolCallChunks}
     ) {
       agentContext.currentTokenType = ContentTypes.THINK;
       agentContext.tokenTypeSwitch = 'reasoning';
-      if (agentContext.inlineText != null && agentContext.inlineText.closeTag == null) {
-        agentContext.inlineText.nativeReasoning = true;
-      }
+      if (agentContext.inlineText != null) agentContext.inlineText.closed = false;
       return;
     } else if (
       agentContext.tokenTypeSwitch === 'reasoning' &&

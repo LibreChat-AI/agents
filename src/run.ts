@@ -120,6 +120,7 @@ import { stampSyntheticProviderMessage } from '@/messages/provenance';
 import { ToolResultProtectionError } from '@/protection/toolResult';
 import { isOpenAILike, isLibreChatOpenAIModel } from '@/utils/llm';
 import { executeHooks, mergeAggregatedHookResults } from '@/hooks';
+import { flushInlineText, isInlineFlushBlocked } from '@/stream';
 import { convertInjectedMessages } from '@/messages/injected';
 import { initializeLangfuseTracing } from './instrumentation';
 import { seedRunInitialSessions } from '@/utils/toolSessions';
@@ -132,7 +133,6 @@ import { resolveMaxSeals } from '@/llm/preempt';
 import { isBuiltRuntime } from '@/lazyRequire';
 import { initializeModel } from '@/llm/init';
 import { HandlerRegistry } from '@/events';
-import { flushInlineText } from '@/stream';
 
 /** Source-mode runs have no dist siblings for the lazy-loading seam, so every
  *  lazily loadable module is imported through the active loader before the
@@ -1717,6 +1717,7 @@ export class Run<_T extends t.BaseGraphState> {
      * preserving session hooks would leak them into the next run.
      */
     let streamThrew = false;
+    let streamErr: unknown;
     let streamAborted = false;
     /**
      * When the stream itself ended — captured before the post-stream work in
@@ -1998,6 +1999,7 @@ export class Run<_T extends t.BaseGraphState> {
     } catch (err) {
       terminalAt = Date.now();
       streamThrew = true;
+      streamErr = err;
       if (err instanceof HandoffLimitError)
         this._haltedReason = 'handoff_limit';
       await langfuseHandler?.handleChainError(
@@ -2074,7 +2076,7 @@ export class Run<_T extends t.BaseGraphState> {
        */
       if (!this.isAwaitingResume(streamThrew)) {
         try {
-          if ((streamAborted || !streamThrew) && this.providerTextProtection == null) {
+          if (this.providerTextProtection == null && !isInlineFlushBlocked(streamErr)) {
             await flushInlineText(this.Graph);
           }
           await this.Graph.closeUnfinishedRunSteps(
