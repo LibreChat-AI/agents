@@ -2,6 +2,7 @@
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import type { BaseMessage, MessageContent } from '@langchain/core/messages';
 import type { ProviderMessageProvenancePart } from './provenance';
+import type { StrictAlternationTarget } from '@/llm/endpointUrls';
 import type { ProviderToolCallIndex } from './toolResultTypes';
 import type { ProviderName } from '@/types';
 import {
@@ -20,6 +21,8 @@ import {
   stampSyntheticProviderMessage,
 } from './provenance';
 import { isSyntheticMetaMessage, markVolatileCacheBlock } from './cache';
+import { usesReasoningContentReplay } from '@/llm/endpointUrls';
+import { requiresStrictAlternation } from '@/llm/providers';
 import { getProviderFamily } from '@/llm/providerRegistry';
 import { Providers } from '@/common';
 
@@ -110,22 +113,62 @@ function createToolToUserBridgeMessage(): AIMessage {
 }
 
 /**
- * Whether `provider` sends tool results with a distinct `tool` wire role
- * rather than folding them into `user`-role turns (Anthropic, Bedrock
- * Converse, Google/Vertex AI). Only `tool`-role protocols can reject a `user`
- * turn directly after a `tool` turn under strict role alternation.
+ * Whether a strict-alternation request should insert a synthetic assistant
+ * turn between a `tool` message and an immediately following `human` message.
+ *
+ * Excluded:
+ * - Anthropic, Bedrock Converse, and Google/Vertex AI: tool results are sent
+ *   as `user`/`function` turns rather than a distinct `tool` wire role.
+ * - DeepSeek and Moonshot: their thinking-mode APIs require `reasoning_content`
+ *   on assistant turns during tool loops and accept `user` after `tool`.
+ * - OpenRouter and custom OpenAI-compatible endpoints that replay
+ *   `reasoning_content` (`includeReasoningContent: true`), keeping DeepSeek
+ *   and Kimi deployments behind routers or proxies untouched.
  */
-export function shouldBridgeToolToUser(provider: ProviderName): boolean {
+function shouldBridgeToolToUser(
+  provider: ProviderName,
+  target?: StrictAlternationTarget
+): boolean {
   const family = getProviderFamily(provider);
-  return !(
+  if (
+    provider === Providers.MISTRAL ||
+    provider === Providers.MISTRALAI ||
+    family === 'mistral'
+  ) {
+    return true;
+  }
+  if (
     provider === Providers.ANTHROPIC ||
     family === 'anthropic' ||
     provider === Providers.BEDROCK ||
     family === 'bedrock' ||
     provider === Providers.GOOGLE ||
     provider === Providers.VERTEXAI ||
-    family === 'google'
-  );
+    family === 'google' ||
+    provider === Providers.DEEPSEEK ||
+    provider === Providers.MOONSHOT
+  ) {
+    return false;
+  }
+  return !usesReasoningContentReplay(target);
+}
+
+/**
+ * Resolves strict-alternation coalescing options for one provider request, or
+ * `undefined` when the endpoint accepts adjacent user turns as-is.
+ */
+export function resolveAlternationOptions(
+  provider: ProviderName,
+  target?: StrictAlternationTarget,
+  useLegacyContent?: boolean
+): CoalesceAdjacentUserTurnsOptions | undefined {
+  if (!requiresStrictAlternation(provider, target)) {
+    return undefined;
+  }
+  return {
+    separateBlocks: shouldPreserveCoalescedBlocks(provider, useLegacyContent),
+    bridgeToolToUser: shouldBridgeToolToUser(provider, target),
+  };
 }
 
 /**

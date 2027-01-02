@@ -50,8 +50,7 @@ import {
   ORIGINAL_CONTENT_MAX_CHARS,
   clampCalibrationRatio,
   coalesceAdjacentUserTurns,
-  shouldBridgeToolToUser,
-  shouldPreserveCoalescedBlocks,
+  resolveAlternationOptions,
   createPruneMessages,
   findLastIndex,
   getProviderMessageProvenance,
@@ -94,7 +93,6 @@ import { markStableInstructions } from '@/messages/stableInstructions';
 import { markProviderTextInput } from '@/protection/providerTextInput';
 import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { buildSummaryCarrierText } from '@/summarization/shared';
-import { requiresStrictAlternation } from '@/llm/providers';
 import { createSchemaOnlyTools } from '@/tools/schema';
 import { apportionTokenCounts } from '@/utils/tokens';
 import { isThinkingEnabled } from '@/llm/request';
@@ -1443,16 +1441,11 @@ export class AgentContext {
           this._summaryLocation === 'user_message' &&
           this.hasSummary();
 
-        const strictAlternation = requiresStrictAlternation(this.provider, {
-          clientOptions: this.clientOptions,
-        });
-        const coalesceOptions = {
-          separateBlocks: shouldPreserveCoalescedBlocks(
-            this.provider,
-            this.useLegacyContent
-          ),
-          bridgeToolToUser: shouldBridgeToolToUser(this.provider),
-        };
+        const coalesceOptions = resolveAlternationOptions(
+          this.provider,
+          { clientOptions: this.clientOptions },
+          this.useLegacyContent
+        );
 
         if (anchorsOnUser) {
           let body = [
@@ -1468,7 +1461,7 @@ export class AgentContext {
               ttl: this.getPromptCacheTtl(promptCacheProvider),
             }),
           ];
-          if (strictAlternation) {
+          if (coalesceOptions != null) {
             body = coalesceAdjacentUserTurns(body, coalesceOptions);
           }
           return systemMessage ? [systemMessage, ...body] : body;
@@ -1537,7 +1530,7 @@ export class AgentContext {
         if (bedrockCache && excess > 0) {
           body = dropEarliestCachePoints(body, excess);
         }
-        if (strictAlternation) {
+        if (coalesceOptions != null) {
           body = coalesceAdjacentUserTurns(body, coalesceOptions);
         }
         return system ? [system, ...body] : body;

@@ -88,8 +88,7 @@ import {
   splitAtRecencyBoundary,
   convertInjectedMessages,
   coalesceAdjacentUserTurns,
-  shouldBridgeToolToUser,
-  shouldPreserveCoalescedBlocks,
+  resolveAlternationOptions,
   appendPredecessorHandoffCue,
   appendInstructionlessHandoffCue,
   stampSyntheticProviderMessage,
@@ -237,7 +236,6 @@ import { stripSignedReasoning } from '@/llm/bedrock/reasoningRetry';
 import { buildSubagentToolParams } from '@/tools/SubagentTool';
 import { initializeLangfuseTracing } from '@/instrumentation';
 import { isRunStepResumeState } from '@/tools/runStepResume';
-import { requiresStrictAlternation } from '@/llm/providers';
 import { resolveLocalToolsForBinding } from '@/tools/local';
 import { getTruncationStopReason } from '@/llm/truncation';
 import { SearchCitations } from '@/tools/search/citations';
@@ -4660,23 +4658,20 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
        * and leave two user turns adjacent) and before tail prompt-cache
        * anchoring so the marker lands on the merged turn.
        */
-      if (
-        requiresStrictAlternation(agentContext.provider, {
+      const coalesceOptions = resolveAlternationOptions(
+        agentContext.provider,
+        {
           model: this.overrideModel ?? model,
           clientOptions:
             this.overrideModel != null ? undefined : agentContext.clientOptions,
-        })
-      ) {
+        },
+        agentContext.useLegacyContent
+      );
+      if (coalesceOptions != null) {
         const beforeCoalesce = finalMessages;
         finalMessages = trackProviderMessageOrigins(
           beforeCoalesce,
-          coalesceAdjacentUserTurns(beforeCoalesce, {
-            separateBlocks: shouldPreserveCoalescedBlocks(
-              agentContext.provider,
-              agentContext.useLegacyContent
-            ),
-            bridgeToolToUser: shouldBridgeToolToUser(agentContext.provider),
-          })
+          coalesceAdjacentUserTurns(beforeCoalesce, coalesceOptions)
         );
       }
 
@@ -5326,25 +5321,24 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                         )
                       )
                       : candidate;
-                    const alternated = requiresStrictAlternation(
+                    const fallbackCoalesceOptions = resolveAlternationOptions(
                       fallbackProvider,
                       {
                         model: fallbackModel,
                         clientOptions: fallbackClientOptions,
-                      }
-                    )
-                      ? trackProviderMessageOrigins(
-                        sanitized,
-                        coalesceAdjacentUserTurns(sanitized, {
-                          separateBlocks: shouldPreserveCoalescedBlocks(
-                            fallbackProvider,
-                            agentContext.useLegacyContent
-                          ),
-                          bridgeToolToUser:
-                              shouldBridgeToolToUser(fallbackProvider),
-                        })
-                      )
-                      : sanitized;
+                      },
+                      agentContext.useLegacyContent
+                    );
+                    const alternated =
+                      fallbackCoalesceOptions != null
+                        ? trackProviderMessageOrigins(
+                          sanitized,
+                          coalesceAdjacentUserTurns(
+                            sanitized,
+                            fallbackCoalesceOptions
+                          )
+                        )
+                        : sanitized;
                     const cached = applyServingTailCache(
                       alternated,
                       fallbackProvider,

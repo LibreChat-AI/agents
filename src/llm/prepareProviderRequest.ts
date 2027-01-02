@@ -32,8 +32,7 @@ import {
 } from '@/messages/cache';
 import {
   coalesceAdjacentUserTurns,
-  shouldBridgeToolToUser,
-  shouldPreserveCoalescedBlocks,
+  resolveAlternationOptions,
   appendPredecessorHandoffCue,
   appendInstructionlessHandoffCue,
   removePredecessorHandoffCue,
@@ -52,7 +51,6 @@ import { flattenLegacyContent, isLegacyConvertible } from '@/messages/content';
 import { isAnthropicLike, isGoogleLike, isOpenAILike } from '@/utils/llm';
 import { annotateMessagesForLLM } from '@/tools/toolOutputReferences';
 import { hasComputerCallOutputMarker } from '@/utils/toolContent';
-import { requiresStrictAlternation } from '@/llm/providers';
 import { getProviderFamily } from '@/llm/providerRegistry';
 import { Providers } from '@/common';
 
@@ -854,15 +852,15 @@ export function prepareProviderRequest({
         : (message): boolean => isRunProduced.call(context, message)
     )
     : removePredecessorHandoffCue(handoffGrounded);
-  const preparedMessages = requiresStrictAlternation(provider, { model })
-    ? coalesceAdjacentUserTurns(cued, {
-      separateBlocks: shouldPreserveCoalescedBlocks(
-        provider,
-        useLegacyContent
-      ),
-      bridgeToolToUser: shouldBridgeToolToUser(provider),
-    })
-    : cued;
+  const coalesceOptions = resolveAlternationOptions(
+    provider,
+    { model },
+    useLegacyContent
+  );
+  const preparedMessages =
+    coalesceOptions != null
+      ? coalesceAdjacentUserTurns(cued, coalesceOptions)
+      : cued;
 
   const request: PreparedProviderRequestData = {
     model,
