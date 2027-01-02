@@ -20,20 +20,23 @@ import {
   projectToolStreamContentForProvider,
 } from '@/messages/core';
 import {
+  stripAnthropicCacheControl,
+  stripBedrockCacheControl,
+  preserveVolatileCacheBlock,
+  isVolatileCacheBlock,
+  markVolatileCacheBlock,
+  isTailCacheableBlock,
+  withCacheControl,
+  getCacheControl,
+  cloneMessage,
+} from '@/messages/cache';
+import {
   coalesceAdjacentUserTurns,
   shouldPreserveCoalescedBlocks,
   appendPredecessorHandoffCue,
   appendInstructionlessHandoffCue,
   removePredecessorHandoffCue,
 } from '@/messages';
-import {
-  stripAnthropicCacheControl,
-  stripBedrockCacheControl,
-  isTailCacheableBlock,
-  withCacheControl,
-  getCacheControl,
-  cloneMessage,
-} from '@/messages/cache';
 import {
   omitImageBlock,
   isImageContentBlock,
@@ -512,7 +515,10 @@ function anchorCacheControl(
   marker: NonNullable<ReturnType<typeof getCacheControl>>
 ): void {
   for (let index = content.length - 1; index >= 0; index--) {
-    if (isTailCacheableBlock(content[index])) {
+    if (
+      !isVolatileCacheBlock(content[index]) &&
+      isTailCacheableBlock(content[index])
+    ) {
       content[index] = withCacheControl(content[index], marker);
       return;
     }
@@ -571,8 +577,12 @@ function projectAttachmentsForProvider(
           content.push(toOmittedImageBlock(block as MessageContentComplex));
           omittedImage = true;
         } else {
+          const next =
+            marker == null ? resolved : withCacheControl(resolved, marker);
           content.push(
-            marker == null ? resolved : withCacheControl(resolved, marker)
+            isVolatileCacheBlock(block)
+              ? markVolatileCacheBlock(next === resolved ? { ...next } : next)
+              : next
           );
         }
         continue;
@@ -590,8 +600,11 @@ function projectAttachmentsForProvider(
         if (media === null) {
           displaced = marker ?? displaced;
         } else {
+          const next = marker == null ? media : withCacheControl(media, marker);
           content.push(
-            marker == null ? media : withCacheControl(media, marker)
+            isVolatileCacheBlock(block)
+              ? markVolatileCacheBlock(next === media ? { ...next } : next)
+              : next
           );
         }
         continue;
@@ -625,7 +638,7 @@ function projectAttachmentsForProvider(
       if (standardFile == null) {
         continue;
       }
-      content.push(standardFile);
+      content.push(preserveVolatileCacheBlock(block, standardFile));
     }
     if (content == null) {
       continue;

@@ -24,18 +24,25 @@ import {
   addBedrockTailCacheControl,
   addTailCacheControl,
   isSyntheticMetaMessage,
+  isVolatileCacheBlock,
+  markVolatileCacheBlock,
 } from '@/messages/cache';
 import { _convertMessagesToAnthropicPayload } from '@/llm/anthropic/utils/message_inputs';
 import {
   isFirstPartyAzureEndpoint,
   isOfficialOpenAIBaseURL,
 } from '@/llm/endpointUrls';
+import { prepareProviderRequest } from '@/llm/prepareProviderRequest';
 import { _convertMessagesToOpenAIParams } from '@/llm/openai/utils';
+import { coalesceAdjacentUserTurns } from '@/messages/alternation';
 import { convertToConverseMessages } from '@/llm/bedrock/utils';
 import { requiresStrictAlternation } from '@/llm/providers';
 import { formatAgentMessages } from '@/messages/format';
+import { OMITTED_IMAGE_TEXT } from '@/messages/vision';
 import { AgentContext } from '@/agents/AgentContext';
 import { ContentTypes, Providers } from '@/common';
+import { CustomAnthropic } from '@/llm/anthropic';
+import { AzureChatOpenAI } from '@/llm/openai';
 import { StandardGraph } from '@/graphs/Graph';
 import { FakeChatModel } from '@/llm/fake';
 import { attemptInvoke } from './invoke';
@@ -109,6 +116,7 @@ describe('attemptInvoke alternation funnel', () => {
   const ISOLATED_ENV_VARS = [
     'OPENAI_BASE_URL',
     'AZURE_OPENAI_BASE_PATH',
+    'AZURE_OPENAI_ENDPOINT',
     'ANTHROPIC_BASE_URL',
   ];
   const originalEnv = new Map(
@@ -1026,5 +1034,395 @@ describe('attemptInvoke alternation funnel', () => {
         (converseServing.converseMessages[2].content ?? []).slice(0, 1)
       )
     );
+  });
+
+  it('honors ANTHROPIC_BASE_URL on a real CustomAnthropic while ignoring it for a host-built client', () => {
+    process.env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:4000';
+
+    const directModel = new CustomAnthropic({
+      model: 'claude-sonnet-4-5',
+      apiKey: 'test-key',
+    });
+    expect(
+      requiresStrictAlternation(Providers.ANTHROPIC, { model: directModel })
+    ).toBe(true);
+
+    const preparedDirect = prepareProviderRequest({
+      model: directModel as unknown as t.ChatModel,
+      messages: [new HumanMessage('Turn 1'), new HumanMessage('Turn 2')],
+      provider: Providers.ANTHROPIC,
+    });
+    expect(preparedDirect.messages.map((m) => m.getType())).toEqual(['human']);
+    expect(preparedDirect.messages[0].content).toEqual([
+      { type: 'text', text: 'Turn 1' },
+      { type: 'text', text: 'Turn 2' },
+    ]);
+
+    // Host-built client (e.g. Vertex AI via createClient) owns its transport and ignores ANTHROPIC_BASE_URL.
+    const vertexModel = new CustomAnthropic({
+      model: 'claude-sonnet-4-5',
+      createClient: () => ({}) as never,
+    });
+    expect(
+      requiresStrictAlternation(Providers.ANTHROPIC, { model: vertexModel })
+    ).toBe(false);
+
+    const preparedVertex = prepareProviderRequest({
+      model: vertexModel as unknown as t.ChatModel,
+      messages: [new HumanMessage('Turn 1'), new HumanMessage('Turn 2')],
+      provider: Providers.ANTHROPIC,
+    });
+    expect(preparedVertex.messages.map((m) => m.getType())).toEqual([
+      'human',
+      'human',
+    ]);
+
+    delete process.env.ANTHROPIC_BASE_URL;
+    expect(
+      requiresStrictAlternation(Providers.ANTHROPIC, { model: directModel })
+    ).toBe(false);
+  });
+
+  it('preserves Anthropic tool_use paired with a user message carrying a tool_result block', async () => {
+    const search = tool(async () => 'found', {
+      name: 'search',
+      description: 'search',
+      schema: z.object({}),
+    });
+    const model = new CapturingChatModel();
+    const tokenCounter: t.TokenCounter = (msg) =>
+      Math.ceil(JSON.stringify(msg.content).length / 4);
+    const graph = new StandardGraph({
+      runId: 'anthropic-human-tool-result',
+      agents: [
+        {
+          agentId: 'anthropic-human-tool-result',
+          provider: Providers.ANTHROPIC,
+          clientOptions: {
+            model: 'claude-sonnet-4-5',
+            promptCache: false,
+          },
+          maxContextTokens: 200_000,
+          tools: [search],
+        },
+      ],
+      tokenCounter,
+      indexTokenCountMap: { '0': 5, '1': 10, '2': 10 },
+    });
+    graph.overrideModel = model;
+
+    await graph.createWorkflow().invoke(
+      {
+        messages: [
+          new HumanMessage('Search the docs'),
+          new AIMessage({
+            content: [
+              {
+                type: 'tool_use',
+                id: 't1',
+                name: 'search',
+                input: {},
+              },
+            ],
+            tool_calls: [
+              {
+                id: 't1',
+                name: 'search',
+                args: {},
+                type: 'tool_call',
+              },
+            ],
+          }),
+          new HumanMessage({
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 't1',
+                content: 'Found 3 matches',
+              },
+            ],
+          }),
+        ],
+      },
+      { configurable: { thread_id: 'anthropic-human-tool-result' } }
+    );
+
+    expect(model.invocations).toHaveLength(1);
+    expect(model.invocations[0].map((m) => m.getType())).toEqual([
+      'human',
+      'ai',
+      'human',
+    ]);
+    expect((model.invocations[0][1] as AIMessage).tool_calls).toEqual([
+      { id: 't1', name: 'search', args: {}, type: 'tool_call' },
+    ]);
+  });
+
+  it('classifies Azure azureOpenAIEndpoint in client getEndpoint precedence order for joining only', () => {
+    const gatewayModel = new AzureChatOpenAI({
+      azureOpenAIApiKey: 'test',
+      azureOpenAIApiDeploymentName: 'dep',
+      azureOpenAIApiVersion: '2024-08-01-preview',
+      azureOpenAIEndpoint: 'https://gateway.example.com',
+    });
+    expect(
+      requiresStrictAlternation(Providers.AZURE, { model: gatewayModel })
+    ).toBe(true);
+    expect(
+      requiresStrictAlternation(Providers.AZURE, {
+        clientOptions: { azureOpenAIEndpoint: 'https://gateway.example.com' },
+      })
+    ).toBe(true);
+
+    const firstPartyModel = new AzureChatOpenAI({
+      azureOpenAIApiKey: 'test',
+      azureOpenAIApiDeploymentName: 'dep',
+      azureOpenAIApiVersion: '2024-08-01-preview',
+      azureOpenAIEndpoint: 'https://my-org.openai.azure.com',
+    });
+    expect(
+      requiresStrictAlternation(Providers.AZURE, { model: firstPartyModel })
+    ).toBe(false);
+
+    // Client precedence (getEndpoint): azureOpenAIBasePath > azureOpenAIEndpoint > baseURL.
+    const basePathWinsFirstParty = new AzureChatOpenAI({
+      azureOpenAIApiKey: 'test',
+      azureOpenAIApiDeploymentName: 'dep',
+      azureOpenAIApiVersion: '2024-08-01-preview',
+      azureOpenAIBasePath:
+        'https://my-org.openai.azure.com/openai/deployments',
+      azureOpenAIEndpoint: 'https://gateway.example.com',
+    });
+    expect(
+      requiresStrictAlternation(Providers.AZURE, {
+        model: basePathWinsFirstParty,
+      })
+    ).toBe(false);
+
+    const basePathWinsCustom = new AzureChatOpenAI({
+      azureOpenAIApiKey: 'test',
+      azureOpenAIApiDeploymentName: 'dep',
+      azureOpenAIApiVersion: '2024-08-01-preview',
+      azureOpenAIBasePath: 'https://gateway.example.com/openai/deployments',
+      azureOpenAIEndpoint: 'https://my-org.openai.azure.com',
+    });
+    expect(
+      requiresStrictAlternation(Providers.AZURE, { model: basePathWinsCustom })
+    ).toBe(true);
+
+    const endpointBeatsBaseURL = new AzureChatOpenAI({
+      azureOpenAIApiKey: 'test',
+      azureOpenAIApiDeploymentName: 'dep',
+      azureOpenAIApiVersion: '2024-08-01-preview',
+      azureOpenAIEndpoint: 'https://gateway.example.com',
+      configuration: { baseURL: 'https://my-org.openai.azure.com/openai/v1' },
+    } as unknown as ConstructorParameters<typeof AzureChatOpenAI>[0]);
+    expect(
+      requiresStrictAlternation(Providers.AZURE, {
+        model: endpointBeatsBaseURL,
+      })
+    ).toBe(true);
+
+    process.env.OPENAI_BASE_URL = 'http://127.0.0.1:18080/v1';
+    const firstPartyEndpointWithOpenAIBaseEnv = new AzureChatOpenAI({
+      azureOpenAIApiKey: 'test',
+      azureOpenAIApiDeploymentName: 'dep',
+      azureOpenAIApiVersion: '2024-08-01-preview',
+      azureOpenAIEndpoint: 'https://my-org.openai.azure.com',
+    });
+    expect(
+      requiresStrictAlternation(Providers.AZURE, {
+        model: firstPartyEndpointWithOpenAIBaseEnv,
+      })
+    ).toBe(false);
+    delete process.env.OPENAI_BASE_URL;
+
+    process.env.AZURE_OPENAI_ENDPOINT = 'https://gateway.example.com';
+    expect(requiresStrictAlternation(Providers.AZURE)).toBe(true);
+    delete process.env.AZURE_OPENAI_ENDPOINT;
+
+    // Sequential tool-call stamp helper remains unchanged from main.
+    expect(
+      isFirstPartyAzureEndpoint({
+        baseURL: undefined,
+        azureOpenAIBasePath: undefined,
+      })
+    ).toBe(true);
+  });
+
+  it('keeps prompt-cache breakpoint off omitted images and reprojected attachments in volatile meta turns', async () => {
+    const model = new CapturingChatModel({
+      apiUrl: 'https://proxy.example.com/anthropic',
+    });
+    const spy = jest.spyOn(init, 'initializeModel').mockReturnValueOnce(model);
+    try {
+      const graph = new StandardGraph({
+        runId: 'vision-off-volatile-meta-cache',
+        agents: [
+          {
+            agentId: 'default',
+            provider: Providers.ANTHROPIC,
+            clientOptions: {
+              model: 'claude-sonnet-4-5',
+              anthropicApiUrl: 'https://proxy.example.com/anthropic',
+              promptCache: true,
+            },
+            instructions: 'Stable system prompt',
+            vision: false,
+          },
+        ],
+      });
+      await graph.createWorkflow().invoke(
+        {
+          messages: [
+            new HumanMessage({ id: 'u1', content: 'Real user question' }),
+            new HumanMessage({
+              content: [
+                { type: 'text', text: 'Volatile meta note' },
+                {
+                  type: 'image_url',
+                  image_url: { url: 'data:image/png;base64,AA==' },
+                },
+              ],
+              additional_kwargs: { isMeta: true, source: 'hook' },
+            }),
+          ],
+        },
+        { configurable: { thread_id: 'vision-off-volatile-meta-cache' } }
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(model.invocations).toHaveLength(1);
+    const wire = _convertMessagesToAnthropicPayload(model.invocations[0]);
+    expect(wire.messages).toHaveLength(1);
+    const blocks = wire.messages[0].content;
+    expect(Array.isArray(blocks)).toBe(true);
+    if (!Array.isArray(blocks)) {
+      throw new Error('Expected Anthropic content blocks array');
+    }
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0]).toMatchObject({
+      type: 'text',
+      text: 'Real user question',
+      cache_control: { type: 'ephemeral', ttl: '1h' },
+    });
+    expect(blocks[1]).toEqual({ type: 'text', text: 'Volatile meta note' });
+    expect(blocks[2]).toEqual({ type: 'text', text: OMITTED_IMAGE_TEXT });
+
+    // Exercise toOmittedImageBlock directly between joining and cache marker placement
+    // (as happens for post-join image references or vision-off fallback sends).
+    const coalescedMetaImage = coalesceAdjacentUserTurns(
+      [
+        new HumanMessage({ id: 'u1', content: 'Real user question' }),
+        new HumanMessage({
+          content: [
+            { type: 'text', text: 'Volatile meta note' },
+            {
+              type: 'image_url',
+              image_url: { url: 'data:image/png;base64,AA==' },
+            },
+          ],
+          additional_kwargs: { isMeta: true, source: 'hook' },
+        }),
+      ],
+      { separateBlocks: true }
+    );
+    const preparedOmitted = prepareProviderRequest({
+      model: model as unknown as t.ChatModel,
+      provider: Providers.ANTHROPIC,
+      messages: coalescedMetaImage,
+      vision: false,
+    });
+    const omittedBlocks = preparedOmitted.messages[0].content as Array<
+      Record<string, unknown>
+    >;
+    expect(omittedBlocks[2]).toEqual({ type: 'text', text: OMITTED_IMAGE_TEXT });
+    expect(isVolatileCacheBlock(omittedBlocks[2])).toBe(true);
+    const markedOmitted = addTailCacheControl(preparedOmitted.messages, '1h');
+    const markedOmittedBlocks = markedOmitted[0].content as Array<
+      Record<string, unknown>
+    >;
+    expect(markedOmittedBlocks[0]).toMatchObject({
+      type: 'text',
+      text: 'Real user question',
+      cache_control: { type: 'ephemeral', ttl: '1h' },
+    });
+    expect(markedOmittedBlocks[1]).not.toHaveProperty('cache_control');
+    expect(markedOmittedBlocks[2]).not.toHaveProperty('cache_control');
+
+    // Also verify ID-reference resolution (both image omission and file resolution)
+    // and Bedrock document reprojection preserve volatile tags.
+    const resolvedPdf = {
+      type: 'file',
+      source_type: 'base64',
+      mime_type: 'application/pdf',
+      data: 'JVBERi0=',
+      metadata: { name: 'meta.pdf' },
+    };
+    const volatileIdBlock = markVolatileCacheBlock({
+      type: 'file',
+      source_type: 'id',
+      id: 'att-1',
+      mime_type: 'application/pdf',
+      metadata: { name: 'meta.pdf' },
+    });
+    const volatileImageRefBlock = markVolatileCacheBlock({
+      type: 'file',
+      source_type: 'id',
+      id: 'img-1',
+    });
+    const volatileBedrockDoc = markVolatileCacheBlock({
+      type: 'document',
+      document: {
+        name: 'meta-doc',
+        format: 'pdf',
+        source: { bytes: new Uint8Array([37, 80, 68, 70]) },
+      },
+    });
+    const prepared = prepareProviderRequest({
+      model: model as unknown as t.ChatModel,
+      provider: Providers.ANTHROPIC,
+      vision: false,
+      messages: [
+        new HumanMessage({
+          content: [
+            { type: 'text', text: 'Real user text' },
+            volatileIdBlock,
+            volatileImageRefBlock,
+            volatileBedrockDoc,
+          ],
+        }),
+      ],
+      context: {
+        resolveAttachment: (ref) =>
+          ref.id === 'img-1'
+            ? {
+              type: 'image_url',
+              image_url: { url: 'data:image/png;base64,AA==' },
+            }
+            : resolvedPdf,
+      },
+    });
+    const preparedBlocks = prepared.messages[0].content as Array<
+      Record<string, unknown>
+    >;
+    expect(preparedBlocks[1]).toEqual(resolvedPdf);
+    expect(preparedBlocks[2]).toEqual({
+      type: 'text',
+      text: OMITTED_IMAGE_TEXT,
+    });
+    expect(isVolatileCacheBlock(preparedBlocks[1])).toBe(true);
+    expect(isVolatileCacheBlock(preparedBlocks[2])).toBe(true);
+    expect(isVolatileCacheBlock(preparedBlocks[3])).toBe(true);
+    expect(isVolatileCacheBlock(resolvedPdf)).toBe(false);
+
+    const marked = addTailCacheControl(prepared.messages, '1h');
+    const markedBlocks = marked[0].content as Array<Record<string, unknown>>;
+    expect(markedBlocks[0]).toHaveProperty('cache_control');
+    expect(markedBlocks[1]).not.toHaveProperty('cache_control');
+    expect(markedBlocks[2]).not.toHaveProperty('cache_control');
+    expect(markedBlocks[3]).not.toHaveProperty('cache_control');
   });
 });

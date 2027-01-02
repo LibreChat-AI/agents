@@ -468,6 +468,14 @@ export function isVolatileCacheBlock(block: unknown): boolean {
   return (block as Record<PropertyKey, unknown>)[VOLATILE_CACHE_BLOCK] === true;
 }
 
+/** Copies the volatile synthetic/meta tag from `source` onto `target` when set. */
+export function preserveVolatileCacheBlock<T extends object>(
+  source: unknown,
+  target: T
+): T {
+  return isVolatileCacheBlock(source) ? markVolatileCacheBlock(target) : target;
+}
+
 /** Whether a message carries any volatile synthetic/meta content block. */
 export function hasVolatileCacheBlock(message: MessageWithContent): boolean {
   return (
@@ -547,7 +555,7 @@ export function withCacheControl<T extends MessageContentComplex>(
   marker: CacheControl
 ): T {
   return getCacheControl(block) == null
-    ? { ...block, cache_control: marker }
+    ? preserveVolatileCacheBlock(block, { ...block, cache_control: marker })
     : block;
 }
 

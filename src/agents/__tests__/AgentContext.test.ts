@@ -12,14 +12,18 @@ import {
   addBedrockCacheControl,
   addBedrockTailCacheControl,
 } from '@/messages/cache';
+import {
+  pinFirstPartyAnthropicEnv,
+  pinFirstPartyOpenAIEnv,
+} from '@/test/openaiEnv';
 import { buildSummaryCarrierText } from '@/summarization/shared';
-import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { createTokenCounter } from '@/utils/tokens';
 import { Constants, Providers } from '@/common';
 import { AgentContext } from '../AgentContext';
 
 describe('AgentContext', () => {
   pinFirstPartyOpenAIEnv();
+  pinFirstPartyAnthropicEnv();
   type TestSystemContentBlock =
     | {
         type: 'text';

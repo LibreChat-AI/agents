@@ -4,6 +4,7 @@ import type { RunnableConfig } from '@langchain/core/runnables';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
 import { buildSummaryCarrierText } from '@/summarization/shared';
+import { pinFirstPartyAnthropicEnv } from '@/test/openaiEnv';
 import { createSummarizeNode } from '@/summarization/node';
 import { messagesStateReducer } from '@/messages/reducer';
 import { createTokenCounter } from '@/utils/tokens';
@@ -81,6 +82,8 @@ function createCompaction(
   );
   return { agentContext, node, stream };
 }
+
+pinFirstPartyAnthropicEnv();
 
 beforeAll(async () => {
   tokenCounter = await createTokenCounter('claude');

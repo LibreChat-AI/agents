@@ -45,9 +45,11 @@ interface EndpointModelLike {
   configuration?: EndpointConfigLike;
   clientOptions?: EndpointConfigLike;
   azureOpenAIBasePath?: unknown;
+  azureOpenAIEndpoint?: unknown;
   apiUrl?: unknown;
   anthropicApiUrl?: unknown;
   baseUrl?: unknown;
+  hasHostClient?: unknown;
   createClient?: unknown;
 }
 
@@ -229,20 +231,22 @@ function isFirstPartyOpenAIAlternationURL(
 /**
  * Alternation-only Azure endpoint check. Unlike {@link isFirstPartyAzureEndpoint}
  * (which gates OpenAI sequential tool-call stamping and rejects any non-empty
- * `baseURL`), this tests the hostname of `baseURL` when set (for example,
- * LibreChat sets `configuration.baseURL` to
- * `https://<instance>.openai.azure.com/openai/v1` for the Azure Responses API).
- * `*.services.ai.azure.com` (Azure AI Foundry) serves models from many makers
- * and intentionally returns `false` so adjacent user turns stay joined.
+ * `baseURL`), this follows the Azure client's `getEndpoint` precedence
+ * (`azureOpenAIBasePath` -> `azureOpenAIEndpoint` -> `baseURL`) and tests the
+ * resolved URL's hostname (for example, LibreChat sets `configuration.baseURL`
+ * to `https://<instance>.openai.azure.com/openai/v1` for the Azure Responses
+ * API). `*.services.ai.azure.com` (Azure AI Foundry) serves models from many
+ * makers and intentionally returns `false` so adjacent user turns stay joined.
  */
 function isFirstPartyAzureAlternationEndpoint(args: {
-  baseURL: string | null | undefined;
   azureOpenAIBasePath: string | undefined;
+  azureOpenAIEndpoint: string | undefined;
+  baseURL: string | null | undefined;
 }): boolean {
   const effectiveURL =
-    args.baseURL != null && args.baseURL !== ''
-      ? args.baseURL
-      : args.azureOpenAIBasePath;
+    readNonEmptyString(args.azureOpenAIBasePath) ??
+    readNonEmptyString(args.azureOpenAIEndpoint) ??
+    readNonEmptyString(args.baseURL);
   return isFirstPartyAlternationHttpsHost(effectiveURL, (host) =>
     AZURE_FIRST_PARTY_ALTERNATION_HOST_SUFFIXES.some(
       (suffix) => host.endsWith(suffix) && host.length > suffix.length
@@ -295,14 +299,19 @@ export function isCustomProviderEndpoint(
   }
 
   if (provider === Providers.AZURE) {
-    const baseURL = resolveOpenAIBaseURL(model, options);
     const azureOpenAIBasePath =
       readNonEmptyString(model?.azureOpenAIBasePath) ??
       readNonEmptyString(options?.azureOpenAIBasePath) ??
       readNonEmptyString(process.env.AZURE_OPENAI_BASE_PATH);
+    const azureOpenAIEndpoint =
+      readNonEmptyString(model?.azureOpenAIEndpoint) ??
+      readNonEmptyString(options?.azureOpenAIEndpoint) ??
+      readNonEmptyString(process.env.AZURE_OPENAI_ENDPOINT);
+    const baseURL = resolveOpenAIBaseURL(model, options);
     return !isFirstPartyAzureAlternationEndpoint({
-      baseURL,
       azureOpenAIBasePath,
+      azureOpenAIEndpoint,
+      baseURL,
     });
   }
 
@@ -312,11 +321,11 @@ export function isCustomProviderEndpoint(
       readNonEmptyString(model?.clientOptions?.baseURL) ??
       readNonEmptyString(options?.anthropicApiUrl) ??
       readNonEmptyString(options?.clientOptions?.baseURL);
-    const hasCustomClientFactory =
-      typeof model?.createClient === 'function' ||
+    const hasHostClient =
+      model?.hasHostClient === true ||
       typeof options?.createClient === 'function';
     return !isFirstPartyAnthropicAlternationURL(baseURL, {
-      ignoreEnv: hasCustomClientFactory,
+      ignoreEnv: hasHostClient,
     });
   }
 

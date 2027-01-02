@@ -7,6 +7,7 @@ import {
   isImageContentBlock,
   toOmittedImageBlock,
 } from './vision';
+import { isVolatileCacheBlock, markVolatileCacheBlock } from './cache';
 
 const text = { type: 'text', text: 'What is in this picture?' };
 const marker = { type: 'text', text: OMITTED_IMAGE_TEXT };
@@ -152,5 +153,21 @@ describe('toOmittedImageBlock', () => {
     expect(
       toOmittedImageBlock({ ...imageUrl, cache_control: cacheControl })
     ).toEqual({ ...marker, cache_control: cacheControl });
+  });
+
+  it('keeps the volatile cache tag when replacing a volatile image or nested container', () => {
+    const volatileImage = markVolatileCacheBlock({ ...imageUrl });
+    const omitted = toOmittedImageBlock(volatileImage);
+    expect(omitted).toEqual(marker);
+    expect(isVolatileCacheBlock(omitted)).toBe(true);
+
+    const volatileDoc = markVolatileCacheBlock({
+      type: 'document',
+      title: 'Meta chart',
+      source: { type: 'content', content: [text, imageUrl] },
+    });
+    const omittedDoc = omitImageBlocks([volatileDoc]);
+    expect(omittedDoc).toBeDefined();
+    expect(isVolatileCacheBlock(omittedDoc![0])).toBe(true);
   });
 });

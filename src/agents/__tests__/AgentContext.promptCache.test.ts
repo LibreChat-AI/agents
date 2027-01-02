@@ -8,6 +8,7 @@ import { _convertMessagesToAnthropicPayload } from '@/llm/anthropic/utils/messag
 import { partitionAndMarkAnthropicToolCache } from '@/messages/anthropicToolCache';
 import { _convertMessagesToOpenAIParams } from '@/llm/openai/utils';
 import { foldToolBlocksForToollessAgent } from '@/messages/format';
+import { pinFirstPartyAnthropicEnv } from '@/test/openaiEnv';
 import { formatContentStrings } from '@/messages/content';
 import { projectArtifactPayload } from '@/messages/core';
 import { AgentContext } from '../AgentContext';
@@ -15,6 +16,8 @@ import { Providers } from '@/common';
 
 const providers = [Providers.ANTHROPIC, Providers.OPENROUTER] as const;
 const ttls = ['5m', '1h'] as const;
+
+pinFirstPartyAnthropicEnv();
 
 function createContext(
   provider: (typeof providers)[number],
