@@ -10,14 +10,13 @@ import { modelDisallowsAssistantPrefill } from '@/llm/anthropic/utils/versions';
 import { isNovaModelId } from '@/messages/cache';
 
 function isConverseCachePoint(block: unknown): boolean {
-  return Boolean(
+  return (
     typeof block === 'object' &&
-      block !== null &&
-      'cachePoint' in block &&
-      block.cachePoint &&
-      typeof block.cachePoint === 'object' &&
-      block.cachePoint !== null &&
-      'type' in block.cachePoint
+    block !== null &&
+    'cachePoint' in block &&
+    typeof block.cachePoint === 'object' &&
+    block.cachePoint !== null &&
+    'type' in block.cachePoint
   );
 }
 
@@ -59,15 +58,14 @@ export function applyCachePointsToConversePayload(fields: {
     system.push(cacheBlock);
   }
 
-  const lastMessage = messages[messages.length - 1];
-  const lastContent = lastMessage.content;
+  const lastContent =
+    messages.length > 0 ? messages[messages.length - 1].content : undefined;
   if (Array.isArray(lastContent)) {
     const hasNovaToolBlock =
       isNovaModel &&
       lastContent.some(
         (block) =>
           typeof block === 'object' &&
-          block !== null &&
           ('toolResult' in block || 'toolUse' in block)
       );
     if (

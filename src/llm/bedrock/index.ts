@@ -55,19 +55,13 @@ import {
   type PromptCacheTtl,
 } from '@/messages/cache';
 import {
-  bindsThinkingByDefault,
-  modelDisallowsAssistantPrefill,
-} from '@/llm/anthropic/utils/versions';
-import {
   smoothStream,
   resolveStreamDelay,
   isSignalAborted,
 } from '@/llm/stream/smoother';
-import {
-  isBedrockOpenAIModel,
-  replaysBedrockReasoning,
-} from './utils/message_inputs';
 import { isReasoningRejection, stripReplayedReasoning } from './reasoningRetry';
+import { bindsThinkingByDefault } from '@/llm/anthropic/utils/versions';
+import { isBedrockOpenAIModel } from './utils/message_inputs';
 import { linkStreamLimitCanonical } from '@/llm/streamLimits';
 import { neutralizeHarmonyToolConfig } from './utils/harmony';
 import { insertBedrockToolCachePoint } from './toolCache';
@@ -115,6 +109,50 @@ type BedrockEmittedChunk = {
   callbackChunk?: ChatGenerationChunk;
   callbackToken: string;
 };
+
+function extractBedrockErrorMessage(error: unknown): string | undefined {
+  if (typeof error === 'string') {
+    return error;
+  }
+  if (error == null || typeof error !== 'object') {
+    return undefined;
+  }
+  if ('message' in error && typeof error.message === 'string') {
+    return error.message;
+  }
+  if ('Message' in error && typeof error.Message === 'string') {
+    return error.Message;
+  }
+  if ('errors' in error && Array.isArray(error.errors)) {
+    const messages: string[] = [];
+    for (const item of error.errors as unknown[]) {
+      if (typeof item === 'string') {
+        messages.push(item);
+      } else if (
+        item != null &&
+        typeof item === 'object' &&
+        'message' in item &&
+        typeof item.message === 'string'
+      ) {
+        messages.push(item.message);
+      }
+    }
+    if (messages.length > 0) {
+      return messages.join('; ');
+    }
+  }
+  return undefined;
+}
+
+function normalizeBedrockError(error: unknown): Error {
+  if (error instanceof Error) {
+    return error;
+  }
+  const message =
+    extractBedrockErrorMessage(error) ??
+    'An error occurred while calling Bedrock Converse.';
+  return new Error(message, { cause: error });
+}
 
 /**
  * Resolves the text a delta contributes to the smoothing cadence, preferring a
@@ -235,14 +273,6 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
   /** See {@link CustomChatBedrockConverseInput.retryWithoutReasoningOnRejection}. */
   retryWithoutReasoningOnRejection?: boolean;
 
-  /**
-   * The configured model id, captured at construction so it survives the
-   * temporary `this.model` swap to an application-inference-profile ARN during
-   * generation. Used to gate the Bedrock tool cache point to Claude models
-   * (see {@link supportsBedrockToolCache}).
-   */
-  private readonly cacheModelId: string;
-
   constructor(fields?: CustomChatBedrockConverseInput) {
     super(fields);
     this.promptCache = fields?.promptCache;
@@ -253,10 +283,6 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
     this.retryWithoutReasoningOnRejection =
       fields?.retryWithoutReasoningOnRejection ??
       (bindsThinkingByDefault(this.model) || undefined);
-    // `super(fields)` initializes `this.model` to LangChain's default Claude
-    // model when `fields.model` is omitted, so fall back to it rather than ''
-    // (which would treat the default Claude model as tool-cache-unsupported).
-    this.cacheModelId = fields?.model ?? this.model;
   }
 
   static lc_name(): string {
@@ -287,11 +313,11 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
       ? neutralizeHarmonyToolConfig(baseParams.toolConfig)
       : baseParams.toolConfig;
     const cachedToolConfig =
-      this.promptCache === true && supportsBedrockToolCache(this.cacheModelId)
+      this.promptCache === true && supportsBedrockToolCache(this.model)
         ? insertBedrockToolCachePoint(
           baseToolConfig,
           true,
-          resolveBedrockPromptCacheTtl(this.promptCacheTtl, this.cacheModelId)
+          resolveBedrockPromptCacheTtl(this.promptCacheTtl, this.model)
         )
         : baseToolConfig;
     /** Inserted first all the same: the insert also strips the tools' cache markers. */
@@ -316,21 +342,19 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
   }
 
   /**
-   * Override _generateNonStreaming to use applicationInferenceProfile as modelId.
-   * Uses the same model-swapping pattern as streaming for consistency.
+   * Route all non-streaming Converse calls through the local converter using
+   * the configured model; the inference profile is only the wire target and
+   * never mutates shared instance state.
    */
   override async _generateNonStreaming(
     history: BaseMessage[],
     callOptions: this['ParsedCallOptions'] &
       CustomChatBedrockConverseCallOptions,
-    runManager?: CallbackManagerForLLMRun
+    _runManager?: CallbackManagerForLLMRun
   ): Promise<ChatResult> {
     const messages = openOnUserTurn(history);
     const options = this.fitToolCachePoint(messages, callOptions);
-    if (
-      !replaysBedrockReasoning(this.model) ||
-      modelDisallowsAssistantPrefill(this.model)
-    ) {
+    try {
       try {
         return await this.generateWithLocalConverter(messages, options);
       } catch (error) {
@@ -340,34 +364,15 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
         }
         return await this.generateWithLocalConverter(retry, options);
       }
-    }
-    const originalModel = this.model;
-    if (
-      this.applicationInferenceProfile != null &&
-      this.applicationInferenceProfile !== ''
-    ) {
-      this.model = this.applicationInferenceProfile;
-    }
-
-    try {
-      try {
-        return await super._generateNonStreaming(messages, options, runManager);
-      } catch (error) {
-        const retry = this.reasoningRetryMessages(error, messages);
-        if (retry == null) {
-          throw error;
-        }
-        return await super._generateNonStreaming(retry, options, runManager);
-      }
-    } finally {
-      this.model = originalModel;
+    } catch (error) {
+      throw normalizeBedrockError(error);
     }
   }
 
   /**
-   * Non-streaming Converse through this package's converter, as the stream already uses.
-   * The parent's converter cannot omit unsupported reasoning replay, neutralize
-   * OpenAI Harmony tokens, or strip unsupported Claude assistant prefill.
+   * Non-streaming Converse through this package's converter, matching the
+   * streaming path for model-aware reasoning replay, Harmony neutralization,
+   * prefill stripping, and prompt caching.
    */
   private async generateWithLocalConverter(
     messages: BaseMessage[],
@@ -386,7 +391,7 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
       system: converseSystem,
       messages: converseMessages,
       params,
-      modelId,
+      modelId: this.model,
     });
     const { output, ...responseMetadata } = await this.client.send(
       new ConverseCommand({
@@ -451,7 +456,7 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
       this.promptCache !== true ||
       tools == null ||
       tools.length === 0 ||
-      !supportsBedrockToolCache(this.cacheModelId) ||
+      !supportsBedrockToolCache(this.model) ||
       !toolCachePointYields(messages)
     ) {
       return options;
@@ -531,7 +536,7 @@ export class CustomChatBedrockConverse extends ChatBedrockConverse {
       system: converseSystem,
       messages: converseMessages,
       params,
-      modelId,
+      modelId: this.model,
     });
 
     const command = new ConverseStreamCommand({

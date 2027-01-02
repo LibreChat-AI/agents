@@ -214,6 +214,7 @@ type BedrockResponseUsage = {
 };
 
 type BedrockResponseMetadata = {
+  usage?: BedrockResponseUsage;
   metadata?: {
     usage?: BedrockResponseUsage;
   };
@@ -223,8 +224,11 @@ function getLangfuseBedrockUsage(
   message: AIMessage | AIMessageChunk
 ): UsageMetadata | undefined {
   const usageMetadata = message.usage_metadata;
-  const bedrockUsage = (message.response_metadata as BedrockResponseMetadata)
-    .metadata?.usage;
+  const responseMetadata = message.response_metadata as
+    | BedrockResponseMetadata
+    | undefined;
+  const bedrockUsage =
+    responseMetadata?.metadata?.usage ?? responseMetadata?.usage;
   if (
     usageMetadata == null ||
     bedrockUsage == null ||

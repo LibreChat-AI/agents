@@ -24,7 +24,10 @@ import {
 } from '@langchain/langgraph';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type * as t from '@/types';
-import { handleConverseStreamMetadata } from '@/llm/bedrock/utils/message_outputs';
+import {
+  convertConverseMessageToLangChainMessage,
+  handleConverseStreamMetadata,
+} from '@/llm/bedrock/utils/message_outputs';
 import { traceIdFromSeed } from '@/langfuseRuntimeContext';
 import { Constants, Providers } from '@/common';
 import { ToolNode } from '@/tools/ToolNode';
@@ -1471,64 +1474,78 @@ describe('Langfuse callback composition', () => {
     );
   });
 
-  it('exports Bedrock prompt-cache usage buckets to Langfuse', async () => {
-    const { createLangfuseHandler } = await import('@/langfuse');
-    const { initializeLangfuseTracing } = await import('@/instrumentation');
-    initializeLangfuseTracing({
-      publicKey: 'pk-test',
-      secretKey: 'sk-test',
-    });
-    const handler = createLangfuseHandler({
-      langfuse: {
+  it.each(['stream', 'invoke'] as const)(
+    'exports Bedrock prompt-cache usage buckets to Langfuse (%s)',
+    async (mode) => {
+      const { createLangfuseHandler } = await import('@/langfuse');
+      const { initializeLangfuseTracing } = await import('@/instrumentation');
+      initializeLangfuseTracing({
         publicKey: 'pk-test',
         secretKey: 'sk-test',
-      },
-    });
-    const runId = 'test-langfuse-bedrock-cache-usage';
-
-    await handler?.handleChatModelStart(
-      {
-        lc: 1,
-        type: 'constructor',
-        id: ['LibreChatBedrockConverse'],
-        kwargs: {},
-      },
-      [[new HumanMessage('hello')]],
-      runId
-    );
-
-    const generation = handleConverseStreamMetadata(
-      {
-        usage: {
-          inputTokens: 13,
-          outputTokens: 5,
-          totalTokens: 20849,
-          cacheReadInputTokens: 10831,
-          cacheWriteInputTokens: 10000,
+      });
+      const handler = createLangfuseHandler({
+        langfuse: {
+          publicKey: 'pk-test',
+          secretKey: 'sk-test',
         },
-        metrics: { latencyMs: 1000 },
-      },
-      { streamUsage: true }
-    );
-    await handler?.handleLLMEnd({ generations: [[generation]] }, runId);
+      });
+      const runId = `test-langfuse-bedrock-cache-usage-${mode}`;
 
-    const usageDetails = mockSpanAttributeSets
-      .map(
-        (attributes) =>
-          attributes[LangfuseOtelSpanAttributes.OBSERVATION_USAGE_DETAILS]
-      )
-      .find((value): value is string => typeof value === 'string');
+      await handler?.handleChatModelStart(
+        {
+          lc: 1,
+          type: 'constructor',
+          id: ['LibreChatBedrockConverse'],
+          kwargs: {},
+        },
+        [[new HumanMessage('hello')]],
+        runId
+      );
 
-    expect(usageDetails).toBe(
-      JSON.stringify({
-        input: 13,
-        output: 5,
-        total: 20849,
-        input_cache_read: 10831,
-        input_cache_creation: 10000,
-      })
-    );
-  });
+      const usage = {
+        inputTokens: 13,
+        outputTokens: 5,
+        totalTokens: 20849,
+        cacheReadInputTokens: 10831,
+        cacheWriteInputTokens: 10000,
+      };
+      const generation =
+        mode === 'stream'
+          ? handleConverseStreamMetadata(
+            { usage, metrics: { latencyMs: 1000 } },
+            { streamUsage: true }
+          )
+          : {
+            text: 'OK',
+            message: convertConverseMessageToLangChainMessage(
+              { role: 'assistant', content: [{ text: 'OK' }] },
+              {
+                usage,
+                stopReason: 'end_turn',
+                metrics: { latencyMs: 1000 },
+              }
+            ),
+          };
+      await handler?.handleLLMEnd({ generations: [[generation]] }, runId);
+
+      const usageDetails = mockSpanAttributeSets
+        .map(
+          (attributes) =>
+            attributes[LangfuseOtelSpanAttributes.OBSERVATION_USAGE_DETAILS]
+        )
+        .find((value): value is string => typeof value === 'string');
+
+      expect(usageDetails).toBe(
+        JSON.stringify({
+          input: 13,
+          output: 5,
+          total: 20849,
+          input_cache_read: 10831,
+          input_cache_creation: 10000,
+        })
+      );
+    }
+  );
 
   it.each([
     {
