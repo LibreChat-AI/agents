@@ -1667,51 +1667,6 @@ function startPreparedSubagents(
   }
 }
 
-function getChunkStringReasoning({
-  chunk,
-  provider,
-  reasoningKey,
-}: {
-  chunk?: Partial<AIMessageChunk>;
-  provider?: t.ProviderName;
-  reasoningKey: 'reasoning_content' | 'reasoning';
-}): string | undefined {
-  const additionalKwargs = chunk?.additional_kwargs;
-  if (additionalKwargs == null) {
-    return undefined;
-  }
-  if (
-    Array.isArray(chunk?.content) &&
-    chunk.content.some(
-      (part) => isReasoningContentPart(part) || isReasoningContentBlock(part)
-    )
-  ) {
-    return undefined;
-  }
-  if (provider === Providers.OPENROUTER) {
-    const reasoning = additionalKwargs.reasoning;
-    if (typeof reasoning === 'string' && reasoning !== '') {
-      return reasoning;
-    }
-    const reasoningContent = additionalKwargs.reasoning_content;
-    if (typeof reasoningContent === 'string' && reasoningContent !== '') {
-      return reasoningContent;
-    }
-    return undefined;
-  }
-  const keyed = additionalKwargs[reasoningKey];
-  if (typeof keyed === 'string' && keyed !== '') {
-    return keyed;
-  }
-  const fallbackKey =
-    reasoningKey === 'reasoning' ? 'reasoning_content' : 'reasoning';
-  const fallback = additionalKwargs[fallbackKey];
-  if (typeof fallback === 'string' && fallback !== '') {
-    return fallback;
-  }
-  return undefined;
-}
-
 export function getChunkContent({
   chunk,
   provider,
@@ -1755,17 +1710,36 @@ export function getChunkContent({
     const text = reasoning?.summary?.[0]?.text;
     if (text != null && text.length > 0) return text;
   }
-
+  if (provider === Providers.OPENROUTER) {
+    // Content presence signals end of reasoning phase - prefer content over reasoning
+    // This handles transitional chunks that may have both reasoning and content
+    if (typeof chunk?.content === 'string' && chunk.content !== '') {
+      return chunk.content;
+    }
+    const reasoning = chunk?.additional_kwargs?.reasoning as string | undefined;
+    if (reasoning != null && reasoning !== '') {
+      return reasoning;
+    }
+    const reasoningContent = chunk?.additional_kwargs?.reasoning_content as
+      | string
+      | undefined;
+    if (reasoningContent != null && reasoningContent !== '') {
+      return reasoningContent;
+    }
+    return chunk?.content;
+  }
+  const keyedReasoning = chunk?.additional_kwargs?.[reasoningKey] as
+    | string
+    | undefined;
   if (
-    (typeof chunk?.content === 'string' && chunk.content !== '') ||
-    (Array.isArray(chunk?.content) && chunk.content.length > 0)
+    typeof chunk?.content === 'string' &&
+    chunk.content !== '' &&
+    keyedReasoning != null &&
+    keyedReasoning !== ''
   ) {
     return chunk.content;
   }
-
-  return (
-    getChunkStringReasoning({ chunk, provider, reasoningKey }) ?? chunk?.content
-  );
+  return ((keyedReasoning as string | undefined) ?? '') || chunk?.content;
 }
 
 function isDisableStreamingEnabled(
@@ -1800,13 +1774,9 @@ function hasReasoningContent(
 function shouldDeferMixedFinalReasoningChunk({
   chunk,
   agentContext,
-  graph,
-  metadata,
 }: {
   chunk: Partial<AIMessageChunk>;
   agentContext: AgentContext;
-  graph: StandardGraph;
-  metadata?: Record<string, unknown>;
 }): boolean {
   if (
     (chunk.tool_calls?.length ?? 0) > 0 ||
@@ -1819,21 +1789,11 @@ function shouldDeferMixedFinalReasoningChunk({
   const additionalKwargs = chunk.additional_kwargs;
   if (
     agentContext.provider === Providers.OPENROUTER &&
-    hasReasoningContent(additionalKwargs?.reasoning_details as object[]) &&
-    (hasCurrentTextDeltaStep({ graph, metadata }) ||
-      getChunkStringReasoning({
-        chunk,
-        provider: agentContext.provider,
-        reasoningKey: agentContext.reasoningKey,
-      }) == null)
+    hasReasoningContent(additionalKwargs?.reasoning_details as object[])
   ) {
     return true;
   }
-  if (
-    !isDisableStreamingEnabled(agentContext.clientOptions) ||
-    hasCurrentReasoningDeltaStep({ graph, metadata }) ||
-    hasCurrentTextDeltaStep({ graph, metadata })
-  ) {
+  if (!isDisableStreamingEnabled(agentContext.clientOptions)) {
     return false;
   }
   return (
@@ -1862,40 +1822,6 @@ function shouldDeferMixedFinalReasoningChunk({
   );
 }
 
-function hasCurrentDeltaStep({
-  graph,
-  metadata,
-  stepIdsWithDeltas,
-}: {
-  graph: StandardGraph;
-  metadata?: Record<string, unknown>;
-  stepIdsWithDeltas: Set<string> | undefined;
-}): boolean {
-  const stepKeyIds = graph.stepKeyIds as Map<string, string[]> | undefined;
-  const getStepBaseKey = graph.getStepBaseKey as
-    | ((meta?: Record<string, unknown>) => string)
-    | undefined;
-  if (
-    metadata == null ||
-    stepIdsWithDeltas == null ||
-    stepIdsWithDeltas.size === 0 ||
-    stepKeyIds == null ||
-    typeof getStepBaseKey !== 'function'
-  ) {
-    return false;
-  }
-  const baseStepKey = getStepBaseKey.call(graph, metadata);
-  for (const [stepKey, stepIds] of stepKeyIds) {
-    if (stepKey !== baseStepKey && !stepKey.startsWith(`${baseStepKey}_`)) {
-      continue;
-    }
-    if (stepIds.some((stepId) => stepIdsWithDeltas.has(stepId))) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function hasCurrentTextDeltaStep({
   graph,
   metadata,
@@ -1903,344 +1829,19 @@ function hasCurrentTextDeltaStep({
   graph: StandardGraph;
   metadata?: Record<string, unknown>;
 }): boolean {
-  return hasCurrentDeltaStep({
-    graph,
-    metadata,
-    stepIdsWithDeltas: graph.messageStepHasTextDeltas,
-  });
-}
-
-function hasCurrentReasoningDeltaStep({
-  graph,
-  metadata,
-}: {
-  graph: StandardGraph;
-  metadata?: Record<string, unknown>;
-}): boolean {
-  return hasCurrentDeltaStep({
-    graph,
-    metadata,
-    stepIdsWithDeltas: graph.reasoningStepHasDeltas,
-  });
-}
-
-type StepState = {
-  currentTokenType: AgentContext['currentTokenType'];
-  tokenTypeSwitch: AgentContext['tokenTypeSwitch'];
-  reasoningTransitionCount: number;
-};
-
-function hasVisibleTextPayload(part: t.MessageContentComplex): boolean {
-  if (!isTextContentPart(part)) return false;
-  const textPart = part as Partial<t.MessageDeltaUpdate>;
-  return (
-    (typeof textPart.text === 'string' && textPart.text !== '') ||
-    (Array.isArray(textPart.citations) && textPart.citations.length > 0) ||
-    (Array.isArray(textPart.edits) && textPart.edits.length > 0)
-  );
-}
-
-function getVisibleTextContent(
-  content: AIMessageChunk['content'] | undefined
-): string | t.MessageContentComplex[] | undefined {
-  if (typeof content === 'string') return content !== '' ? content : undefined;
-  if (!Array.isArray(content) || content.length === 0) return undefined;
-  const textParts = (content as t.MessageContentComplex[]).filter(
-    hasVisibleTextPayload
-  );
-  return textParts.length > 0 ? textParts : undefined;
-}
-
-function buildLeadingReasoning(
-  chunk: Partial<AIMessageChunk>,
-  agentContext: AgentContext,
-  metadata?: Record<string, unknown>
-): t.ReasoningDeltaUpdate[] {
-  if (Array.isArray(chunk.content)) {
-    const blocks = (chunk.content as t.MessageContentComplex[]).filter(
-      (part) => typeof part === 'object' && isReasoningContentBlock(part)
-    );
-    if (blocks.length > 0) {
-      let model: string | undefined;
-      if (agentContext.providerReasoningReplay) {
-        const invoked = metadata?.[Constants.INVOKED_MODEL];
-        model =
-          typeof invoked === 'string' && invoked !== ''
-            ? invoked
-            : resolveClientOptionsModel(agentContext.clientOptions);
-      }
-      const updates: t.ReasoningDeltaUpdate[] = [];
-      for (const block of blocks) {
-        const think = getReasoningTextFromContentPart(block);
-        const replay =
-          model != null ? getReasoningReplay(block, model) : undefined;
-        if (think === '' && replay == null) continue;
-        updates.push({
-          type: ContentTypes.THINK,
-          think,
-          ...(replay != null && { provider_replay: replay }),
-        });
-      }
-      return updates;
-    }
-  }
-  const reasoning = getChunkStringReasoning({
-    chunk,
-    provider: agentContext.provider,
-    reasoningKey: agentContext.reasoningKey,
-  });
-  return reasoning != null ? [{ type: ContentTypes.THINK, think: reasoning }] : [];
-}
-
-function lastStepForKey(
-  graph: StandardGraph,
-  stepKey: string
-): t.RunStep | undefined {
-  const stepKeyIds = graph.stepKeyIds as Map<string, string[]> | undefined;
-  let id = stepKeyIds?.get(stepKey)?.at(-1);
-  if (id == null) {
-    try {
-      id = graph.getStepIdByKey(stepKey);
-    } catch {
-      return undefined;
-    }
-  }
-  return graph.getRunStep(id);
-}
-
-function isOpenToolStep(step: t.RunStep | undefined): boolean {
-  return (
-    step?.type === StepTypes.TOOL_CALLS &&
-    (step.status == null || step.status === 'in_progress')
-  );
-}
-
-function getBaseStepKey(
-  graph: StandardGraph,
-  metadata?: Record<string, unknown>
-): string | undefined {
-  const fn = graph.getStepBaseKey as
-    | ((meta?: Record<string, unknown>) => string)
-    | undefined;
-  if (metadata == null || typeof fn !== 'function') return undefined;
-  try {
-    return fn.call(graph, metadata);
-  } catch {
-    return undefined;
-  }
-}
-
-function findOpenToolStepKey(
-  graph: StandardGraph,
-  preferred: string,
-  metadata?: Record<string, unknown>
-): string | undefined {
-  if (isOpenToolStep(lastStepForKey(graph, preferred))) return preferred;
-  const base = getBaseStepKey(graph, metadata);
-  const stepKeyIds = graph.stepKeyIds as Map<string, string[]> | undefined;
-  if (base == null || stepKeyIds == null) return undefined;
-  const prefix = `${base}_`;
-  let found: string | undefined;
-  for (const [key, ids] of stepKeyIds) {
-    if (key !== base && !key.startsWith(prefix)) continue;
-    const lastId = ids.at(-1);
-    if (lastId != null && isOpenToolStep(graph.getRunStep(lastId))) {
-      found = key;
-    }
-  }
-  return found;
-}
-
-function parsePostReasoningCount(key: string, base: string): number | undefined {
-  const prefix = `${base}_post-reasoning-`;
-  if (!key.startsWith(prefix)) return undefined;
-  const suffix = key.slice(prefix.length);
-  return /^\d+$/.test(suffix) ? Number(suffix) : undefined;
-}
-
-function stepKeyState(
-  key: string,
-  base: string | undefined,
-  fallback: StepState
-): StepState {
-  if (base == null) return fallback;
-  if (key === base) {
-    return {
-      currentTokenType: ContentTypes.TEXT,
-      tokenTypeSwitch: undefined,
-      reasoningTransitionCount: fallback.reasoningTransitionCount,
-    };
-  }
-  const count = parsePostReasoningCount(key, base);
-  if (count != null) {
-    return {
-      currentTokenType: ContentTypes.TEXT,
-      tokenTypeSwitch: 'content',
-      reasoningTransitionCount: count,
-    };
-  }
-  return fallback;
-}
-
-function applyStepState(agentContext: AgentContext, state: StepState): void {
-  agentContext.currentTokenType = state.currentTokenType;
-  agentContext.tokenTypeSwitch = state.tokenTypeSwitch;
-  agentContext.reasoningTransitionCount = state.reasoningTransitionCount;
-}
-
-function maxPostReasoningCount(
-  graph: StandardGraph,
-  agentContext: AgentContext,
-  base?: string
-): number {
-  let max = (agentContext.reasoningTransitionCount as number | undefined) ?? 0;
-  const stepKeyIds = graph.stepKeyIds as Map<string, string[]> | undefined;
-  if (base == null || stepKeyIds == null) return max;
-  for (const key of stepKeyIds.keys()) {
-    const count = parsePostReasoningCount(key, base);
-    if (count != null && count > max) max = count;
-  }
-  return max;
-}
-
-function isReusableTextStep(
-  graph: StandardGraph,
-  step: t.RunStep | undefined
-): step is t.RunStep {
-  return (
-    step != null &&
-    step.type === StepTypes.MESSAGE_CREATION &&
-    step.stepDetails.type === StepTypes.MESSAGE_CREATION &&
-    step.stepDetails.message_creation.content_type !== ContentTypes.THINK &&
-    !graph.messageStepHasToolCalls.has(step.id)
-  );
-}
-
-function companionTextCount(
-  graph: StandardGraph,
-  agentContext: AgentContext,
-  base: string | undefined,
-  openToolKey: string
-): number {
-  const max = maxPostReasoningCount(graph, agentContext, base);
-  const stepKeyIds = graph.stepKeyIds as Map<string, string[]> | undefined;
-  let reusable: number | undefined;
-  if (!agentContext.providerReasoningReplay && base != null && stepKeyIds != null) {
-    for (const [key, ids] of stepKeyIds) {
-      if (key === openToolKey) continue;
-      const count = parsePostReasoningCount(key, base);
-      const lastId = count != null ? ids.at(-1) : undefined;
-      if (lastId != null && isReusableTextStep(graph, graph.getRunStep(lastId))) {
-        reusable = count;
-      }
-    }
-  }
-  return reusable ?? Math.max(max, 0) + 1;
-}
-
-function canReuseOpenPostReasoningStep(
-  graph: StandardGraph,
-  agentContext: AgentContext,
-  metadata?: Record<string, unknown>
-): boolean {
-  if (
-    agentContext.providerReasoningReplay ||
-    agentContext.tokenTypeSwitch !== 'content' ||
-    agentContext.currentTokenType !== ContentTypes.TEXT
-  ) {
+  if (metadata == null) {
     return false;
   }
-  const lastStep = lastStepForKey(graph, graph.getStepKey(metadata));
-  return (
-    lastStep?.type === StepTypes.MESSAGE_CREATION &&
-    !graph.messageStepHasToolCalls.has(lastStep.id)
-  );
-}
-
-async function dispatchLeadingReasoningDelta(
-  graph: StandardGraph,
-  agentContext: AgentContext,
-  reasoning: t.ReasoningDeltaUpdate[],
-  metadata?: Record<string, unknown>
-): Promise<void> {
-  if (reasoning.length === 0) return;
-  agentContext.currentTokenType = ContentTypes.THINK;
-  agentContext.tokenTypeSwitch = 'reasoning';
-  const stepKey = graph.getStepKey(metadata);
-  const messageId = getMessageId(stepKey, graph) ?? '';
-  if (messageId) {
-    await graph.dispatchRunStep(
-      stepKey,
-      {
-        type: StepTypes.MESSAGE_CREATION,
-        message_creation: {
-          message_id: messageId,
-          content_type: ContentTypes.THINK,
-        },
-      },
-      metadata
-    );
-  }
-  const stepId = graph.getStepIdByKey(stepKey);
-  const runStep = graph.getRunStep(stepId);
-  if (!runStep || runStep.type === StepTypes.TOOL_CALLS) return;
-  await graph.dispatchReasoningDelta(stepId, { content: reasoning }, metadata);
-}
-
-async function dispatchVisibleMixedText(
-  graph: StandardGraph,
-  agentContext: AgentContext,
-  inlineText: InlineTextState,
-  textContent: string | t.MessageContentComplex[],
-  metadata: Record<string, unknown> | undefined,
-  runScopeInvalidated: () => boolean,
-  throwIfRunBreakerTripped: () => void
-): Promise<boolean> {
-  if (typeof textContent === 'string') {
-    for (const piece of takeInlinePieces(agentContext, inlineText, textContent)) {
-      setInlineTokenType(agentContext, piece);
-      await dispatchInlinePiece({ graph, piece, metadata });
-      if (runScopeInvalidated()) return false;
-      throwIfRunBreakerTripped();
+  const baseStepKey = graph.getStepBaseKey(metadata);
+  for (const [stepKey, stepIds] of graph.stepKeyIds) {
+    if (stepKey !== baseStepKey && !stepKey.startsWith(`${baseStepKey}_`)) {
+      continue;
     }
-    if (inlineText.held !== '') {
-      const held = inlineText.held;
-      inlineText.started = true;
-      inlineText.held = '';
-      await dispatchInlinePiece({
-        graph,
-        piece: { type: ContentTypes.TEXT, content: held },
-        metadata,
-      });
-      if (runScopeInvalidated()) return false;
-      throwIfRunBreakerTripped();
+    if (stepIds.some((stepId) => graph.messageStepHasTextDeltas.has(stepId))) {
+      return true;
     }
-    return true;
   }
-  const stepKey = graph.getStepKey(metadata);
-  for (const group of splitAssistantTextContentByPhase(textContent)) {
-    const existing = lastStepForKey(graph, stepKey);
-    const existingPhase =
-      existing?.stepDetails.type === StepTypes.MESSAGE_CREATION
-        ? existing.stepDetails.message_creation.phase
-        : undefined;
-    const nextPhase = getMessageCreationContentMetadata(group).phase;
-    const canReuse =
-      isReusableTextStep(graph, existing) &&
-      (existingPhase == null || nextPhase == null || existingPhase === nextPhase);
-    const stepId = canReuse
-      ? existing.id
-      : await dispatchMessageCreationStep({
-        graph,
-        stepKey,
-        content: group,
-        metadata,
-      });
-    await graph.dispatchMessageDelta(stepId, { content: group }, metadata);
-    if (runScopeInvalidated()) return false;
-    throwIfRunBreakerTripped();
-  }
-  return true;
+  return false;
 }
 
 function shouldSkipLateOpenRouterReasoningChunk({
@@ -2297,6 +1898,62 @@ export function dispatchesChatModelStream(handler?: t.EventHandler): boolean {
     return true;
   }
   return Reflect.get(handler, SDK_STREAM_DISPATCH) === true;
+}
+
+/** Split only after accounting for the original event. Tool argument fragments
+ * must stay on the step opened by the first chunk. */
+function splitMixedChunk(
+  chunk: Partial<AIMessageChunk>,
+  { provider, reasoningKey }: AgentContext,
+  graph: StandardGraph,
+  metadata?: Record<string, unknown>
+): Partial<AIMessageChunk>[] | undefined {
+  const { content, additional_kwargs: fields } = chunk;
+  const keyed = fields?.[reasoningKey];
+  const other =
+    reasoningKey === 'reasoning' ? 'reasoning_content' : 'reasoning';
+  const reasoning =
+    typeof keyed === 'string' && keyed !== '' ? keyed : fields?.[other];
+  const parts = Array.isArray(content) ? content : undefined;
+  const blocks = parts?.filter(isReasoningContentBlock);
+  const structured = blocks != null && blocks.length > 0;
+  const distinct =
+    typeof reasoning === 'string' && reasoning !== '' && reasoning !== content;
+  if (!structured && !distinct) return;
+  if (
+    parts &&
+    isGoogleLike(provider) &&
+    parts.some(isGoogleServerSideToolContentPart)
+  ) {
+    return;
+  }
+
+  const raw = chunk.tool_call_chunks;
+  const calls = raw && raw.length > 0 ? raw : chunk.tool_calls;
+  const tool = calls != null && calls.length > 0;
+  for (const { id, name } of calls ?? []) {
+    if (
+      id == null ||
+      id === '' ||
+      (name ?? '') === '' ||
+      graph.hasToolCallStep(id, metadata)
+    ) {
+      return;
+    }
+  }
+
+  const text = parts ? parts.filter(isTextContentPart) : (content ?? '');
+  if (!tool && !text.length) return;
+
+  const first: Partial<AIMessageChunk> = structured
+    ? { content: blocks }
+    : { content: '', additional_kwargs: { [reasoningKey]: reasoning } };
+  const rest = { ...chunk, content: text, additional_kwargs: {} };
+  // Once a tool step opens, string deltas are treated as arguments.
+  if (tool && text.length && !calls.some((call) => call.args === text)) {
+    return [first, { content: text }, { ...rest, content: '' }];
+  }
+  return [first, rest];
 }
 
 export class ChatModelStreamHandler implements t.EventHandler {
@@ -2456,7 +2113,7 @@ export class ChatModelStreamHandler implements t.EventHandler {
       graph.groundSearchCitations(metadata, grounding);
     }
 
-    let content = getChunkContent({
+    const content = getChunkContent({
       chunk,
       reasoningKey: agentContext.reasoningKey,
       provider: agentContext.provider,
@@ -2472,14 +2129,7 @@ export class ChatModelStreamHandler implements t.EventHandler {
     if (skipHandling) {
       return;
     }
-    if (
-      shouldDeferMixedFinalReasoningChunk({
-        chunk,
-        agentContext,
-        graph,
-        metadata,
-      })
-    ) {
+    if (shouldDeferMixedFinalReasoningChunk({ chunk, agentContext })) {
       return;
     }
     if (
@@ -2492,165 +2142,51 @@ export class ChatModelStreamHandler implements t.EventHandler {
     ) {
       return;
     }
+    const context = {
+      graph,
+      event,
+      metadata,
+      agentContext,
+      observedAt,
+      runScopeInvalidated,
+      throwIfRunBreakerTripped,
+    };
+    const pieces = splitMixedChunk(chunk, agentContext, graph, metadata);
+    if (!pieces) return this.handleContent(chunk, content, context);
+
+    const { reasoningKey, provider } = agentContext;
+    for (const piece of pieces) {
+      if (runScopeInvalidated()) return;
+      throwIfRunBreakerTripped();
+      const body = getChunkContent({ chunk: piece, reasoningKey, provider });
+      await this.handleContent(piece, body, context);
+    }
+  }
+
+  private async handleContent(
+    chunk: Partial<AIMessageChunk>,
+    content: ReturnType<typeof getChunkContent>,
+    context: {
+      graph: StandardGraph;
+      event: string;
+      metadata?: Record<string, unknown>;
+      agentContext: AgentContext;
+      observedAt: number;
+      runScopeInvalidated: () => boolean;
+      throwIfRunBreakerTripped: () => void;
+    }
+  ): Promise<void> {
+    const { graph, event, metadata, agentContext, observedAt } = context;
+    const { runScopeInvalidated, throwIfRunBreakerTripped } = context;
     const inlineText = getInlineText(
       agentContext,
       metadata?.[STREAM_LIMIT_ATTEMPT_KEY] as number | undefined
     );
-    const hasGoogleServerSideToolContent =
-      isGoogleLike(agentContext.provider) &&
-      Array.isArray(content) &&
-      content.some((c) => isGoogleServerSideToolContentPart(c));
-    const hasCompleteToolCalls =
-      chunk.tool_calls != null &&
-      chunk.tool_calls.length > 0 &&
-      chunk.tool_calls.every(
-        (tc) =>
-          tc.id != null &&
-          tc.id !== '' &&
-          (tc as Partial<ToolCall>).name != null &&
-          tc.name !== ''
-      );
-    const hasToolCallChunks =
-      (chunk.tool_call_chunks && chunk.tool_call_chunks.length > 0) ?? false;
-    const hasIncomingToolCall = hasCompleteToolCalls || hasToolCallChunks;
-    const isChunkToolArgs =
-      chunk.tool_call_chunks?.some((tc) => tc.args === chunk.content) === true;
-    const visibleTextContent = getVisibleTextContent(chunk.content);
-    const hasVisibleContent = visibleTextContent != null;
-    const leadingReasoning = !hasGoogleServerSideToolContent
-      ? buildLeadingReasoning(chunk, agentContext, metadata)
-      : [];
-    const hasMixedReasoning =
-      leadingReasoning.length > 0 &&
-      (hasVisibleContent || hasIncomingToolCall);
-    const prevState: StepState = {
-      currentTokenType: agentContext.currentTokenType,
-      tokenTypeSwitch: agentContext.tokenTypeSwitch,
-      reasoningTransitionCount:
-        (agentContext.reasoningTransitionCount as number | undefined) ?? 0,
-    };
-    const prevStepKey = graph.getStepKey(metadata);
-    const openToolStepKey = hasIncomingToolCall
-      ? findOpenToolStepKey(graph, prevStepKey, metadata)
-      : undefined;
-    const baseStepKey =
-      openToolStepKey != null || agentContext.providerReasoningReplay
-        ? getBaseStepKey(graph, metadata)
-        : undefined;
-    const toolStepState =
-      openToolStepKey != null
-        ? stepKeyState(openToolStepKey, baseStepKey, prevState)
-        : undefined;
-
-    if (hasMixedReasoning) {
-      const wasInsideInlineThink =
-        agentContext.currentTokenType === ContentTypes.THINK &&
-        agentContext.tokenTypeSwitch === 'content' &&
-        agentContext.lastToken != null;
-      const canReuse =
-        openToolStepKey == null &&
-        canReuseOpenPostReasoningStep(graph, agentContext, metadata);
-      await dispatchLeadingReasoningDelta(
-        graph,
-        agentContext,
-        leadingReasoning,
-        metadata
-      );
-      if (runScopeInvalidated()) return;
-      throwIfRunBreakerTripped();
-      if (openToolStepKey == null) {
-        if (wasInsideInlineThink && hasVisibleContent && !hasIncomingToolCall) {
-          agentContext.currentTokenType = ContentTypes.THINK;
-          agentContext.tokenTypeSwitch = 'content';
-        } else {
-          agentContext.currentTokenType = ContentTypes.TEXT;
-          agentContext.tokenTypeSwitch = 'content';
-          if (!canReuse) {
-            const baseTransitions = agentContext.providerReasoningReplay
-              ? maxPostReasoningCount(graph, agentContext, baseStepKey)
-              : ((agentContext.reasoningTransitionCount as
-                  | number
-                  | undefined) ?? 0);
-            agentContext.reasoningTransitionCount = baseTransitions + 1;
-          }
-        }
-        content = visibleTextContent;
-      }
-    } else if (openToolStepKey == null || prevStepKey === openToolStepKey) {
-      this.handleReasoning(chunk, agentContext);
-    }
-
-    if (
-      openToolStepKey != null &&
-      toolStepState != null &&
-      (hasMixedReasoning || prevStepKey !== openToolStepKey)
-    ) {
-      if (hasVisibleContent && !isChunkToolArgs) {
-        applyStepState(agentContext, {
-          currentTokenType: ContentTypes.TEXT,
-          tokenTypeSwitch: 'content',
-          reasoningTransitionCount: companionTextCount(
-            graph,
-            agentContext,
-            baseStepKey,
-            openToolStepKey
-          ),
-        });
-        if (graph.getStepKey(metadata) !== openToolStepKey) {
-          const ok = await dispatchVisibleMixedText(
-            graph,
-            agentContext,
-            inlineText,
-            visibleTextContent,
-            metadata,
-            runScopeInvalidated,
-            throwIfRunBreakerTripped
-          );
-          if (!ok) return;
-        }
-      }
-      applyStepState(agentContext, toolStepState);
-      if (agentContext.lastToken?.endsWith(THINK_CLOSE) === true) {
-        agentContext.lastToken = undefined;
-      }
-      content = undefined;
-    }
-
+    this.handleReasoning(chunk, agentContext);
     let stepKey = graph.getStepKey(metadata);
     let hasToolCalls = false;
-    if (
-      hasMixedReasoning &&
-      openToolStepKey == null &&
-      hasVisibleContent &&
-      hasIncomingToolCall &&
-      !isChunkToolArgs &&
-      content != null
-    ) {
-      if (lastStepForKey(graph, stepKey)?.type !== StepTypes.TOOL_CALLS) {
-        const ok = await dispatchVisibleMixedText(
-          graph,
-          agentContext,
-          inlineText,
-          content,
-          metadata,
-          runScopeInvalidated,
-          throwIfRunBreakerTripped
-        );
-        if (!ok) return;
-        if (agentContext.currentTokenType === ContentTypes.THINK) {
-          agentContext.currentTokenType = ContentTypes.TEXT;
-          agentContext.tokenTypeSwitch = 'content';
-          const currentTransitions = agentContext.reasoningTransitionCount as
-            | number
-            | undefined;
-          agentContext.reasoningTransitionCount = (currentTransitions ?? 0) + 1;
-          agentContext.lastToken = undefined;
-        }
-        stepKey = graph.getStepKey(metadata);
-      }
-      content = undefined;
-    }
-
+    const hasToolCallChunks =
+      (chunk.tool_call_chunks && chunk.tool_call_chunks.length > 0) ?? false;
     const heldText = inlineText.held;
     if (
       heldText !== '' &&
@@ -2669,6 +2205,10 @@ export class ChatModelStreamHandler implements t.EventHandler {
       }
       throwIfRunBreakerTripped();
     }
+    const hasGoogleServerSideToolContent =
+      isGoogleLike(agentContext.provider) &&
+      Array.isArray(content) &&
+      content.some((c) => isGoogleServerSideToolContentPart(c));
     if (hasGoogleServerSideToolContent && Array.isArray(content)) {
       await dispatchGoogleServerSideToolStreamContent({
         graph,
@@ -2682,7 +2222,17 @@ export class ChatModelStreamHandler implements t.EventHandler {
       throwIfRunBreakerTripped();
     }
 
-    if (hasCompleteToolCalls && chunk.tool_calls != null) {
+    if (
+      chunk.tool_calls &&
+      chunk.tool_calls.length > 0 &&
+      chunk.tool_calls.every(
+        (tc) =>
+          tc.id != null &&
+          tc.id !== '' &&
+          (tc as Partial<ToolCall>).name != null &&
+          tc.name !== ''
+      )
+    ) {
       hasToolCalls = true;
       await handleToolCalls(chunk.tool_calls, metadata, graph);
       if (runScopeInvalidated()) {
@@ -3021,16 +2571,9 @@ hasToolCallChunks: ${hasToolCallChunks}
     chunk: Partial<AIMessageChunk>,
     agentContext: AgentContext
   ): void {
-    let reasoning_content =
-      getChunkStringReasoning({
-        chunk,
-        provider: agentContext.provider,
-        reasoningKey: agentContext.reasoningKey,
-      }) ??
-      (chunk.additional_kwargs?.[agentContext.reasoningKey] as
-        | string
-        | Partial<ChatOpenAIReasoningSummary>
-        | undefined);
+    let reasoning_content = chunk.additional_kwargs?.[
+      agentContext.reasoningKey
+    ] as string | Partial<ChatOpenAIReasoningSummary> | undefined;
     if (
       Array.isArray(chunk.content) &&
       (chunk.content[0]?.type === ContentTypes.THINKING ||
@@ -3498,11 +3041,6 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       partType === ContentTypes.TOOL_CALL &&
       'tool_call' in contentPart
     ) {
-      const existingContent = contentParts[index] as
-        | (Omit<t.ToolCallContent, 'tool_call'> & {
-            tool_call?: t.ToolCallPart & t.PartMetadata;
-          })
-        | undefined;
       const incomingName = contentPart.tool_call.name;
       const incomingId = contentPart.tool_call.id;
       const toolCallArgs = (contentPart.tool_call as t.ToolCallPart).args;
@@ -3510,39 +3048,35 @@ export function createContentAggregator(): t.ContentAggregatorResult {
       // When we receive a tool call with a name, it's the complete tool call
       // Consolidate with any previously accumulated args from chunks
       const hasValidName = incomingName != null && incomingName !== '';
-      const existingHasValidName =
-        existingContent?.tool_call?.name != null &&
-        existingContent.tool_call.name !== '';
 
-      // Only process if incoming has a valid name, if this fragment continues
-      // an already-named call, or if we're doing a final completion update
-      if (!hasValidName && !existingHasValidName && !finalUpdate) {
+      // Only process if incoming has a valid name (complete tool call)
+      // or if we're doing a final update with complete data
+      if (!hasValidName && !finalUpdate) {
         return;
       }
 
+      const existingContent = contentParts[index] as
+        | (Omit<t.ToolCallContent, 'tool_call'> & {
+            tool_call?: t.ToolCallPart & t.PartMetadata;
+          })
+        | undefined;
       if (!finalUpdate && existingContent?.tool_call?.progress === 1) {
         return;
       }
 
       /** When args are a valid object, they are likely already invoked */
-      const existingArgs = existingContent?.tool_call?.args;
-      let args = contentPart.tool_call.args;
+      let args =
+        finalUpdate ||
+        typeof existingContent?.tool_call?.args === 'object' ||
+        typeof toolCallArgs === 'object'
+          ? contentPart.tool_call.args
+          : (existingContent?.tool_call?.args ?? '') + (toolCallArgs ?? '');
       if (
-        !hasValidName &&
-        !finalUpdate &&
-        typeof existingArgs === 'object' &&
-        (toolCallArgs == null || toolCallArgs === '')
+        finalUpdate &&
+        args == null &&
+        existingContent?.tool_call?.args != null
       ) {
-        args = existingArgs;
-      } else if (
-        !finalUpdate &&
-        typeof existingArgs !== 'object' &&
-        typeof toolCallArgs !== 'object'
-      ) {
-        args = (existingArgs ?? '') + (toolCallArgs ?? '');
-      }
-      if (finalUpdate && args == null && existingArgs != null) {
-        args = existingArgs;
+        args = existingContent.tool_call.args;
       }
 
       const id =

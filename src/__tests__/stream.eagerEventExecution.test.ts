@@ -2017,12 +2017,9 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
       graph
     );
 
-    expect(dispatchReasoningDelta).toHaveBeenCalledTimes(1);
     expect(dispatchReasoningDelta).toHaveBeenCalledWith(
       expect.stringMatching(/^step_/),
-      {
-        content: [{ type: ContentTypes.THINK, think: 'hidden reasoning' }],
-      },
+      { content: [{ type: ContentTypes.THINK, think: 'hidden reasoning' }] },
       metadata
     );
     expect(dispatchMessageDelta).toHaveBeenCalledTimes(1);
@@ -2032,9 +2029,6 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
         content: [{ type: ContentTypes.TEXT, text: 'streamed answer' }],
       },
       metadata
-    );
-    expect(dispatchReasoningDelta.mock.invocationCallOrder[0]).toBeLessThan(
-      dispatchMessageDelta.mock.invocationCallOrder[0]
     );
   });
 
