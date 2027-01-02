@@ -27,9 +27,12 @@ import {
   getRunStepResumeState,
   stripRunStepResumeState,
 } from '@/tools/runStepResume';
+import {
+  isAskUserQuestionInterrupt,
+  isToolApprovalInterrupt,
+} from '@/types/hitl';
 import { TOOL_APPROVAL_EXECUTION_SCOPE_CONFIG_KEY } from '@/hooks/types';
 import { stableStringify } from '@/tools/eagerEventExecution';
-import { isToolApprovalInterrupt } from '@/types/hitl';
 
 export const TOOL_BATCH_REPLAY_KEY = '__librechat_tool_batch_replay';
 export const TOOL_REPLAY_CONFIGS_KEY = '__librechat_tool_replay_configs';
@@ -80,7 +83,18 @@ export interface ToolInputPause {
 /** Saved beside the finished calls. A version that does not know it refuses the record. */
 export const TOOL_INPUT_PAUSE_KEY = 'tool_input_pause';
 
+/** The direct call still awaiting a reply and the prefix consumed by completed calls. */
+export interface DirectResume {
+  call?: string;
+  consumed: number;
+  /** Retained prefix at the last pause, including earlier rounds of this call. */
+  next?: number;
+  /** Calls held back until the interrupting group finishes. */
+  deferred?: string[];
+}
+
 export interface ToolBatchReplayRecord {
+  direct?: DirectResume;
   owner: string;
   batch: string;
   encoding: string;
@@ -96,6 +110,7 @@ interface ToolBatchReplayState {
   approvalOwner?: string;
   /** Populated from the pending interrupt by Run, including question pauses. */
   interruptId?: string;
+  questionCallId?: string;
   records: ToolBatchReplayRecord[];
   wrappedPayload?: boolean;
 }
@@ -227,7 +242,13 @@ export function restoreToolReplayConfig(
     throw new Error('Invalid tool approval checkpoint');
   }
   if (state != null) {
-    configurable[TOOL_BATCH_REPLAY_KEY] = { ...state, interruptId };
+    configurable[TOOL_BATCH_REPLAY_KEY] = {
+      ...state,
+      interruptId,
+      questionCallId: isAskUserQuestionInterrupt(publicPayload)
+        ? publicPayload.tool_call_id
+        : undefined,
+    };
   }
   if (review != null) {
     configurable[TOOL_APPROVAL_REVIEW_CONFIG_KEY] = review;
@@ -737,6 +758,19 @@ export function getToolBatchReplayState(
         typeof record.batch !== 'string' ||
         typeof record.encoding !== 'string' ||
         typeof record.data !== 'string' ||
+        (record.direct != null &&
+          (!Number.isSafeInteger(record.direct.consumed) ||
+            record.direct.consumed < 0 ||
+            (record.direct.next != null &&
+              (!Number.isSafeInteger(record.direct.next) ||
+                record.direct.next < record.direct.consumed)) ||
+            (record.direct.deferred != null &&
+              (!Array.isArray(record.direct.deferred) ||
+                !record.direct.deferred.every(
+                  (key) => typeof key === 'string'
+                ))) ||
+            (record.direct.call != null &&
+              typeof record.direct.call !== 'string'))) ||
         (record.turnState != null &&
           !isToolNodeResumeState(record.turnState)) ||
         (record.referenceState != null &&
@@ -780,7 +814,8 @@ export async function attachToolBatchReplayState(
   owner: string,
   batches: ReadonlyMap<string, ReadonlyMap<string, object>>,
   turnState?: SubagentToolNodeResumeState,
-  referenceState?: ToolOutputReferenceState
+  referenceState?: ToolOutputReferenceState,
+  direct?: DirectResume
 ): Promise<unknown> {
   const publicPayload = stripRunStepResumeState(payload);
   const previous = getToolBatchReplayState(publicPayload);
@@ -793,6 +828,7 @@ export async function attachToolBatchReplayState(
       batch,
       encoding,
       data: Buffer.from(bytes).toString('base64'),
+      ...(direct == null ? {} : { direct }),
       ...(turnState == null ? {} : { turnState }),
       ...(referenceState == null ? {} : { referenceState }),
     });
@@ -834,6 +870,7 @@ export async function restoreToolBatchReplayState(
     batch: string;
     results: Array<[string, SettledToolBatchResult]>;
     pause?: ToolInputPause;
+    direct?: DirectResume;
     turnState?: SubagentToolNodeResumeState;
     referenceState?: ToolOutputReferenceState;
   }>
@@ -939,6 +976,7 @@ export async function restoreToolBatchReplayState(
         );
         return {
           batch: record.batch,
+          direct: record.direct,
           results,
           pause: isToolInputPause(pause) ? pause : undefined,
           turnState: record.turnState,

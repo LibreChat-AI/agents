@@ -278,19 +278,30 @@ function getToolCompletion(
   };
 }
 
-function isLangGraphResumeMapForInterrupt(
+/** LangGraph 1.7 represents a resume map with nonempty XXH3 keys.
+ * A decision keyed by a requested tool call is still a plain reply. */
+function classifyResume(
   value: unknown,
-  interruptId: string,
-  pendingIds: ReadonlySet<string>
-): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
+  pendingIds: ReadonlySet<string>,
+  payload: unknown
+): 'plain' | 'addressed' | 'stale' {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) {
+    return 'plain';
   }
-  if (Object.prototype.hasOwnProperty.call(value, interruptId)) return true;
-  for (const id of pendingIds) {
-    if (Object.prototype.hasOwnProperty.call(value, id)) return true;
+  const keys = Object.keys(value);
+  if (keys.some((key) => pendingIds.has(key))) return 'addressed';
+  if (!keys.length || !keys.every((key) => /^[0-9a-f]{32}$/.test(key))) {
+    return 'plain';
   }
-  return false;
+  const current = getPublicToolInterruptPayload(payload);
+  if (
+    isToolApprovalInterrupt(current) &&
+    current.action_requests.some(({ tool_call_id }) =>
+      Object.hasOwn(value, tool_call_id)
+    )
+  )
+    return 'plain';
+  return 'stale';
 }
 
 function getInterruptHookSessionId(payload: unknown): string | undefined {
@@ -434,6 +445,15 @@ function getFirstPersistedInterrupt(snapshot: InterruptStateSnapshot):
   const unique = [
     ...new Map(pending.map((entry) => [entry.id, entry])).values(),
   ];
+  if (unique.length > 1) {
+    const orders = new Map(
+      unique.map(({ id, value }) => [
+        id,
+        getRunStepResumeState(value)?.pauseOrder ?? 0,
+      ])
+    );
+    unique.sort((a, b) => orders.get(a.id)! - orders.get(b.id)!);
+  }
   return unique.length === 0 ? undefined : { ...unique[0], pending: unique };
 }
 
@@ -493,7 +513,8 @@ function stopOnBreak<T>(
  */
 function watchSaves(
   saver: BaseCheckpointSaver,
-  onFailure: (error: unknown) => void
+  onFailure: (error: unknown) => void,
+  nextPauseOrder: () => number
 ): BaseCheckpointSaver {
   return new Proxy(saver, {
     get(target, key): unknown {
@@ -502,6 +523,20 @@ function watchSaves(
       if (key !== 'put' && key !== 'putWrites') return value.bind(target);
       return async (...args: unknown[]): Promise<unknown> => {
         try {
+          // Checkpoint task order can differ from the order the tools
+          // paused. Preserve that order on the private resume state.
+          if (key === 'putWrites') {
+            const writes = args[1] as Parameters<
+              BaseCheckpointSaver['putWrites']
+            >[1];
+            for (const [channel, entries] of writes) {
+              if (channel !== INTERRUPT || !Array.isArray(entries)) continue;
+              for (const entry of entries as { value: unknown }[]) {
+                const state = getRunStepResumeState(entry.value);
+                if (state != null) state.pauseOrder = nextPauseOrder();
+              }
+            }
+          }
           return await value.apply(target, args);
         } catch (error) {
           onFailure(error);
@@ -604,6 +639,7 @@ export class Run<_T extends t.BaseGraphState> {
    * caller options, dropping the fallback checkpointer from that metadata.
    */
   private hasCheckpointer: boolean = false;
+  private pauseOrder = 0;
   /** The first save that failed in the current stream. */
   private failedSave?: { error: unknown };
   private _streamResult: t.MessageContentComplex[] | undefined;
@@ -747,9 +783,13 @@ export class Run<_T extends t.BaseGraphState> {
       compiled.checkpointer != null &&
       typeof compiled.checkpointer === 'object'
     ) {
-      compiled.checkpointer = watchSaves(compiled.checkpointer, (error) => {
-        this.failedSave ??= { error };
-      });
+      compiled.checkpointer = watchSaves(
+        compiled.checkpointer,
+        (error) => {
+          this.failedSave ??= { error };
+        },
+        () => ++this.pauseOrder
+      );
     }
 
     if (config.initialSessions && this.Graph) {
@@ -1483,16 +1523,19 @@ export class Run<_T extends t.BaseGraphState> {
       if (
         command.resume !== undefined &&
         typeof interruptId === 'string' &&
-        interruptId.length > 0 &&
-        !isLangGraphResumeMapForInterrupt(
-          command.resume,
-          interruptId,
-          this.getPendingInterruptState().ids
-        )
+        interruptId.length > 0
       ) {
-        inputs = copyResumeCommand(command, {
-          resume: { [interruptId]: command.resume },
-        });
+        const kind = classifyResume(
+          command.resume,
+          this.getPendingInterruptState().ids,
+          this._interrupt?.payload
+        );
+        if (kind === 'stale') return undefined;
+        if (kind === 'plain') {
+          inputs = copyResumeCommand(command, {
+            resume: { [interruptId]: command.resume },
+          });
+        }
       }
       if (graph.getStopContinuationExecutionId() === '') {
         graph.startStopContinuationExecution(nanoid());
@@ -2456,8 +2499,31 @@ export class Run<_T extends t.BaseGraphState> {
       const checkpointId = checkpointConfigurable.checkpoint_id;
       const checkpointNs = checkpointConfigurable.checkpoint_ns;
       if (typeof checkpointId === 'string' && checkpointId.length > 0) {
+        const pending = interrupt.pendingInterrupts;
+        /** History also contains completed tasks. Align the displayed pause
+         * with the rebuilt Run, selecting only from this stream's open calls. */
+        const active =
+          pending != null && pending.length > 1
+            ? new Map(pending.map((entry) => [entry.interruptId, entry]))
+            : undefined;
+        const first =
+          active == null
+            ? undefined
+            : getFirstPersistedInterrupt(snapshot)?.pending.find(({ id }) =>
+              active.has(id)
+            );
+        const shown = first && active?.get(first.id);
         this._interrupt = {
           ...interrupt,
+          ...(shown != null &&
+            shown.interruptId !== interruptId && {
+            ...shown,
+            payload: cloneToolApprovalInterruptPayload(shown.payload),
+            pendingInterrupts: [
+              shown,
+              ...pending!.filter((other) => other !== shown),
+            ],
+          }),
           checkpointId,
           ...(typeof checkpointNs === 'string' ? { checkpointNs } : {}),
         };
@@ -2495,9 +2561,17 @@ export class Run<_T extends t.BaseGraphState> {
     if (persistedInterrupt == null) {
       return;
     }
+    // The first pause can predate the creation of a sibling's tool step.
+    let latest: t.RunStepResumeState | undefined;
+    for (const entry of persistedInterrupt.pending) {
+      const state = getRunStepResumeState(entry.value);
+      // A retry can leave one pause in place while its siblings pause again.
+      this.pauseOrder = Math.max(this.pauseOrder, state?.pauseOrder ?? 0);
+      if (state && (!latest || state.revision >= latest.revision))
+        latest = state;
+    }
     this.Graph?.restoreRunStepResumeState(
-      getRunStepResumeState(persistedInterrupt.value) ??
-        snapshot.values?.runStepState
+      latest ?? snapshot.values?.runStepState
     );
     const persistedMessages = getPersistedMessages(snapshot);
     if (persistedMessages != null) {

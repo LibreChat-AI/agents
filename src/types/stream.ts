@@ -135,6 +135,8 @@ export interface RunStepResumeEntry {
 
 /** SDK-private state persisted in LangGraph checkpoints for process-safe resume. */
 export interface RunStepResumeState {
+  /** Order in which parallel tool pauses were saved in this run. */
+  pauseOrder?: number;
   version: 1;
   revision: number;
   nextIndex: number;
