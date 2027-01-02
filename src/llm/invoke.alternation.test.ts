@@ -1702,5 +1702,85 @@ describe('attemptInvoke alternation funnel', () => {
       'tool',
       'human',
     ]);
+
+    const capturedWire: Array<{ role: string; reasoning_content?: string }> =
+      [];
+    const graphWithCreateModel = new StandardGraph({
+      runId: 'create-model-openrouter-reasoning',
+      agents: [
+        {
+          agentId: 'default',
+          provider: Providers.OPENROUTER,
+          clientOptions: { model: 'deepseek/deepseek-r1' },
+          instructions: 'Be concise.',
+          toolDefinitions: [
+            {
+              name: 'weather',
+              description: 'Check weather',
+              parameters: { type: 'object', properties: {} },
+            },
+          ],
+          createModel: () =>
+            new ChatOpenRouter({
+              model: 'deepseek/deepseek-r1',
+              apiKey: 'test-key',
+              includeReasoningContent: true,
+              configuration: {
+                fetch: async (_input: unknown, init?: RequestInit) => {
+                  const body = JSON.parse(String(init?.body)) as {
+                    messages: Array<{
+                      role: string;
+                      reasoning_content?: string;
+                    }>;
+                  };
+                  capturedWire.push(...body.messages);
+                  const chunk = {
+                    id: 'or-1',
+                    object: 'chat.completion.chunk',
+                    created: 0,
+                    model: 'deepseek/deepseek-r1',
+                    choices: [
+                      {
+                        index: 0,
+                        delta: { role: 'assistant', content: 'Sunny.' },
+                        finish_reason: 'stop',
+                      },
+                    ],
+                  };
+                  return new Response(
+                    `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,
+                    { headers: { 'content-type': 'text/event-stream' } }
+                  );
+                },
+              },
+            } as ConstructorParameters<typeof ChatOpenRouter>[0]),
+        },
+      ],
+    });
+    await graphWithCreateModel.createWorkflow().invoke(
+      {
+        messages: [
+          ...reasoningToolHistory(),
+          new HumanMessage('And wind speed'),
+        ],
+      },
+      { configurable: { thread_id: 'create-model-openrouter-reasoning' } }
+    );
+    expect(capturedWire.map((m) => m.role)).toEqual([
+      'system',
+      'user',
+      'assistant',
+      'tool',
+      'user',
+    ]);
+    expect(capturedWire[2]).toMatchObject({
+      reasoning_content: 'Need to call weather.',
+    });
+    expect(capturedWire[4]).toMatchObject({
+      content: [
+        { type: 'text', text: 'Also check tomorrow' },
+        { type: 'text', text: 'And wind speed' },
+      ],
+    });
   });
 });

@@ -15,6 +15,7 @@ import type {
 } from '@langchain/core/messages';
 import type { RunnableConfig, Runnable } from '@langchain/core/runnables';
 import type { BedrockTailCacheOptions, PromptCacheTtl } from '@/messages/cache';
+import type { CoalesceAdjacentUserTurnsOptions } from '@/messages/alternation';
 import type { ExactTokenCountCache } from '@/llm/contextPressureMeter';
 import type * as t from '@/types';
 import {
@@ -705,6 +706,10 @@ export class AgentContext {
     (BaseMessage | SystemMessage)[],
     RunnableConfig<Record<string, unknown>>
   >;
+  private applySystemMessages?: (
+    messages: BaseMessage[],
+    resolvedCoalesceOptions?: CoalesceAdjacentUserTurnsOptions | null
+  ) => (BaseMessage | SystemMessage)[];
   /** Whether system runnable needs rebuild (set when discovered tools change) */
   private systemRunnableStale: boolean = true;
   /** Promise for token calculation initialization */
@@ -1252,6 +1257,30 @@ export class AgentContext {
   }
 
   /**
+   * Returns `systemRunnable` bound to alternation options already resolved
+   * from the serving model (`null` disables strict alternation explicitly).
+   */
+  getSystemRunnable(
+    coalesceOptions: CoalesceAdjacentUserTurnsOptions | null
+  ):
+    | Runnable<
+        BaseMessage[],
+        (BaseMessage | SystemMessage)[],
+        RunnableConfig<Record<string, unknown>>
+      >
+    | undefined {
+    if (this.systemRunnable == null || this.applySystemMessages == null) {
+      return undefined;
+    }
+    const apply = this.applySystemMessages;
+    return markProviderTextInput(
+      RunnableLambda.from((messages: BaseMessage[]) =>
+        apply(messages, coalesceOptions)
+      )
+    ).withConfig({ runName: 'prompt' });
+  }
+
+  /**
    * Explicitly initializes the system runnable.
    * Call this before async token calculation to ensure system message tokens are counted first.
    */
@@ -1391,6 +1420,7 @@ export class AgentContext {
     ) {
       this.systemMessageTokens = 0;
       this.dynamicInstructionTokens = 0;
+      this.applySystemMessages = undefined;
       return undefined;
     }
 
@@ -1430,111 +1460,120 @@ export class AgentContext {
         : 0;
     }
 
-    return markProviderTextInput(
-      RunnableLambda.from((messages: BaseMessage[]) => {
-        // Build the non-system portion (summary + conversation), then apply
-        // cache markers separately so addCacheControl doesn't strip the
-        // SystemMessage's own cache_control breakpoint set above.
-        const summaryMessageFirst = this.summaryAsMessage && this.hasSummary();
-        const hasSummaryBody =
-          !this.summaryAsMessage &&
-          this._summaryLocation === 'user_message' &&
-          this.hasSummary();
+    const apply = (
+      messages: BaseMessage[],
+      resolvedCoalesceOptions?: CoalesceAdjacentUserTurnsOptions | null
+    ): (BaseMessage | SystemMessage)[] => {
+      // Build the non-system portion (summary + conversation), then apply
+      // cache markers separately so addCacheControl doesn't strip the
+      // SystemMessage's own cache_control breakpoint set above.
+      const summaryMessageFirst = this.summaryAsMessage && this.hasSummary();
+      const hasSummaryBody =
+        !this.summaryAsMessage &&
+        this._summaryLocation === 'user_message' &&
+        this.hasSummary();
 
-        const coalesceOptions = resolveAlternationOptions(
-          this.provider,
-          { clientOptions: this.clientOptions },
-          this.useLegacyContent
-        );
-
-        if (anchorsOnUser) {
-          let body = [
-            ...(summaryMessageFirst
-              ? [this.buildSummaryHumanMessage(undefined)]
-              : []),
-            ...this.buildUserAnchoredPromptCacheBody({
-              messages,
-              dynamicInstructions: shouldMoveDynamicInstructions
-                ? dynamicInstructions
-                : '',
-              hasSummaryBody,
-              ttl: this.getPromptCacheTtl(promptCacheProvider),
-            }),
-          ];
-          if (coalesceOptions != null) {
-            body = coalesceAdjacentUserTurns(body, coalesceOptions);
-          }
-          return systemMessage ? [systemMessage, ...body] : body;
-        }
-
-        const bodyWithSummary =
-          hasSummaryBody && promptCacheProvider == null && !movedBedrockTail
-            ? [this.buildSummaryHumanMessage(promptCacheProvider), ...messages]
-            : messages;
-        const dynamicTail = this.buildPromptCacheDynamicTail({
-          dynamicInstructions,
-          hasSummaryBody,
-          promptCacheProvider:
-            promptCacheProvider ??
-            (movedBedrockTail ? Providers.BEDROCK : undefined),
-          shouldMoveDynamicInstructions,
-        });
-        let body = this.buildBodyWithPromptCacheDynamicTail(
-          bodyWithSummary,
-          dynamicTail,
-          promptCacheProvider
-        );
-
-        if (
-          promptCacheProvider != null &&
-          dynamicTail.length === 0 &&
-          (body.length >= 2 ||
-            (body.length === 1 && hasVolatileCacheBlock(body[0])))
-        ) {
-          body = addTailCacheControl(
-            body,
-            this.getPromptCacheTtl(promptCacheProvider)
-          );
-        }
-
-        if (summaryMessageFirst) {
-          body = [this.buildSummaryHumanMessage(undefined), ...body];
-        }
-        // The conversation block gets a breakpoint only while one is left after
-        // tools, the stable block and the markers already in the body.
-        const toolPoints = bedrockCache
-          ? Number(
-            supportsBedrockToolCache(
-              (this.clientOptions as { model?: string } | undefined)?.model
-            )
+      const coalesceOptions =
+        resolvedCoalesceOptions === undefined
+          ? resolveAlternationOptions(
+            this.provider,
+            { clientOptions: this.clientOptions },
+            this.useLegacyContent
           )
-          : 1;
-        const stablePoints = stableInstructions !== '' ? 1 : 0;
-        const markers = countMarkedBlocks(
-          body,
-          bedrockCache ? 'cachePoint' : 'cache_control'
-        );
-        const room =
-          MAX_PROMPT_CACHE_BREAKPOINTS - toolPoints - stablePoints - markers;
-        const system = room >= 1 ? systemMessage : buildSystem(false);
-        /**
-         * A system message in the history can carry its own checkpoint beside the Graph's two. The
-         * tools' point gives way to the stable one before a message point does (`yieldToolCachePoint`):
-         * the stable point's prefix reads the tools back too.
-         */
-        const excess =
-          stablePoints +
-          markers -
-          MAX_PROMPT_CACHE_BREAKPOINTS +
-          (stablePoints > 0 ? 0 : toolPoints);
-        if (bedrockCache && excess > 0) {
-          body = dropEarliestCachePoints(body, excess);
-        }
+          : (resolvedCoalesceOptions ?? undefined);
+
+      if (anchorsOnUser) {
+        let body = [
+          ...(summaryMessageFirst
+            ? [this.buildSummaryHumanMessage(undefined)]
+            : []),
+          ...this.buildUserAnchoredPromptCacheBody({
+            messages,
+            dynamicInstructions: shouldMoveDynamicInstructions
+              ? dynamicInstructions
+              : '',
+            hasSummaryBody,
+            ttl: this.getPromptCacheTtl(promptCacheProvider),
+          }),
+        ];
         if (coalesceOptions != null) {
           body = coalesceAdjacentUserTurns(body, coalesceOptions);
         }
-        return system ? [system, ...body] : body;
-      })
+        return systemMessage ? [systemMessage, ...body] : body;
+      }
+
+      const bodyWithSummary =
+        hasSummaryBody && promptCacheProvider == null && !movedBedrockTail
+          ? [this.buildSummaryHumanMessage(promptCacheProvider), ...messages]
+          : messages;
+      const dynamicTail = this.buildPromptCacheDynamicTail({
+        dynamicInstructions,
+        hasSummaryBody,
+        promptCacheProvider:
+          promptCacheProvider ??
+          (movedBedrockTail ? Providers.BEDROCK : undefined),
+        shouldMoveDynamicInstructions,
+      });
+      let body = this.buildBodyWithPromptCacheDynamicTail(
+        bodyWithSummary,
+        dynamicTail,
+        promptCacheProvider
+      );
+
+      if (
+        promptCacheProvider != null &&
+        dynamicTail.length === 0 &&
+        (body.length >= 2 ||
+          (body.length === 1 && hasVolatileCacheBlock(body[0])))
+      ) {
+        body = addTailCacheControl(
+          body,
+          this.getPromptCacheTtl(promptCacheProvider)
+        );
+      }
+
+      if (summaryMessageFirst) {
+        body = [this.buildSummaryHumanMessage(undefined), ...body];
+      }
+      // The conversation block gets a breakpoint only while one is left after
+      // tools, the stable block and the markers already in the body.
+      const toolPoints = bedrockCache
+        ? Number(
+          supportsBedrockToolCache(
+            (this.clientOptions as { model?: string } | undefined)?.model
+          )
+        )
+        : 1;
+      const stablePoints = stableInstructions !== '' ? 1 : 0;
+      const markers = countMarkedBlocks(
+        body,
+        bedrockCache ? 'cachePoint' : 'cache_control'
+      );
+      const room =
+        MAX_PROMPT_CACHE_BREAKPOINTS - toolPoints - stablePoints - markers;
+      const system = room >= 1 ? systemMessage : buildSystem(false);
+      /**
+       * A system message in the history can carry its own checkpoint beside the Graph's two. The
+       * tools' point gives way to the stable one before a message point does (`yieldToolCachePoint`):
+       * the stable point's prefix reads the tools back too.
+       */
+      const excess =
+        stablePoints +
+        markers -
+        MAX_PROMPT_CACHE_BREAKPOINTS +
+        (stablePoints > 0 ? 0 : toolPoints);
+      if (bedrockCache && excess > 0) {
+        body = dropEarliestCachePoints(body, excess);
+      }
+      if (coalesceOptions != null) {
+        body = coalesceAdjacentUserTurns(body, coalesceOptions);
+      }
+      return system ? [system, ...body] : body;
+    };
+
+    this.applySystemMessages = apply;
+    return markProviderTextInput(
+      RunnableLambda.from((messages: BaseMessage[]) => apply(messages))
     ).withConfig({ runName: 'prompt' });
   }
 

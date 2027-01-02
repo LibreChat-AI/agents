@@ -4120,8 +4120,21 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           clientOptions: agentContext.clientOptions,
         });
 
-      if (agentContext.systemRunnable) {
-        model = agentContext.systemRunnable
+      const primaryCoalesceOptions = resolveAlternationOptions(
+        agentContext.provider,
+        {
+          model: this.overrideModel ?? model,
+          clientOptions:
+            this.overrideModel != null ? undefined : agentContext.clientOptions,
+        },
+        agentContext.useLegacyContent
+      );
+
+      const systemRunnable = agentContext.getSystemRunnable(
+        primaryCoalesceOptions ?? null
+      );
+      if (systemRunnable) {
+        model = systemRunnable
           .pipe(model as Runnable)
           .withConfig({ runName: AGENT_MODEL_CALL_RUN_NAME });
       }
@@ -4658,20 +4671,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
        * and leave two user turns adjacent) and before tail prompt-cache
        * anchoring so the marker lands on the merged turn.
        */
-      const coalesceOptions = resolveAlternationOptions(
-        agentContext.provider,
-        {
-          model: this.overrideModel ?? model,
-          clientOptions:
-            this.overrideModel != null ? undefined : agentContext.clientOptions,
-        },
-        agentContext.useLegacyContent
-      );
-      if (coalesceOptions != null) {
+      if (primaryCoalesceOptions != null) {
         const beforeCoalesce = finalMessages;
         finalMessages = trackProviderMessageOrigins(
           beforeCoalesce,
-          coalesceAdjacentUserTurns(beforeCoalesce, coalesceOptions)
+          coalesceAdjacentUserTurns(beforeCoalesce, primaryCoalesceOptions)
         );
       }
 
