@@ -10,6 +10,10 @@ import type {
   GenerateContentResponse,
   EnhancedGenerateContentResponse,
 } from '@google/generative-ai';
+import {
+  formatExecutableCode,
+  formatCodeExecutionResult,
+} from './codeExecution';
 
 export function formatRequest(
   input: GenerateContentRequest | string | (string | Part)[]
@@ -77,10 +81,10 @@ export function enhanceResponse(
       for (const part of parts()) {
         text += part.text ?? '';
         if (part.executableCode) {
-          text += `\n\`\`\`${part.executableCode.language}\n${part.executableCode.code}\n\`\`\`\n`;
+          text += formatExecutableCode(part.executableCode);
         }
         if (part.codeExecutionResult) {
-          text += `\n\`\`\`\n${part.codeExecutionResult.output}\n\`\`\`\n`;
+          text += formatCodeExecutionResult(part.codeExecutionResult);
         }
       }
       return text;

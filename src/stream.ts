@@ -63,6 +63,7 @@ import {
 import { resolveToolOutcome, outcomeFieldsFromResult } from '@/tools/intentArg';
 import { snapshotValidatedModelChunk } from '@/graphs/acceptedModelResponse';
 import { resolveEffectiveToolDefinition } from '@/tools/CallerCapabilities';
+import { toCodeExecutionDisplayContent } from '@/llm/google/codeExecution';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { TOOL_OUTPUT_REF_PATTERN } from '@/tools/toolOutputReferences';
 import { getGoogleGroundingMetadata } from '@/tools/search/google';
@@ -1676,6 +1677,12 @@ export function getChunkContent({
   provider?: t.ProviderName;
   reasoningKey: 'reasoning_content' | 'reasoning';
 }): string | t.MessageContentComplex[] | undefined {
+  if (isGoogleLike(provider) && Array.isArray(chunk?.content)) {
+    const codeExecutionContent = toCodeExecutionDisplayContent(chunk.content);
+    if (codeExecutionContent != null) {
+      return codeExecutionContent;
+    }
+  }
   if (
     isGoogleLike(provider) &&
     Array.isArray(chunk?.content) &&
