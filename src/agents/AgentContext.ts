@@ -157,6 +157,7 @@ export type InlineTextState = {
   closeTag?: '</think>' | '</thinking>';
   closed?: boolean;
   col?: number;
+  indent?: number;
   fence?: string;
   ticks?: number;
   runChar?: '`' | '~';

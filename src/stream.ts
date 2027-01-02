@@ -116,7 +116,8 @@ function stepCode(s: InlineTextState, ch: string): void {
   if (ch === '`' || ch === '~') {
     if (s.runChar === ch) { s.runLen = (s.runLen ?? 0) + 1; return; }
     stepCode(s, '');
-    s.runChar = ch; s.runLen = 1; s.runStart = (s.col ?? 0) === 0 || s.col === -1; s.col = 1;
+    const indent = s.indent ?? 0;
+    s.runChar = ch; s.runLen = 1; s.runStart = indent >= 0 && indent <= 3; s.col = 1; s.indent = -1;
     return;
   }
   if (s.runChar != null) {
@@ -136,9 +137,17 @@ function stepCode(s: InlineTextState, ch: string): void {
     if (s.col === -2) s.fence = undefined;
     s.ticks = 0;
     s.col = 0;
-  } else if (ch === ' ' || ch === '\t') {
+    s.indent = 0;
+  } else if (ch === ' ') {
+    if ((s.indent ?? 0) >= 0) s.indent = (s.indent ?? 0) + 1;
     if (s.col !== -1 && s.col !== -2) s.col = 1;
-  } else if (ch !== '\r') s.col = 1;
+  } else if (ch === '\t') {
+    s.indent = -1;
+    if (s.col !== -1 && s.col !== -2) s.col = 1;
+  } else if (ch !== '\r') {
+    s.col = 1;
+    s.indent = -1;
+  }
 }
 
 /**
@@ -198,7 +207,7 @@ export function splitThinkTags(state: InlineTextState, content: string, final = 
     }
     if (inThink) {
       pushInlinePiece(pieces, ContentTypes.THINK, THINK_CLOSE, true);
-      Object.assign(state, { closeTag: undefined, col: -1, fence: undefined, ticks: 0, runChar: undefined, runLen: 0 });
+      Object.assign(state, { closeTag: undefined, col: -1, indent: 0, fence: undefined, ticks: 0, runChar: undefined, runLen: 0 });
     } else {
       state.closeTag = matched === '<think>' ? '</think>' : '</thinking>';
       state.col = 1;

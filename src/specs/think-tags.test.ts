@@ -277,6 +277,8 @@ describe('inline <think> tags', () => {
     ['mid-stream tool finish keeps block open', ['<think>a', 'b</think>c'], { onReasoning: (g) => { g.invokedToolIds ??= new Set(['t1']); } }, [{ type: ContentTypes.THINK, think: '<think>a' }, { type: ContentTypes.THINK, think: 'b</think>' }, { type: ContentTypes.TEXT, text: 'c' }]],
     ['text past splitter before <thinking>', [{ content: [{ type: ContentTypes.TEXT, text: 'Use ', citations: [{ cited_text: 'c' }] }] }, '<thinking> tags for this.'], undefined, [{ type: ContentTypes.TEXT, text: 'Use <thinking> tags for this.', citations: [{ cited_text: 'c' }] }]],
     ['throwing host handler on flush still closes steps', ['x\n<'], { hostHandlers: true, throwAfter: 1, throwOnFlush: true }, [{ type: ContentTypes.TEXT, text: 'x\n' }]],
+    ['indented opening fence keeps literal', ['Example:\n  ~~~xml\n<thinking>literal</thinking>\n  ~~~'], undefined, [{ type: ContentTypes.TEXT, text: 'Example:\n  ~~~xml\n<thinking>literal</thinking>\n  ~~~' }]],
+    ['indented closing fence and non-fence indents', ['```html\n<think>x</think>\n   ```\n    ```\n\t```\n<thinking>real</thinking>\nDone.'], undefined, [{ type: ContentTypes.TEXT, text: '```html\n<think>x</think>\n   ```\n    ```\n\t```\n' }, { type: ContentTypes.THINK, think: '<think>real</think>' }, { type: ContentTypes.TEXT, text: '\nDone.' }]],
   ])('handles edge case: %s', async (_, chunks, opts, expected) => {
     const res = await streamChunks(chunks, undefined, opts);
     expect(res.parts).toEqual(expected);
