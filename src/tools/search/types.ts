@@ -25,13 +25,15 @@ export type SearchProvider =
   | 'searxng'
   | 'tavily'
   | 'keenable'
-  | 'crw';
+  | 'crw'
+  | 'serpapi';
 export type ScraperProvider =
   | 'firecrawl'
   | 'serper'
   | 'tavily'
   | 'crw'
-  | 'keenable';
+  | 'keenable'
+  | 'serpapi';
 export type RerankerType = 'infinity' | 'jina' | 'cohere' | 'rag-api' | 'none';
 
 export interface Highlight {
@@ -233,6 +235,22 @@ export interface SearchConfig extends HttpAgentConfig {
   crwApiKey?: string;
   crwApiUrl?: string;
   crwSearchOptions?: CrwSearchOptions;
+  serpapiApiKey?: string;
+  serpapiApiUrl?: string;
+  serpapiSearchOptions?: SerpApiSearchOptions;
+}
+
+export interface SerpApiSearchOptions extends HttpAgentConfig {
+  /** SerpApi engine id (e.g. 'google_light', 'search_index', 'google'). Defaults to 'google_light'. */
+  engine?: string;
+  /** Max organic results kept (1..100). */
+  maxResults?: number;
+  /** Optional language code (`hl`), e.g. 'en'. */
+  hl?: string;
+  /** Optional country code (`gl`), e.g. 'us'. */
+  gl?: string;
+  /** HTTP timeout in ms. Defaults to 15000. */
+  timeout?: number;
 }
 
 export interface KeenableSearchOptions extends HttpAgentConfig {
@@ -291,6 +309,29 @@ export interface KeenableScrapeResponse {
     description?: string;
     url?: string;
   };
+  error?: string;
+}
+
+export interface SerpApiScraperConfig extends BaseSearchProviderConfig {
+  includeTags?: string[];
+  excludeTags?: string[];
+}
+
+export type SerpApiScrapeOptions = Omit<
+  SerpApiScraperConfig,
+  'apiKey' | 'apiUrl' | 'logger' | 'httpAgent' | 'httpsAgent'
+>;
+
+export interface SerpApiScrapeData {
+  content: string;
+  title?: string;
+  url?: string;
+  language?: string;
+}
+
+export interface SerpApiScrapeResponse {
+  success: boolean;
+  data?: SerpApiScrapeData;
   error?: string;
 }
 
@@ -531,6 +572,7 @@ export interface SearchToolConfig
   tavilyScraperOptions?: TavilyScraperConfig;
   crwScraperOptions?: CrwScraperConfig;
   keenableScraperOptions?: KeenableScraperConfig;
+  serpapiScraperOptions?: SerpApiScraperConfig;
   /** Max chars of highlight content this tool feeds the MODEL per search (the
    * dominant, otherwise-unbounded part of the output). Distinct from
    * `maxContentLength`, which caps scraped/reranked content per source — full
@@ -582,7 +624,8 @@ export type AnyScraperResponse =
   | SerperScrapeResponse
   | TavilyScrapeResponse
   | CrwScrapeResponse
-  | KeenableScrapeResponse;
+  | KeenableScrapeResponse
+  | SerpApiScrapeResponse;
 
 /** Base Scraper Interface */
 export interface BaseScraper {
