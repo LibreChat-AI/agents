@@ -151,8 +151,19 @@ export type InlineTextState = {
   attempt?: number;
   /** Whether the attempt has streamed any text yet */
   started: boolean;
-  /** Opening text withheld because a `<think>` tag may still follow */
+  /** Opening or closing tag text withheld until settled or flushed */
   held: string;
+  baseKey?: string;
+  metadata?: Record<string, unknown>;
+  closeTag?: '</think>' | '</thinking>';
+  closed?: boolean;
+  nativeReasoning?: boolean;
+  col?: number;
+  fence?: string;
+  ticks?: number;
+  runChar?: '`' | '~';
+  runLen?: number;
+  runStart?: boolean;
 };
 
 type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;

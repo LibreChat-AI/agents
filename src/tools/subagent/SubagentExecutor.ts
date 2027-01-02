@@ -180,6 +180,7 @@ import { stableStringify } from '@/tools/eagerEventExecution';
 import { convertInjectedMessages } from '@/messages/injected';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { composeAbortSignals } from '@/utils/misc';
+import { splitInlineContent } from '@/stream';
 import { HandlerRegistry } from '@/events';
 import { sleep } from '@/utils/run';
 
@@ -4887,7 +4888,11 @@ export function filterSubagentResult(messages: BaseMessage[]): string {
     const content = messages[i].content;
 
     if (typeof content === 'string') {
-      if (content) return content;
+      const visible = (splitInlineContent(content) ?? [])
+        .filter((p) => p.type === ContentTypes.TEXT)
+        .map((p) => p.content)
+        .join('');
+      if (visible !== '') return visible;
       continue;
     }
 
@@ -4956,7 +4961,11 @@ export function filterSubagentResult(messages: BaseMessage[]): string {
     flushTextDeltaParts();
 
     if (textParts.length > 0) {
-      return textParts.join('\n');
+      const visible = (splitInlineContent(textParts.join('\n')) ?? [])
+        .filter((p) => p.type === ContentTypes.TEXT)
+        .map((p) => p.content)
+        .join('');
+      if (visible !== '') return visible;
     }
   }
 

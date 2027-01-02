@@ -410,7 +410,10 @@ export function formatAnthropicMessage(message: AIMessageChunk): AIMessage {
 }
 
 export function convertMessagesToContent(
-  messages: BaseMessage[]
+  messages: BaseMessage[],
+  splitInline?: (
+    content: BaseMessage['content']
+  ) => Array<{ type: ContentTypes.TEXT | ContentTypes.THINK; content: string }> | undefined
 ): t.MessageContentComplex[] {
   const processedContent: t.MessageContentComplex[] = [];
 
@@ -436,6 +439,25 @@ export function convertMessagesToContent(
         type: ContentTypes.THINK,
         think: reasoningContent,
       });
+    }
+    const inlinePieces =
+      splitInline != null &&
+      message?._getType() === 'ai' &&
+      reasoningContent == null &&
+      !hasReasoningContent(content)
+        ? splitInline(content)
+        : undefined;
+    if (inlinePieces != null) {
+      let textIndex: number | undefined;
+      for (const piece of inlinePieces) {
+        processedContent.push(
+          piece.type === ContentTypes.THINK
+            ? { type: ContentTypes.THINK, think: piece.content }
+            : { type: ContentTypes.TEXT, text: piece.content }
+        );
+        if (piece.type === ContentTypes.TEXT) textIndex = processedContent.length - 1;
+      }
+      return textIndex;
     }
     if (typeof content === 'string') {
       if (content === '') {

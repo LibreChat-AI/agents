@@ -7,7 +7,7 @@ import type {
 import type { Logger } from 'winston';
 import type { MultiAgentGraph, StandardGraph } from '@/graphs';
 import type * as t from '@/types';
-import { dispatchesChatModelStream, SDK_STREAM_DISPATCH } from '@/stream';
+import { dispatchesChatModelStream, flushInlineText, SDK_STREAM_DISPATCH } from '@/stream';
 import { Constants, GraphEvents } from '@/common';
 
 export class HandlerRegistry {
@@ -115,6 +115,7 @@ export class ModelEndHandler implements t.EventHandler {
       console.warn(`Graph or metadata not found in ${event} event`);
       return;
     }
+    await flushInlineText(graph as StandardGraph, metadata);
 
     const usage = data?.output?.usage_metadata;
     if (usage != null && this.collectedUsage != null) {

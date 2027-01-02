@@ -87,52 +87,164 @@ type ReasoningSummaryLike = {
 
 const THINK_OPEN = '<think>';
 const THINK_CLOSE = '</think>';
+const OPEN_TAGS = ['<think>', '<thinking>'] as const;
 
-type InlinePiece = {
+export type InlinePiece = {
   type: ContentTypes.TEXT | ContentTypes.THINK;
   content: string;
+  closed?: boolean;
 };
 
+function matchTag(text: string, tags: readonly string[]): string | 'partial' | undefined {
+  const lower = text.toLowerCase();
+  return tags.find((tag) => lower.startsWith(tag)) ?? (tags.some((tag) => tag.startsWith(lower)) ? 'partial' : undefined);
+}
+
+function pushInlinePiece(pieces: InlinePiece[], type: ContentTypes.TEXT | ContentTypes.THINK, content: string, closed = false): void {
+  if (content === '') return;
+  const prev = pieces.at(-1);
+  if (prev != null && prev.type === type && prev.closed !== true) {
+    prev.content += content;
+    if (closed) prev.closed = true;
+    return;
+  }
+  pieces.push(closed ? { type, content, closed: true } : { type, content });
+}
+
+function stepCode(s: InlineTextState, ch: string): void {
+  if (ch === '`' || ch === '~') {
+    if (s.runChar === ch) { s.runLen = (s.runLen ?? 0) + 1; return; }
+    stepCode(s, '');
+    s.runChar = ch; s.runLen = 1; s.runStart = (s.col ?? 0) === 0; s.col = 1;
+    return;
+  }
+  if (s.runChar != null) {
+    const c = s.runChar, n = s.runLen ?? 0, atStart = s.runStart === true;
+    s.runChar = undefined; s.runLen = 0;
+    if (s.fence != null && atStart && c === s.fence[0] && n >= s.fence.length && (ch === '\n' || ch === '\r' || ch === ' ' || ch === '\t')) {
+      if (ch === '\n' || ch === '\r') s.fence = undefined; else s.col = -2;
+    } else if (s.fence == null && (s.ticks ?? 0) === 0 && atStart && n >= 3) {
+      s.fence = c.repeat(n);
+    } else if (s.fence == null && c === '`') {
+      const t = s.ticks ?? 0;
+      if (t === 0) s.ticks = n; else if (t === n) s.ticks = 0;
+    }
+  }
+  if (ch === '') return;
+  if (ch === '\n') {
+    if (s.col === -2) s.fence = undefined;
+    if ((s.col ?? 0) === 0 && s.fence == null) s.ticks = 0;
+    s.col = 0;
+  } else if (ch === ' ' || ch === '\t') {
+    if (s.col !== -1 && s.col !== -2) s.col = 1;
+  } else if (ch !== '\r') s.col = 1;
+}
+
 /**
- * Splits streamed text at `<think>` tags; each tag stays with its reasoning.
- * `reasoningTail` is the end of the reasoning block still open, if any, so a
- * closing tag cut by a chunk boundary is found.
+ * Splits inline `<think>` / `<thinking>` tags across chunks or a whole reply.
+ * Tags match case-insensitively and normalize to `<think>` / `</think>` in
+ * reasoning pieces. Opening tags match only outside Markdown code fences and at
+ * a block boundary (reply start, column 0 after newline, or right after a
+ * closing tag), keeping code samples and HTML explanations as text.
  */
-function splitThinkTags(content: string, reasoningTail?: string): InlinePiece[] {
+export function splitThinkTags(state: InlineTextState, content: string, final = false): InlinePiece[] {
   const pieces: InlinePiece[] = [];
-  let rest = content;
-  let tail = reasoningTail;
-  while (rest !== '') {
-    if (tail == null) {
-      const open = rest.indexOf(THINK_OPEN);
-      const end = open === -1 ? rest.length : open;
-      if (end > 0) {
-        pieces.push({ type: ContentTypes.TEXT, content: rest.slice(0, end) });
+  let text = state.held + content;
+  state.held = '';
+  if (text === '') return pieces;
+  if (!state.started && state.closeTag == null) {
+    const open = text.trimStart();
+    const matched = open === '' ? 'partial' : matchTag(open, OPEN_TAGS);
+    if (matched === 'partial' && !final) {
+      state.held = text;
+      return pieces;
+    }
+    state.started = true;
+    state.col = 0;
+    if (matched != null && matched !== 'partial') {
+      state.closeTag = matched === '<think>' ? '</think>' : '</thinking>';
+      pushInlinePiece(pieces, ContentTypes.THINK, THINK_OPEN);
+      text = open.slice(matched.length);
+    }
+  }
+  let i = 0;
+  while (i < text.length) {
+    const inThink = state.closeTag != null;
+    const kind = inThink ? ContentTypes.THINK : ContentTypes.TEXT;
+    let lt = i;
+    if (inThink) {
+      lt = text.indexOf('<', i);
+      if (lt === -1) lt = text.length;
+    } else {
+      while (lt < text.length && !(text[lt] === '<' && state.runChar == null && state.fence == null && (state.ticks ?? 0) === 0 && ((state.col ?? 0) === 0 || state.col === -1))) {
+        stepCode(state, text[lt++]);
       }
-      rest = rest.slice(end);
-      tail = '';
+    }
+    pushInlinePiece(pieces, kind, text.slice(i, lt));
+    if (lt >= text.length) break;
+    const rest = text.slice(lt);
+    const matched = matchTag(rest, state.closeTag != null ? [state.closeTag] : OPEN_TAGS);
+    if (matched === 'partial') {
+      if (final) pushInlinePiece(pieces, kind, rest);
+      else state.held = rest;
+      break;
+    }
+    if (matched == null) {
+      if (!inThink) stepCode(state, '<');
+      pushInlinePiece(pieces, kind, '<');
+      i = lt + 1;
       continue;
     }
-    const close = (tail + rest).indexOf(THINK_CLOSE);
-    const end =
-      close === -1 ? rest.length : close + THINK_CLOSE.length - tail.length;
-    pieces.push({ type: ContentTypes.THINK, content: rest.slice(0, end) });
-    rest = rest.slice(end);
-    tail = undefined;
+    if (inThink) {
+      pushInlinePiece(pieces, ContentTypes.THINK, THINK_CLOSE, true);
+      Object.assign(state, { closeTag: undefined, col: -1, fence: undefined, ticks: 0, runChar: undefined, runLen: 0 });
+    } else {
+      state.closeTag = matched === '<think>' ? '</think>' : '</thinking>';
+      state.col = 1;
+      pushInlinePiece(pieces, ContentTypes.THINK, THINK_OPEN);
+    }
+    i = lt + matched.length;
   }
   return pieces;
 }
 
-/** Inline `<think>` state for this model attempt; an earlier attempt's is dropped. */
+export function splitInlineContent(content: unknown): InlinePiece[] | undefined {
+  const text = plainInlineText(content, true);
+  if (text == null) return undefined;
+  const pieces = splitThinkTags({ started: false, held: '' }, text, true);
+  return typeof content === 'string' || pieces.some((p) => p.type === ContentTypes.THINK) ? pieces : undefined;
+}
+
+export function plainInlineText(content: unknown, allowToolUse = false): string | undefined {
+  if (typeof content === 'string') return content !== '' ? content : undefined;
+  if (!Array.isArray(content) || content.length === 0) return undefined;
+  let out = '';
+  for (const part of content as Array<{ type?: unknown; text?: unknown; citations?: unknown; edits?: unknown; phase?: unknown; annotations?: unknown; tool_call_ids?: unknown } | null>) {
+    if (part == null) return undefined;
+    if (allowToolUse && part.type === 'tool_use') continue;
+    if ((part.type !== ContentTypes.TEXT && part.type !== 'text_delta') || typeof part.text !== 'string') return undefined;
+    if (part.citations != null || part.edits != null || part.phase != null || part.annotations != null || part.tool_call_ids != null) return undefined;
+    out += part.text;
+  }
+  return out !== '' ? out : undefined;
+}
+
+/** Inline `<think>` / `<thinking>` state for this model attempt; an earlier attempt's is dropped. */
 function getInlineText(
   agentContext: AgentContext,
-  attempt: number | undefined
+  attempt: number | undefined,
+  baseKey?: string
 ): InlineTextState {
   const current = agentContext.inlineText;
-  if (current != null && current.attempt === attempt) {
+  if (
+    current != null &&
+    current.attempt === attempt &&
+    (baseKey == null || current.baseKey == null || current.baseKey === baseKey)
+  ) {
+    if (baseKey != null && current.baseKey == null) current.baseKey = baseKey;
     return current;
   }
-  const inlineText = { attempt, started: false, held: '' };
+  const inlineText: InlineTextState = { attempt, baseKey, started: false, held: '' };
   agentContext.inlineText = inlineText;
   agentContext.lastToken = undefined;
   if (
@@ -144,47 +256,31 @@ function getInlineText(
   return inlineText;
 }
 
-/**
- * Pieces of a text chunk ready to dispatch. A reply opening with whitespace or
- * part of `<think>` is held until a later chunk settles it, so none are
- * returned; if the reply ends there, the graph dispatches the final message's
- * text instead.
- */
 function takeInlinePieces(
-  agentContext: AgentContext,
   inlineText: InlineTextState,
-  content: string
+  content: string,
+  metadata?: Record<string, unknown>
 ): InlinePiece[] {
-  if (agentContext.currentTokenType === ContentTypes.THINK) {
-    return splitThinkTags(content, agentContext.lastToken ?? '');
-  }
-  if (inlineText.started) {
-    return splitThinkTags(content);
-  }
-  const text = inlineText.held + content;
-  const opening = text.trimStart();
-  if (opening !== THINK_OPEN && THINK_OPEN.startsWith(opening)) {
-    inlineText.held = text;
-    return [];
-  }
-  inlineText.started = true;
-  inlineText.held = '';
-  return splitThinkTags(opening.startsWith(THINK_OPEN) ? opening : text);
+  const pieces = splitThinkTags(inlineText, content);
+  inlineText.metadata = inlineText.held !== '' ? metadata : undefined;
+  return pieces;
 }
 
 function setInlineTokenType(
   agentContext: AgentContext,
-  { type, content }: InlinePiece
+  piece: InlinePiece
 ): void {
-  if (type === ContentTypes.THINK) {
+  const inlineText = agentContext.inlineText;
+  if (inlineText?.closed === true) {
+    agentContext.reasoningTransitionCount++;
+    inlineText.closed = false;
+  }
+  if (piece.type === ContentTypes.THINK) {
     agentContext.currentTokenType = ContentTypes.THINK;
     agentContext.tokenTypeSwitch = 'content';
-    agentContext.lastToken = `${agentContext.lastToken ?? ''}${content}`.slice(
-      -THINK_CLOSE.length
-    );
+    if (inlineText != null) inlineText.closed = piece.closed === true;
     return;
   }
-  agentContext.lastToken = undefined;
   if (agentContext.currentTokenType !== ContentTypes.TEXT) {
     agentContext.currentTokenType = ContentTypes.TEXT;
     agentContext.tokenTypeSwitch = 'content';
@@ -229,6 +325,46 @@ async function dispatchInlinePiece({
     { content: [{ type: ContentTypes.TEXT, text: piece.content }] },
     metadata
   );
+}
+
+export async function dispatchInlinePieces(
+  graph: StandardGraph,
+  agentContext: AgentContext,
+  pieces: InlinePiece[],
+  metadata?: Record<string, unknown>
+): Promise<void> {
+  agentContext.inlineText ??= { started: false, held: '' };
+  for (const piece of pieces) {
+    setInlineTokenType(agentContext, piece);
+    await dispatchInlinePiece({ graph, piece, metadata });
+  }
+}
+
+export async function flushInlineText(
+  graph: StandardGraph,
+  metadata?: Record<string, unknown>,
+  discard = false
+): Promise<void> {
+  let contexts: Iterable<AgentContext> = [];
+  if (metadata != null) {
+    if (typeof metadata.langgraph_node !== 'string') return;
+    try { contexts = [graph.getAgentContext(metadata)]; } catch { return; }
+  } else if ((graph.agentContexts as Map<string, AgentContext> | undefined) != null) {
+    contexts = graph.agentContexts.values();
+  }
+  for (const agentContext of contexts) {
+    if (discard) { agentContext.inlineText = undefined; continue; }
+    const inlineText = agentContext.inlineText;
+    if (inlineText == null || inlineText.held === '') continue;
+    const target = metadata ?? inlineText.metadata;
+    inlineText.metadata = undefined;
+    const pieces = splitThinkTags(inlineText, '', true);
+    if (target == null) continue;
+    if (inlineText.started && inlineText.baseKey == null) {
+      try { inlineText.baseKey = graph.getStepBaseKey(target); } catch { /* partial metadata */ }
+    }
+    await dispatchInlinePieces(graph, agentContext, pieces, target);
+  }
 }
 
 function getNonEmptyValue(possibleValues: string[]): string | undefined {
@@ -1904,7 +2040,7 @@ export function dispatchesChatModelStream(handler?: t.EventHandler): boolean {
  * must stay on the step opened by the first chunk. */
 function splitMixedChunk(
   chunk: Partial<AIMessageChunk>,
-  { provider, reasoningKey, inlineText, lastToken }: AgentContext,
+  { provider, reasoningKey, inlineText }: AgentContext,
   graph: StandardGraph,
   metadata?: Record<string, unknown>
 ): Partial<AIMessageChunk>[] | undefined {
@@ -1921,9 +2057,8 @@ function splitMixedChunk(
     typeof reasoning === 'string' && reasoning !== '' && reasoning !== content;
   if (!structured && !distinct) return;
   if (
-    lastToken != null &&
-    !lastToken.endsWith(THINK_CLOSE) &&
-    inlineText?.attempt === metadata?.[STREAM_LIMIT_ATTEMPT_KEY]
+    inlineText?.closeTag != null &&
+    inlineText.attempt === metadata?.[STREAM_LIMIT_ATTEMPT_KEY]
   ) {
     return;
   }
@@ -2190,33 +2325,33 @@ export class ChatModelStreamHandler implements t.EventHandler {
   ): Promise<void> {
     const { graph, event, metadata, agentContext, observedAt } = context;
     const { runScopeInvalidated, throwIfRunBreakerTripped } = context;
+    let baseKey: string | undefined;
+    if (metadata != null) {
+      try { baseKey = graph.getStepBaseKey(metadata); } catch { /* partial metadata */ }
+    }
     const inlineText = getInlineText(
       agentContext,
-      metadata?.[STREAM_LIMIT_ATTEMPT_KEY] as number | undefined
+      metadata?.[STREAM_LIMIT_ATTEMPT_KEY] as number | undefined,
+      baseKey
     );
+    const hasToolCallChunks =
+      (chunk.tool_call_chunks && chunk.tool_call_chunks.length > 0) ?? false;
+    const isToolArgs =
+      chunk.tool_call_chunks?.some((tc) => tc.args === chunk.content) === true;
+    const inlineSource =
+      !isToolArgs && content === chunk.content ? plainInlineText(content) : undefined;
+    if (
+      inlineText.held !== '' &&
+      inlineSource == null &&
+      (hasToolCallChunks || (chunk.tool_calls?.length ?? 0) > 0 || (content != null && content.length > 0))
+    ) {
+      await flushInlineText(graph, metadata);
+      if (runScopeInvalidated()) return;
+      throwIfRunBreakerTripped();
+    }
     this.handleReasoning(chunk, agentContext);
     let stepKey = graph.getStepKey(metadata);
     let hasToolCalls = false;
-    const hasToolCallChunks =
-      (chunk.tool_call_chunks && chunk.tool_call_chunks.length > 0) ?? false;
-    const heldText = inlineText.held;
-    if (
-      heldText !== '' &&
-      (chunk.content == null || chunk.content.length === 0) &&
-      (hasToolCallChunks || (chunk.tool_calls?.length ?? 0) > 0)
-    ) {
-      inlineText.started = true;
-      inlineText.held = '';
-      await dispatchInlinePiece({
-        graph,
-        piece: { type: ContentTypes.TEXT, content: heldText },
-        metadata,
-      });
-      if (runScopeInvalidated()) {
-        return;
-      }
-      throwIfRunBreakerTripped();
-    }
     const hasGoogleServerSideToolContent =
       isGoogleLike(agentContext.provider) &&
       Array.isArray(content) &&
@@ -2398,16 +2533,13 @@ export class ChatModelStreamHandler implements t.EventHandler {
       }
     }
 
-    const isToolArgs =
-      chunk.tool_call_chunks?.some((tc) => tc.args === chunk.content) === true;
     if (
-      typeof content === 'string' &&
-      content === chunk.content &&
-      !isToolArgs &&
+      inlineSource != null &&
+      inlineText.nativeReasoning !== true &&
       (agentContext.currentTokenType === ContentTypes.TEXT ||
         agentContext.tokenTypeSwitch === 'content')
     ) {
-      const pieces = takeInlinePieces(agentContext, inlineText, content);
+      const pieces = takeInlinePieces(inlineText, inlineSource, metadata);
       const last = pieces.pop();
       if (last == null) {
         return;
@@ -2420,9 +2552,18 @@ export class ChatModelStreamHandler implements t.EventHandler {
         }
         throwIfRunBreakerTripped();
       }
-      setInlineTokenType(agentContext, last);
-      content = last.content;
-      stepKey = graph.getStepKey(metadata);
+      const keepArray =
+        Array.isArray(content) &&
+        pieces.length === 0 &&
+        last.type === ContentTypes.TEXT &&
+        last.content === inlineSource &&
+        inlineText.held === '' &&
+        agentContext.currentTokenType === ContentTypes.TEXT;
+      if (!keepArray) {
+        setInlineTokenType(agentContext, last);
+        content = last.content;
+        stepKey = graph.getStepKey(metadata);
+      }
     }
 
     const message_id = getMessageId(stepKey, graph) ?? '';
@@ -2627,6 +2768,9 @@ hasToolCallChunks: ${hasToolCallChunks}
     ) {
       agentContext.currentTokenType = ContentTypes.THINK;
       agentContext.tokenTypeSwitch = 'reasoning';
+      if (agentContext.inlineText != null && agentContext.inlineText.closeTag == null) {
+        agentContext.inlineText.nativeReasoning = true;
+      }
       return;
     } else if (
       agentContext.tokenTypeSwitch === 'reasoning' &&
@@ -2638,10 +2782,11 @@ hasToolCallChunks: ${hasToolCallChunks}
       agentContext.currentTokenType = ContentTypes.TEXT;
       agentContext.tokenTypeSwitch = 'content';
       agentContext.reasoningTransitionCount++;
-    } else if (agentContext.lastToken?.endsWith(THINK_CLOSE) === true) {
+    } else if (agentContext.inlineText?.closed === true) {
       agentContext.currentTokenType = ContentTypes.TEXT;
       agentContext.tokenTypeSwitch = 'content';
-      agentContext.lastToken = undefined;
+      agentContext.reasoningTransitionCount++;
+      agentContext.inlineText.closed = false;
     }
   }
 }

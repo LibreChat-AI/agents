@@ -58,6 +58,7 @@ import {
   assertPreparedProviderRequestFor,
   prepareProviderRequest,
 } from '@/llm/prepareProviderRequest';
+import { ChatModelStreamHandler, dispatchesChatModelStream, flushInlineText } from '@/stream';
 import {
   assertNotTruncatedToolCall,
   assertSchemaEnforced,
@@ -71,7 +72,6 @@ import {
   removeDroppedThinking,
 } from '@/llm/droppedThinking';
 import { getContextOverflowInfo, isProviderCancellation } from '@/utils/errors';
-import { ChatModelStreamHandler, dispatchesChatModelStream } from '@/stream';
 import { Constants, ContentTypes, GraphEvents, Providers } from '@/common';
 import { emitAgentLog, safeDispatchCustomEvent } from '@/utils/events';
 import { withProviderTextBoundary } from '@/llm/providerTextBoundary';
@@ -1597,6 +1597,12 @@ async function attemptInvokeBody(
           preemptAction = 'restart';
           restartRoute = 'exhausted';
         }
+        if (context != null && (registeredStreamHandler == null || batchAttempt != null)) {
+          const flushMeta = config.metadata as Record<string, unknown> | undefined;
+          const attempt = preemptAction === 'restart' ? undefined : batchAttempt?.();
+          if (attempt != null) await dispatchBatchEvent(attempt, () => flushInlineText(context, flushMeta));
+          else await flushInlineText(context, flushMeta, preemptAction === 'restart');
+        }
       }
     } catch (error) {
       /**
@@ -1614,7 +1620,20 @@ async function attemptInvokeBody(
         (!(error instanceof ProviderTextProtectionError) ||
           isProviderTextRestartCancellation(error)) &&
         config.signal?.aborted !== true;
-      if (!ownAbort) {
+      const flushMeta = config.metadata as Record<string, unknown> | undefined;
+      if (ownAbort) {
+        if (context != null) await flushInlineText(context, flushMeta, true);
+      } else {
+        if (
+          context != null &&
+          (registeredStreamHandler == null || batchAttempt != null) &&
+          context.providerTextProtection == null &&
+          !(error instanceof StreamLimitExceededError) &&
+          !(error instanceof PreparedSubagentError) &&
+          !(error instanceof ProviderTextProtectionError)
+        ) {
+          await flushInlineText(context, flushMeta);
+        }
         throw error;
       }
     } finally {

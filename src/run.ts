@@ -132,6 +132,7 @@ import { resolveMaxSeals } from '@/llm/preempt';
 import { isBuiltRuntime } from '@/lazyRequire';
 import { initializeModel } from '@/llm/init';
 import { HandlerRegistry } from '@/events';
+import { flushInlineText } from '@/stream';
 
 /** Source-mode runs have no dist siblings for the lazy-loading seam, so every
  *  lazily loadable module is imported through the active loader before the
@@ -1822,6 +1823,7 @@ export class Run<_T extends t.BaseGraphState> {
           }
 
           if (eventName === GraphEvents.CHAT_MODEL_END && this.Graph != null) {
+            await flushInlineText(this.Graph, metadata);
             await this.Graph.settleSearchCitations(metadata);
             await this.Graph.closeOpenMessageStep(metadata, modelEndAt);
           }
@@ -2072,6 +2074,9 @@ export class Run<_T extends t.BaseGraphState> {
        */
       if (!this.isAwaitingResume(streamThrew)) {
         try {
+          if ((streamAborted || !streamThrew) && this.providerTextProtection == null) {
+            await flushInlineText(this.Graph);
+          }
           await this.Graph.closeUnfinishedRunSteps(
             this.resolveSweepStatus(streamThrew, streamAborted),
             terminalAt
