@@ -513,9 +513,9 @@ function stopOnBreak<T>(
  */
 function watchSaves(
   saver: BaseCheckpointSaver,
-  onFailure: (error: unknown) => void
+  onFailure: (error: unknown) => void,
+  nextPauseOrder: () => number
 ): BaseCheckpointSaver {
-  let pauseOrder = 0;
   return new Proxy(saver, {
     get(target, key): unknown {
       const value: unknown = Reflect.get(target, key, target);
@@ -533,7 +533,7 @@ function watchSaves(
               if (channel !== INTERRUPT || !Array.isArray(entries)) continue;
               for (const entry of entries as { value: unknown }[]) {
                 const state = getRunStepResumeState(entry.value);
-                if (state != null) state.pauseOrder = ++pauseOrder;
+                if (state != null) state.pauseOrder = nextPauseOrder();
               }
             }
           }
@@ -639,6 +639,7 @@ export class Run<_T extends t.BaseGraphState> {
    * caller options, dropping the fallback checkpointer from that metadata.
    */
   private hasCheckpointer: boolean = false;
+  private pauseOrder = 0;
   /** The first save that failed in the current stream. */
   private failedSave?: { error: unknown };
   private _streamResult: t.MessageContentComplex[] | undefined;
@@ -782,9 +783,13 @@ export class Run<_T extends t.BaseGraphState> {
       compiled.checkpointer != null &&
       typeof compiled.checkpointer === 'object'
     ) {
-      compiled.checkpointer = watchSaves(compiled.checkpointer, (error) => {
-        this.failedSave ??= { error };
-      });
+      compiled.checkpointer = watchSaves(
+        compiled.checkpointer,
+        (error) => {
+          this.failedSave ??= { error };
+        },
+        () => ++this.pauseOrder
+      );
     }
 
     if (config.initialSessions && this.Graph) {
@@ -2560,6 +2565,8 @@ export class Run<_T extends t.BaseGraphState> {
     let latest: t.RunStepResumeState | undefined;
     for (const entry of persistedInterrupt.pending) {
       const state = getRunStepResumeState(entry.value);
+      // A retry can leave one pause in place while its siblings pause again.
+      this.pauseOrder = Math.max(this.pauseOrder, state?.pauseOrder ?? 0);
       if (state && (!latest || state.revision >= latest.revision))
         latest = state;
     }

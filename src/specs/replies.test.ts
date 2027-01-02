@@ -28,6 +28,17 @@ type Options = {
   decisions?: t.ToolApprovalDecisionMap;
 };
 
+class RetrySaver extends MemorySaver {
+  paused = Promise.withResolvers<void>();
+
+  override async putWrites(...args: Parameters<MemorySaver['putWrites']>) {
+    await super.putWrites(...args);
+    if (args[1].some(([channel]) => channel === '__interrupt__')) {
+      this.paused.resolve();
+    }
+  }
+}
+
 function chunk(id: string, index: number) {
   const call = (name: string, args: object) => ({
     name,
@@ -42,6 +53,7 @@ function chunk(id: string, index: number) {
       description: 'Ask',
     });
   if (id === 'handoff') return call(Constants.LC_TRANSFER_TO_ + 'worker', {});
+  if (id === 'notify') return call(id, { value: id });
   if (id === 'bad') return call('ask', {});
   return call(id.startsWith('write') ? 'write' : 'ask', { value: id });
 }
@@ -134,10 +146,10 @@ async function play(
       instructions: agentId,
       createModel: () => new Model({ responses: ['unused'] }),
       graphTools: event ? [ask] : [ask, write],
-      ...(event && {
+      ...((event || (saver instanceof RetrySaver && agentId === 'owner')) && {
         toolDefinitions: [
           {
-            name: 'write',
+            name: event ? 'write' : 'notify',
             description: 'Write',
             parameters: {
               type: 'object',
@@ -148,12 +160,21 @@ async function play(
       }),
     };
   };
+  let failed = false;
   const build = () => {
     const hooks = new HookRegistry();
     hooks.register('PreToolUse', {
       hooks: [
-        ({ toolName }) =>
-          decisions && toolName === 'write' ? { decision: 'ask' } : {},
+        async ({ toolName, executingAgentId }) => {
+          if (
+            saver instanceof RetrySaver &&
+            pauses.length === 0 &&
+            executingAgentId === 'sibling'
+          ) {
+            await saver.paused.promise;
+          }
+          return decisions && toolName === 'write' ? { decision: 'ask' } : {};
+        },
       ],
     });
     const agents = Object.keys(plan).map(agent);
@@ -192,6 +213,11 @@ async function play(
         [GraphEvents.ON_TOOL_EXECUTE]: {
           async handle(_event, data) {
             const batch = data as t.ToolExecuteBatchRequest;
+            if (saver instanceof RetrySaver && !failed) {
+              await saver.paused.promise;
+              failed = true;
+              return batch.reject(new Error('Dispatch failed'));
+            }
             batch.resolve(
               batch.toolCalls.map(({ id, args }) => {
                 const content = String(args.value);
@@ -232,6 +258,13 @@ async function play(
       reply = Object.fromEntries(ids.map((id) => [id, decisions[id]]));
     } else throw new Error('Unexpected pause');
     run = await build();
+    if (saver instanceof RetrySaver && i === 0) {
+      saver.paused = Promise.withResolvers<void>();
+      await expect(run.resume(reply, config)).rejects.toThrow(
+        'Dispatch failed'
+      );
+      run = await build();
+    }
     if (retry && previous) {
       await run.resume(previous, config);
       expect(run.getInterrupt()?.interruptId).toBe(interruptId);
@@ -489,4 +522,25 @@ it('resumes a legacy question inside an approved tool beside another approval', 
   );
   expect(results.writeThenAsk).toBe('for-writeThenAsk');
   expect(writes).toEqual(['writeThenAsk']);
+});
+
+it('keeps a retried answer with the question shown before dispatch failed', async () => {
+  const { pauses, results } = await play(
+    { owner: [['first', 'notify']], sibling: [['other']] },
+    { saver: new RetrySaver() }
+  );
+  expect(pauses).toEqual(['first', 'other']);
+  expect(results.other).toBe('for-other');
+});
+
+it('keeps a retried approval separate from a waiting sibling', async () => {
+  const { pauses, writes } = await play(
+    { sibling: [['write2']], owner: [['write1', 'notify']] },
+    {
+      saver: new RetrySaver(),
+      decisions: { write1: { type: 'approve' }, write2: { type: 'reject' } },
+    }
+  );
+  expect(pauses).toEqual(['write1', 'write2']);
+  expect(writes).toEqual(['write1', 'notify']);
 });
