@@ -8,11 +8,14 @@ import { _convertMessagesToAnthropicPayload } from '@/llm/anthropic/utils/messag
 import { convertBaseMessagesToContent } from '@/llm/google/utils/common';
 import { _convertMessagesToOpenAIParams } from '@/llm/openai/utils';
 import { convertToConverseMessages } from '@/llm/bedrock/utils';
+import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { dropExpiredArtifacts } from '@/messages';
 import { GraphEvents, Providers } from '@/common';
 import { HookRegistry } from '@/hooks';
 import * as init from '@/llm/init';
 import { Run } from '@/run';
+
+pinFirstPartyOpenAIEnv();
 
 const LIMITS: t.KeepArtifactsConfig = {
   images: 4,

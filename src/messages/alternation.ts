@@ -1,7 +1,8 @@
 // src/messages/alternation.ts
-import { HumanMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import type { BaseMessage, MessageContent } from '@langchain/core/messages';
 import type { ProviderMessageProvenancePart } from './provenance';
+import type { StrictAlternationTarget } from '@/llm/endpointUrls';
 import type { ProviderToolCallIndex } from './toolResultTypes';
 import type { ProviderName } from '@/types';
 import {
@@ -17,8 +18,12 @@ import {
   inspectProviderSourceMessageIds,
   setInvalidProviderMessageProvenance,
   setProviderMessageProvenance,
+  stampSyntheticProviderMessage,
 } from './provenance';
 import { isSyntheticMetaMessage, markVolatileCacheBlock } from './cache';
+import { usesReasoningContentReplay } from '@/llm/endpointUrls';
+import { requiresStrictAlternation } from '@/llm/providers';
+import { getProviderFamily } from '@/llm/providerRegistry';
 import { Providers } from '@/common';
 
 /**
@@ -87,6 +92,83 @@ export interface CoalesceAdjacentUserTurnsOptions {
    * real user blocks without merging trailing volatile meta/hook/dynamic text.
    */
   separateBlocks?: boolean;
+  /**
+   * Insert a synthetic assistant turn whenever a `tool` message is immediately
+   * followed by a `human` message. Required by strict `tool`-role providers
+   * (Mistral, Scaleway, Azure AI Foundry, OpenRouter, custom proxies) that
+   * reject `role: 'user'` after `role: 'tool'`. Defaults to `false`.
+   */
+  bridgeToolToUser?: boolean;
+}
+
+const TOOL_TO_USER_BRIDGE_TEXT = 'Tool result received.';
+
+function createToolToUserBridgeMessage(): AIMessage {
+  return stampSyntheticProviderMessage(
+    new AIMessage({
+      content: TOOL_TO_USER_BRIDGE_TEXT,
+      additional_kwargs: { isMeta: true },
+    })
+  );
+}
+
+/**
+ * Whether a strict-alternation request should insert a synthetic assistant
+ * turn between a `tool` message and an immediately following `human` message.
+ *
+ * Excluded:
+ * - Anthropic, Bedrock Converse, and Google/Vertex AI: tool results are sent
+ *   as `user`/`function` turns rather than a distinct `tool` wire role.
+ * - DeepSeek and Moonshot: their thinking-mode APIs require `reasoning_content`
+ *   on assistant turns during tool loops and accept `user` after `tool`.
+ * - OpenRouter and custom OpenAI-compatible endpoints that replay
+ *   `reasoning_content` (`includeReasoningContent: true`), keeping DeepSeek
+ *   and Kimi deployments behind routers or proxies untouched.
+ */
+function shouldBridgeToolToUser(
+  provider: ProviderName,
+  target?: StrictAlternationTarget
+): boolean {
+  const family = getProviderFamily(provider);
+  if (
+    provider === Providers.MISTRAL ||
+    provider === Providers.MISTRALAI ||
+    family === 'mistral'
+  ) {
+    return true;
+  }
+  if (
+    provider === Providers.ANTHROPIC ||
+    family === 'anthropic' ||
+    provider === Providers.BEDROCK ||
+    family === 'bedrock' ||
+    provider === Providers.GOOGLE ||
+    provider === Providers.VERTEXAI ||
+    family === 'google' ||
+    provider === Providers.DEEPSEEK ||
+    provider === Providers.MOONSHOT
+  ) {
+    return false;
+  }
+  return !usesReasoningContentReplay(target);
+}
+
+/**
+ * Resolves strict-alternation coalescing options for one provider request, or
+ * `undefined` when the endpoint accepts adjacent user turns as-is.
+ */
+export function resolveAlternationOptions(
+  provider: ProviderName,
+  target?: StrictAlternationTarget,
+  useLegacyContent?: boolean
+): CoalesceAdjacentUserTurnsOptions | undefined {
+  if (!requiresStrictAlternation(provider, target)) {
+    return undefined;
+  }
+  return {
+    separateBlocks: shouldPreserveCoalescedBlocks(provider, useLegacyContent),
+    bridgeToolToUser: shouldBridgeToolToUser(provider, target),
+  };
 }
 
 /**
@@ -254,13 +336,24 @@ export function coalesceAdjacentUserTurns(
     ) {
       endIndex++;
     }
+    const needsBridge =
+      options?.bridgeToolToUser === true &&
+      index > 0 &&
+      messages[index - 1].getType() === 'tool';
     if (endIndex === index + 1) {
+      if (needsBridge) {
+        result ??= messages.slice(0, index);
+        result.push(createToolToUserBridgeMessage());
+      }
       result?.push(first);
       pairedToolCalls = new Map();
       index = endIndex;
       continue;
     }
     result ??= messages.slice(0, index);
+    if (needsBridge) {
+      result.push(createToolToUserBridgeMessage());
+    }
     const run = messages.slice(index, endIndex);
     const last = run[run.length - 1];
     let lastNonMeta: BaseMessage | undefined;

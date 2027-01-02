@@ -435,6 +435,7 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
       'human:[Q1*|Current timestamp: Monday]',
       'ai',
       'tool:Tool response is included in the next message as a Human message',
+      'ai:Tool result received.',
       'human:[Chart 1|*]',
     ]);
   });
@@ -625,10 +626,11 @@ describe('OpenRouter prompt-cache layout for OpenAI models', () => {
     const body = result.slice(1);
 
     expect(body[0].text).toContain('Compacted history');
-    expect(body.slice(1, -1).map((message) => message.text)).toEqual(
+    expect(body.slice(1, -2).map((message) => message.text)).toEqual(
       history.map((message) => message.text)
     );
-    expect(markedBlocks(body.at(-2)!)).toHaveLength(1);
+    expect(markedBlocks(body.at(-3)!)).toHaveLength(1);
+    expect(body.at(-2)!.getType()).toBe('ai');
     expect(body.at(-1)!.text).toBe('Current timestamp: Monday');
     expect(markedMessages(result).map((message) => message.text)).toEqual([
       'Stable instructions',

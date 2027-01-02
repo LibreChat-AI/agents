@@ -33,20 +33,32 @@ import {
   isOfficialOpenAIBaseURL,
 } from '@/llm/endpointUrls';
 import { prepareProviderRequest } from '@/llm/prepareProviderRequest';
+import { getProviderMessageProvenance } from '@/messages/provenance';
 import { _convertMessagesToOpenAIParams } from '@/llm/openai/utils';
 import { coalesceAdjacentUserTurns } from '@/messages/alternation';
 import { convertToConverseMessages } from '@/llm/bedrock/utils';
 import { requiresStrictAlternation } from '@/llm/providers';
+import { AzureChatOpenAI, ChatOpenAI } from '@/llm/openai';
 import { formatAgentMessages } from '@/messages/format';
 import { OMITTED_IMAGE_TEXT } from '@/messages/vision';
 import { AgentContext } from '@/agents/AgentContext';
 import { ContentTypes, Providers } from '@/common';
 import { CustomAnthropic } from '@/llm/anthropic';
-import { AzureChatOpenAI } from '@/llm/openai';
+import { ChatOpenRouter } from '@/llm/openrouter';
 import { StandardGraph } from '@/graphs/Graph';
 import { FakeChatModel } from '@/llm/fake';
 import { attemptInvoke } from './invoke';
 import * as init from '@/llm/init';
+
+const loadMistralModule = (): typeof import('@langchain/mistralai') => {
+  const nodeModule = process.getBuiltinModule(
+    'node:module'
+  ) as typeof import('node:module');
+  return nodeModule.createRequire(__filename)(
+    '@langchain/mistralai'
+  ) as typeof import('@langchain/mistralai');
+};
+const { convertMessagesToMistralMessages } = loadMistralModule();
 
 class CapturingChatModel extends FakeChatModel {
   readonly invocations: BaseMessage[][] = [];
@@ -500,6 +512,7 @@ describe('attemptInvoke alternation funnel', () => {
       'human',
       'ai',
       'tool',
+      'ai',
       'human',
     ]);
     expect(sentNamed[2]).toBeInstanceOf(ToolMessage);
@@ -1424,5 +1437,350 @@ describe('attemptInvoke alternation funnel', () => {
     expect(markedBlocks[1]).not.toHaveProperty('cache_control');
     expect(markedBlocks[2]).not.toHaveProperty('cache_control');
     expect(markedBlocks[3]).not.toHaveProperty('cache_control');
+  });
+
+  it('bridges tool pictures for Mistral, custom OpenAI, Azure AI Foundry, and OpenRouter while preserving tolerant providers', async () => {
+    const imgA = 'data:image/png;base64,AAAA';
+    const imgB = 'data:image/png;base64,BBBB';
+    const drawTools: t.LCTool[] = ['draw_0', 'draw_1'].map((name) => ({
+      name,
+      description: 'Draw a picture',
+      parameters: { type: 'object', properties: {} },
+    }));
+    const buildHistory = (
+      urls: string[],
+      opts?: { keep?: boolean; followUp?: string }
+    ): BaseMessage[] => [
+      new HumanMessage('Show the pictures'),
+      new AIMessage({
+        content: '',
+        tool_calls: urls.map((_, i) => ({
+          id: `call_${i}`,
+          name: `draw_${i}`,
+          args: {},
+          type: 'tool_call' as const,
+        })),
+      }),
+      ...urls.map(
+        (url, i) =>
+          new ToolMessage({
+            id: `tool_${i}`,
+            content: `Image ${i}`,
+            name: `draw_${i}`,
+            tool_call_id: `call_${i}`,
+            artifact: {
+              content: [{ type: 'image_url', image_url: { url } }],
+              ...(opts?.keep === true ? { keep: {} } : {}),
+            },
+          })
+      ),
+      ...(opts?.followUp != null ? [new HumanMessage(opts.followUp)] : []),
+    ];
+    const runPictureGraph = async (
+      provider: Providers,
+      messages: BaseMessage[],
+      clientOptions?: Record<string, unknown>,
+      modelOptions?: ConstructorParameters<typeof CapturingChatModel>[0],
+      extra?: {
+        keepArtifacts?: t.KeepArtifactsConfig;
+        vision?: boolean;
+        subagentScope?: boolean;
+      }
+    ): Promise<BaseMessage[]> => {
+      const model = new CapturingChatModel(modelOptions);
+      const spy = jest.spyOn(init, 'initializeModel').mockReturnValueOnce(model);
+      try {
+        const graph = new StandardGraph({
+          runId: `tool-pic-${provider}`,
+          subagentScope: extra?.subagentScope,
+          agents: [
+            {
+              agentId: 'default',
+              provider,
+              clientOptions: clientOptions as t.ClientOptions | undefined,
+              keepArtifacts: extra?.keepArtifacts,
+              vision: extra?.vision,
+              toolDefinitions: drawTools,
+            },
+          ],
+        });
+        await graph.createWorkflow().invoke(
+          { messages },
+          { configurable: { thread_id: `tool-pic-${provider}` } }
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      return model.invocations[0];
+    };
+
+    const strictCases = [
+      [Providers.MISTRAL, undefined, undefined],
+      [Providers.MISTRALAI, undefined, undefined],
+      [Providers.OPENAI, { configuration: { baseURL: 'https://api.scaleway.ai/v1' } }, { baseURL: 'https://api.scaleway.ai/v1' }],
+      [Providers.AZURE, { azureOpenAIBasePath: 'https://foundry.services.ai.azure.com/models' }, { azureOpenAIBasePath: 'https://foundry.services.ai.azure.com/models' }],
+      [Providers.OPENROUTER, { model: 'mistralai/mistral-large' }, undefined],
+    ] as const;
+    for (const [provider, clientOptions, modelOptions] of strictCases) {
+      const sent = await runPictureGraph(provider, buildHistory([imgA, imgB]), clientOptions, modelOptions);
+      expect(sent.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'tool', 'ai', 'human']);
+      expect(isSyntheticMetaMessage(sent[4])).toBe(true);
+      expect(getProviderMessageProvenance(sent[4])?.parts).toEqual([{ attribution: 'synthetic' }]);
+      if (provider === Providers.MISTRAL || provider === Providers.MISTRALAI) {
+        const mistralWire = convertMessagesToMistralMessages(sent);
+        expect(mistralWire.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'assistant', 'user']);
+        expect(mistralWire[1]).toMatchObject({ role: 'assistant', toolCalls: expect.any(Array) });
+        expect(mistralWire[2]).toMatchObject({ role: 'tool', toolCallId: expect.any(String) });
+        expect(mistralWire[4]).toEqual({ role: 'assistant', content: 'Tool result received.' });
+        expect(mistralWire[5]).toEqual({
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Image 0' },
+            { type: 'image_url', imageUrl: { url: imgA } },
+            { type: 'text', text: 'Image 1' },
+            { type: 'image_url', imageUrl: { url: imgB } },
+          ],
+        });
+      } else {
+        expect(_convertMessagesToOpenAIParams(sent).map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'assistant', 'user']);
+        expect(JSON.stringify(sent[5].content)).toContain(imgA);
+        expect(JSON.stringify(sent[5].content)).toContain(imgB);
+      }
+    }
+
+    const subagentSent = await runPictureGraph(Providers.MISTRAL, buildHistory([imgA]), undefined, undefined, { subagentScope: true });
+    expect(subagentSent.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'ai', 'human']);
+    expect(JSON.stringify(subagentSent[4].content)).toContain(imgA);
+
+    const visionOffSent = await runPictureGraph(Providers.MISTRAL, buildHistory([imgA]), undefined, undefined, { vision: false });
+    expect(visionOffSent.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'ai', 'human']);
+    const visionOffMistralWire = convertMessagesToMistralMessages(visionOffSent);
+    expect(visionOffMistralWire.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
+    expect(visionOffMistralWire[4]).toEqual({
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Image 0' },
+        { type: 'text', text: OMITTED_IMAGE_TEXT },
+      ],
+    });
+
+    const steerHistory: BaseMessage[] = [
+      new HumanMessage('Inspect the file'),
+      new AIMessage({
+        content: '',
+        tool_calls: [{ id: 'call_0', name: 'draw_0', args: {}, type: 'tool_call' }],
+      }),
+      new ToolMessage({ id: 'tool_0', content: 'Done', name: 'draw_0', tool_call_id: 'call_0' }),
+      new HumanMessage({ content: 'Use metric units', additional_kwargs: { source: 'steer' } }),
+    ];
+    const mistralSteer = await runPictureGraph(Providers.MISTRAL, steerHistory);
+    expect(mistralSteer.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'ai', 'human']);
+    expect(convertMessagesToMistralMessages(mistralSteer).map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
+    expect(mistralSteer[4].content).toBe('Use metric units');
+
+    const preservedCases = [
+      [Providers.OPENAI, { configuration: { baseURL: 'https://api.openai.com/v1' } }, { baseURL: 'https://api.openai.com/v1' }, ['human', 'ai', 'tool', 'human']],
+      [Providers.AZURE, { azureOpenAIBasePath: 'https://my-org.openai.azure.com/openai/deployments' }, { azureOpenAIBasePath: 'https://my-org.openai.azure.com/openai/deployments' }, ['human', 'ai', 'tool', 'human']],
+      [Providers.GOOGLE, undefined, undefined, ['human', 'ai', 'tool', 'human']],
+      [Providers.ANTHROPIC, undefined, undefined, ['human', 'ai', 'tool']],
+      [Providers.ANTHROPIC, { anthropicApiUrl: 'https://proxy.example.com/anthropic' }, { apiUrl: 'https://proxy.example.com/anthropic' }, ['human', 'ai', 'tool']],
+      [Providers.BEDROCK, { model: 'anthropic.claude-sonnet-4-5-20250929-v1:0' }, undefined, ['human', 'ai', 'tool']],
+    ] as const;
+    for (const [provider, clientOptions, modelOptions, expectedRoles] of preservedCases) {
+      const sent = await runPictureGraph(provider, buildHistory([imgA]), clientOptions, modelOptions);
+      expect(sent.map((m) => m.getType())).toEqual(expectedRoles);
+      expect(JSON.stringify(sent.at(-1)?.content)).toContain(imgA);
+    }
+
+    const keptBeforeUser = await runPictureGraph(
+      Providers.MISTRAL,
+      buildHistory([imgA], { keep: true, followUp: 'Make it blue' }),
+      undefined,
+      undefined,
+      { keepArtifacts: { images: 4, chars: 100_000, dropAtOnce: 1, previews: 4 } }
+    );
+    expect(keptBeforeUser.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'ai', 'human']);
+    expect(JSON.stringify(keptBeforeUser[4].content)).toContain(imgA);
+    expect(JSON.stringify(keptBeforeUser[4].content)).toContain('Make it blue');
+  });
+
+  it('skips the tool-to-user bridge for DeepSeek, Moonshot, and reasoning-replay custom/OpenRouter endpoints', async () => {
+    const reasoningToolHistory = (): BaseMessage[] => [
+      new HumanMessage('Check the weather'),
+      new AIMessage({
+        content: '',
+        tool_calls: [{ id: 'call_1', name: 'weather', args: {}, type: 'tool_call' }],
+        additional_kwargs: { reasoning_content: 'Need to call weather.' },
+      }),
+      new ToolMessage({ content: 'Sunny', name: 'weather', tool_call_id: 'call_1' }),
+      new HumanMessage('Also check tomorrow'),
+    ];
+
+    for (const provider of [Providers.DEEPSEEK, Providers.MOONSHOT]) {
+      const sent = await invokeAs(provider, reasoningToolHistory());
+      expect(sent.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'human']);
+      const wire = _convertMessagesToOpenAIParams(sent, 'deepseek-reasoner', {
+        includeReasoningContent: true,
+      });
+      expect(wire.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'user']);
+      expect(wire[1]).toMatchObject({ reasoning_content: 'Need to call weather.' });
+    }
+
+    const customReasoningModel = new ChatOpenAI({
+      model: 'deepseek-reasoner',
+      apiKey: 'test-key',
+      configuration: { baseURL: 'https://proxy.example.com/v1' },
+      includeReasoningContent: true,
+    });
+    const preparedCustom = prepareProviderRequest({
+      model: customReasoningModel as unknown as t.ChatModel,
+      provider: Providers.OPENAI,
+      messages: [
+        ...reasoningToolHistory(),
+        new HumanMessage('And wind speed'),
+      ],
+    });
+    expect(preparedCustom.messages.map((m) => m.getType())).toEqual([
+      'human',
+      'ai',
+      'tool',
+      'human',
+    ]);
+    expect(preparedCustom.messages[3].content).toBe(
+      'Also check tomorrow\n\nAnd wind speed'
+    );
+
+    const openRouterDeepSeek = new ChatOpenRouter({
+      model: 'deepseek/deepseek-r1',
+      apiKey: 'test-key',
+      includeReasoningContent: true,
+    } as ConstructorParameters<typeof ChatOpenRouter>[0]);
+    const preparedORDeepSeek = prepareProviderRequest({
+      model: openRouterDeepSeek as unknown as t.ChatModel,
+      provider: Providers.OPENROUTER,
+      messages: reasoningToolHistory(),
+    });
+    expect(preparedORDeepSeek.messages.map((m) => m.getType())).toEqual([
+      'human',
+      'ai',
+      'tool',
+      'human',
+    ]);
+
+    const openRouterMistral = new ChatOpenRouter({
+      model: 'mistralai/mistral-large',
+      apiKey: 'test-key',
+    });
+    const preparedORMistral = prepareProviderRequest({
+      model: openRouterMistral as unknown as t.ChatModel,
+      provider: Providers.OPENROUTER,
+      messages: reasoningToolHistory(),
+    });
+    expect(preparedORMistral.messages.map((m) => m.getType())).toEqual([
+      'human',
+      'ai',
+      'tool',
+      'ai',
+      'human',
+    ]);
+
+    const ctx = AgentContext.fromConfig({
+      agentId: 'custom-deepseek',
+      provider: Providers.OPENAI,
+      clientOptions: {
+        model: 'deepseek-reasoner',
+        configuration: { baseURL: 'https://proxy.example.com/v1' },
+        includeReasoningContent: true,
+      } as t.ClientOptions,
+      instructions: 'Be concise.',
+    });
+    const promptOut = await ctx.systemRunnable!.invoke(reasoningToolHistory());
+    expect(promptOut.map((m) => m.getType())).toEqual([
+      'system',
+      'human',
+      'ai',
+      'tool',
+      'human',
+    ]);
+
+    const capturedWire: Array<{ role: string; reasoning_content?: string }> =
+      [];
+    const graphWithCreateModel = new StandardGraph({
+      runId: 'create-model-openrouter-reasoning',
+      agents: [
+        {
+          agentId: 'default',
+          provider: Providers.OPENROUTER,
+          clientOptions: { model: 'deepseek/deepseek-r1' },
+          instructions: 'Be concise.',
+          toolDefinitions: [
+            {
+              name: 'weather',
+              description: 'Check weather',
+              parameters: { type: 'object', properties: {} },
+            },
+          ],
+          createModel: () =>
+            new ChatOpenRouter({
+              model: 'deepseek/deepseek-r1',
+              apiKey: 'test-key',
+              includeReasoningContent: true,
+              configuration: {
+                fetch: async (_input: unknown, init?: RequestInit) => {
+                  const body = JSON.parse(String(init?.body)) as {
+                    messages: Array<{
+                      role: string;
+                      reasoning_content?: string;
+                    }>;
+                  };
+                  capturedWire.push(...body.messages);
+                  const chunk = {
+                    id: 'or-1',
+                    object: 'chat.completion.chunk',
+                    created: 0,
+                    model: 'deepseek/deepseek-r1',
+                    choices: [
+                      {
+                        index: 0,
+                        delta: { role: 'assistant', content: 'Sunny.' },
+                        finish_reason: 'stop',
+                      },
+                    ],
+                  };
+                  return new Response(
+                    `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,
+                    { headers: { 'content-type': 'text/event-stream' } }
+                  );
+                },
+              },
+            } as ConstructorParameters<typeof ChatOpenRouter>[0]),
+        },
+      ],
+    });
+    await graphWithCreateModel.createWorkflow().invoke(
+      {
+        messages: [
+          ...reasoningToolHistory(),
+          new HumanMessage('And wind speed'),
+        ],
+      },
+      { configurable: { thread_id: 'create-model-openrouter-reasoning' } }
+    );
+    expect(capturedWire.map((m) => m.role)).toEqual([
+      'system',
+      'user',
+      'assistant',
+      'tool',
+      'user',
+    ]);
+    expect(capturedWire[2]).toMatchObject({
+      reasoning_content: 'Need to call weather.',
+    });
+    expect(capturedWire[4]).toMatchObject({
+      content: [
+        { type: 'text', text: 'Also check tomorrow' },
+        { type: 'text', text: 'And wind speed' },
+      ],
+    });
   });
 });

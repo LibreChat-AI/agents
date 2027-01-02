@@ -88,7 +88,7 @@ import {
   splitAtRecencyBoundary,
   convertInjectedMessages,
   coalesceAdjacentUserTurns,
-  shouldPreserveCoalescedBlocks,
+  resolveAlternationOptions,
   appendPredecessorHandoffCue,
   appendInstructionlessHandoffCue,
   stampSyntheticProviderMessage,
@@ -99,6 +99,7 @@ import {
   isAnthropicLike,
   isOpenAILike,
   isGoogleLike,
+  isMistralLike,
   apportionTokenCounts,
   calculateMaxToolResultChars,
   composeAbortSignals,
@@ -235,7 +236,6 @@ import { stripSignedReasoning } from '@/llm/bedrock/reasoningRetry';
 import { buildSubagentToolParams } from '@/tools/SubagentTool';
 import { initializeLangfuseTracing } from '@/instrumentation';
 import { isRunStepResumeState } from '@/tools/runStepResume';
-import { requiresStrictAlternation } from '@/llm/providers';
 import { resolveLocalToolsForBinding } from '@/tools/local';
 import { getTruncationStopReason } from '@/llm/truncation';
 import { SearchCitations } from '@/tools/search/citations';
@@ -4120,8 +4120,21 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           clientOptions: agentContext.clientOptions,
         });
 
-      if (agentContext.systemRunnable) {
-        model = agentContext.systemRunnable
+      const primaryCoalesceOptions = resolveAlternationOptions(
+        agentContext.provider,
+        {
+          model: this.overrideModel ?? model,
+          clientOptions:
+            this.overrideModel != null ? undefined : agentContext.clientOptions,
+        },
+        agentContext.useLegacyContent
+      );
+
+      const systemRunnable = agentContext.getSystemRunnable(
+        primaryCoalesceOptions ?? null
+      );
+      if (systemRunnable) {
+        model = systemRunnable
           .pipe(model as Runnable)
           .withConfig({ runName: AGENT_MODEL_CALL_RUN_NAME });
       }
@@ -4443,7 +4456,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         }
         if (
           (isOpenAILike(provider) && provider !== Providers.DEEPSEEK) ||
-          isGoogleLike(provider)
+          isGoogleLike(provider) ||
+          isMistralLike(provider)
         ) {
           return trackProviderMessageOrigins(
             candidate,
@@ -4657,22 +4671,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
        * and leave two user turns adjacent) and before tail prompt-cache
        * anchoring so the marker lands on the merged turn.
        */
-      if (
-        requiresStrictAlternation(agentContext.provider, {
-          model: this.overrideModel ?? model,
-          clientOptions:
-            this.overrideModel != null ? undefined : agentContext.clientOptions,
-        })
-      ) {
+      if (primaryCoalesceOptions != null) {
         const beforeCoalesce = finalMessages;
         finalMessages = trackProviderMessageOrigins(
           beforeCoalesce,
-          coalesceAdjacentUserTurns(beforeCoalesce, {
-            separateBlocks: shouldPreserveCoalescedBlocks(
-              agentContext.provider,
-              agentContext.useLegacyContent
-            ),
-          })
+          coalesceAdjacentUserTurns(beforeCoalesce, primaryCoalesceOptions)
         );
       }
 
@@ -5322,23 +5325,24 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                         )
                       )
                       : candidate;
-                    const alternated = requiresStrictAlternation(
+                    const fallbackCoalesceOptions = resolveAlternationOptions(
                       fallbackProvider,
                       {
                         model: fallbackModel,
                         clientOptions: fallbackClientOptions,
-                      }
-                    )
-                      ? trackProviderMessageOrigins(
-                        sanitized,
-                        coalesceAdjacentUserTurns(sanitized, {
-                          separateBlocks: shouldPreserveCoalescedBlocks(
-                            fallbackProvider,
-                            agentContext.useLegacyContent
-                          ),
-                        })
-                      )
-                      : sanitized;
+                      },
+                      agentContext.useLegacyContent
+                    );
+                    const alternated =
+                      fallbackCoalesceOptions != null
+                        ? trackProviderMessageOrigins(
+                          sanitized,
+                          coalesceAdjacentUserTurns(
+                            sanitized,
+                            fallbackCoalesceOptions
+                          )
+                        )
+                        : sanitized;
                     const cached = applyServingTailCache(
                       alternated,
                       fallbackProvider,

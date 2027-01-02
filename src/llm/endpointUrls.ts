@@ -51,6 +51,9 @@ interface EndpointModelLike {
   baseUrl?: unknown;
   hasHostClient?: unknown;
   createClient?: unknown;
+  includeReasoningContent?: unknown;
+  completions?: { includeReasoningContent?: unknown };
+  fields?: { includeReasoningContent?: unknown };
 }
 
 export interface StrictAlternationTarget {
@@ -334,4 +337,21 @@ export function isCustomProviderEndpoint(
   }
 
   return false;
+}
+
+/**
+ * True when the model or its client options replay `reasoning_content` on
+ * assistant turns during tool loops (`includeReasoningContent: true`).
+ */
+export function usesReasoningContentReplay(
+  target?: StrictAlternationTarget
+): boolean {
+  const model = unwrapServingModel(target?.model);
+  const options = asEndpointObject(target?.clientOptions);
+  return (
+    model?.includeReasoningContent === true ||
+    model?.completions?.includeReasoningContent === true ||
+    model?.fields?.includeReasoningContent === true ||
+    options?.includeReasoningContent === true
+  );
 }
