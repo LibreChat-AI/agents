@@ -1829,7 +1829,7 @@ function hasCurrentTextDeltaStep({
   graph: StandardGraph;
   metadata?: Record<string, unknown>;
 }): boolean {
-  if (metadata == null) {
+  if (metadata == null || graph.stepKeyIds.size === 0) {
     return false;
   }
   const baseStepKey = graph.getStepBaseKey(metadata);
@@ -1898,6 +1898,74 @@ export function dispatchesChatModelStream(handler?: t.EventHandler): boolean {
     return true;
   }
   return Reflect.get(handler, SDK_STREAM_DISPATCH) === true;
+}
+
+/** Split only after accounting for the original event. Tool argument fragments
+ * must stay on the step opened by the first chunk. */
+function splitMixedChunk(
+  chunk: Partial<AIMessageChunk>,
+  { provider, reasoningKey, inlineText, lastToken }: AgentContext,
+  graph: StandardGraph,
+  metadata?: Record<string, unknown>
+): Partial<AIMessageChunk>[] | undefined {
+  const { content, additional_kwargs: fields } = chunk;
+  const keyed = fields?.[reasoningKey];
+  const other =
+    reasoningKey === 'reasoning' ? 'reasoning_content' : 'reasoning';
+  const reasoning =
+    typeof keyed === 'string' && keyed !== '' ? keyed : fields?.[other];
+  const parts = Array.isArray(content) ? content : undefined;
+  const blocks = parts?.filter(isReasoningContentBlock);
+  const structured = blocks != null && blocks.length > 0;
+  const distinct =
+    typeof reasoning === 'string' && reasoning !== '' && reasoning !== content;
+  if (!structured && !distinct) return;
+  if (
+    lastToken != null &&
+    !lastToken.endsWith(THINK_CLOSE) &&
+    inlineText?.attempt === metadata?.[STREAM_LIMIT_ATTEMPT_KEY]
+  ) {
+    return;
+  }
+  if (
+    parts &&
+    isGoogleLike(provider) &&
+    parts.some(isGoogleServerSideToolContentPart)
+  ) {
+    return;
+  }
+
+  const raw = chunk.tool_call_chunks;
+  const calls = raw && raw.length > 0 ? raw : chunk.tool_calls;
+  const tool = calls != null && calls.length > 0;
+  for (const { id, name } of calls ?? []) {
+    if (
+      id == null ||
+      id === '' ||
+      (name ?? '') === '' ||
+      graph.hasToolCallStep(id, metadata)
+    ) {
+      return;
+    }
+  }
+
+  const text = parts ? parts.filter(isTextContentPart) : (content ?? '');
+  if (!tool && !text.length) return;
+
+  const rest = { ...chunk, content: text, additional_kwargs: {} };
+  // Once a tool step opens, string deltas are treated as arguments.
+  const beforeTool =
+    tool && text.length && !calls.some((call) => call.args === text)
+      ? [{ content: text }, { ...rest, content: '' }]
+      : undefined;
+  // A new reasoning transition would split the answer mid-word.
+  if (text.length && hasCurrentTextDeltaStep({ graph, metadata })) {
+    return beforeTool;
+  }
+  const first: Partial<AIMessageChunk> = structured
+    ? { content: blocks }
+    : { content: '', additional_kwargs: { [reasoningKey]: reasoning } };
+  return beforeTool ? [first, ...beforeTool] : [first, rest];
 }
 
 export class ChatModelStreamHandler implements t.EventHandler {
@@ -2057,7 +2125,7 @@ export class ChatModelStreamHandler implements t.EventHandler {
       graph.groundSearchCitations(metadata, grounding);
     }
 
-    let content = getChunkContent({
+    const content = getChunkContent({
       chunk,
       reasoningKey: agentContext.reasoningKey,
       provider: agentContext.provider,
@@ -2086,6 +2154,42 @@ export class ChatModelStreamHandler implements t.EventHandler {
     ) {
       return;
     }
+    const context = {
+      graph,
+      event,
+      metadata,
+      agentContext,
+      observedAt,
+      runScopeInvalidated,
+      throwIfRunBreakerTripped,
+    };
+    const pieces = splitMixedChunk(chunk, agentContext, graph, metadata);
+    if (!pieces) return this.handleContent(chunk, content, context);
+
+    const { reasoningKey, provider } = agentContext;
+    for (const piece of pieces) {
+      if (runScopeInvalidated()) return;
+      throwIfRunBreakerTripped();
+      const body = getChunkContent({ chunk: piece, reasoningKey, provider });
+      await this.handleContent(piece, body, context);
+    }
+  }
+
+  private async handleContent(
+    chunk: Partial<AIMessageChunk>,
+    content: ReturnType<typeof getChunkContent>,
+    context: {
+      graph: StandardGraph;
+      event: string;
+      metadata?: Record<string, unknown>;
+      agentContext: AgentContext;
+      observedAt: number;
+      runScopeInvalidated: () => boolean;
+      throwIfRunBreakerTripped: () => void;
+    }
+  ): Promise<void> {
+    const { graph, event, metadata, agentContext, observedAt } = context;
+    const { runScopeInvalidated, throwIfRunBreakerTripped } = context;
     const inlineText = getInlineText(
       agentContext,
       metadata?.[STREAM_LIMIT_ATTEMPT_KEY] as number | undefined

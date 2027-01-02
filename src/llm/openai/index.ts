@@ -1632,7 +1632,9 @@ function attachLibreChatDeltaFields(
   const libreChatDelta = delta as OpenAIDeltaWithLibreChatFields;
   if (
     libreChatDelta.reasoning != null &&
-    chunk.additional_kwargs.reasoning_content == null
+    libreChatDelta.reasoning !== '' &&
+    (chunk.additional_kwargs.reasoning_content == null ||
+      chunk.additional_kwargs.reasoning_content === '')
   ) {
     chunk.additional_kwargs.reasoning_content = libreChatDelta.reasoning;
   }
@@ -1676,7 +1678,9 @@ function attachLibreChatMessageFields(
   }
   if (
     rawMessage.reasoning != null &&
-    message.additional_kwargs.reasoning_content == null
+    rawMessage.reasoning !== '' &&
+    (message.additional_kwargs.reasoning_content == null ||
+      message.additional_kwargs.reasoning_content === '')
   ) {
     message.additional_kwargs.reasoning_content = rawMessage.reasoning;
   }

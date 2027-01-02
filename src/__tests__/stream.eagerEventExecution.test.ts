@@ -2017,7 +2017,11 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
       graph
     );
 
-    expect(dispatchReasoningDelta).not.toHaveBeenCalled();
+    expect(dispatchReasoningDelta).toHaveBeenCalledWith(
+      expect.stringMatching(/^step_/),
+      { content: [{ type: ContentTypes.THINK, think: 'hidden reasoning' }] },
+      metadata
+    );
     expect(dispatchMessageDelta).toHaveBeenCalledTimes(1);
     expect(dispatchMessageDelta).toHaveBeenCalledWith(
       expect.stringMatching(/^step_/),
