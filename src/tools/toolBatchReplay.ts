@@ -27,9 +27,12 @@ import {
   getRunStepResumeState,
   stripRunStepResumeState,
 } from '@/tools/runStepResume';
+import {
+  isAskUserQuestionInterrupt,
+  isToolApprovalInterrupt,
+} from '@/types/hitl';
 import { TOOL_APPROVAL_EXECUTION_SCOPE_CONFIG_KEY } from '@/hooks/types';
 import { stableStringify } from '@/tools/eagerEventExecution';
-import { isToolApprovalInterrupt } from '@/types/hitl';
 
 export const TOOL_BATCH_REPLAY_KEY = '__librechat_tool_batch_replay';
 export const TOOL_REPLAY_CONFIGS_KEY = '__librechat_tool_replay_configs';
@@ -84,6 +87,10 @@ export const TOOL_INPUT_PAUSE_KEY = 'tool_input_pause';
 export interface DirectResume {
   call?: string;
   consumed: number;
+  /** Retained prefix at the last pause, including earlier rounds of this call. */
+  next?: number;
+  /** Calls held back until the interrupting group finishes. */
+  deferred?: string[];
 }
 
 export interface ToolBatchReplayRecord {
@@ -103,6 +110,7 @@ interface ToolBatchReplayState {
   approvalOwner?: string;
   /** Populated from the pending interrupt by Run, including question pauses. */
   interruptId?: string;
+  questionCallId?: string;
   records: ToolBatchReplayRecord[];
   wrappedPayload?: boolean;
 }
@@ -234,7 +242,13 @@ export function restoreToolReplayConfig(
     throw new Error('Invalid tool approval checkpoint');
   }
   if (state != null) {
-    configurable[TOOL_BATCH_REPLAY_KEY] = { ...state, interruptId };
+    configurable[TOOL_BATCH_REPLAY_KEY] = {
+      ...state,
+      interruptId,
+      questionCallId: isAskUserQuestionInterrupt(publicPayload)
+        ? publicPayload.tool_call_id
+        : undefined,
+    };
   }
   if (review != null) {
     configurable[TOOL_APPROVAL_REVIEW_CONFIG_KEY] = review;
@@ -747,6 +761,14 @@ export function getToolBatchReplayState(
         (record.direct != null &&
           (!Number.isSafeInteger(record.direct.consumed) ||
             record.direct.consumed < 0 ||
+            (record.direct.next != null &&
+              (!Number.isSafeInteger(record.direct.next) ||
+                record.direct.next < record.direct.consumed)) ||
+            (record.direct.deferred != null &&
+              (!Array.isArray(record.direct.deferred) ||
+                !record.direct.deferred.every(
+                  (key) => typeof key === 'string'
+                ))) ||
             (record.direct.call != null &&
               typeof record.direct.call !== 'string'))) ||
         (record.turnState != null &&

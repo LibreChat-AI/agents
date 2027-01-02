@@ -278,19 +278,30 @@ function getToolCompletion(
   };
 }
 
-function isLangGraphResumeMapForInterrupt(
+/** LangGraph 1.7 represents a resume map with nonempty XXH3 keys.
+ * A decision keyed by a requested tool call is still a plain reply. */
+function classifyResume(
   value: unknown,
-  interruptId: string,
-  pendingIds: ReadonlySet<string>
-): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
+  pendingIds: ReadonlySet<string>,
+  payload: unknown
+): 'plain' | 'addressed' | 'stale' {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) {
+    return 'plain';
   }
-  if (Object.prototype.hasOwnProperty.call(value, interruptId)) return true;
-  for (const id of pendingIds) {
-    if (Object.prototype.hasOwnProperty.call(value, id)) return true;
+  const keys = Object.keys(value);
+  if (keys.some((key) => pendingIds.has(key))) return 'addressed';
+  if (!keys.length || !keys.every((key) => /^[0-9a-f]{32}$/.test(key))) {
+    return 'plain';
   }
-  return false;
+  const current = getPublicToolInterruptPayload(payload);
+  if (
+    isToolApprovalInterrupt(current) &&
+    current.action_requests.some(({ tool_call_id }) =>
+      Object.hasOwn(value, tool_call_id)
+    )
+  )
+    return 'plain';
+  return 'stale';
 }
 
 function getInterruptHookSessionId(payload: unknown): string | undefined {
@@ -1483,16 +1494,19 @@ export class Run<_T extends t.BaseGraphState> {
       if (
         command.resume !== undefined &&
         typeof interruptId === 'string' &&
-        interruptId.length > 0 &&
-        !isLangGraphResumeMapForInterrupt(
-          command.resume,
-          interruptId,
-          this.getPendingInterruptState().ids
-        )
+        interruptId.length > 0
       ) {
-        inputs = copyResumeCommand(command, {
-          resume: { [interruptId]: command.resume },
-        });
+        const kind = classifyResume(
+          command.resume,
+          this.getPendingInterruptState().ids,
+          this._interrupt?.payload
+        );
+        if (kind === 'stale') return undefined;
+        if (kind === 'plain') {
+          inputs = copyResumeCommand(command, {
+            resume: { [interruptId]: command.resume },
+          });
+        }
       }
       if (graph.getStopContinuationExecutionId() === '') {
         graph.startStopContinuationExecution(nanoid());

@@ -152,7 +152,11 @@ import {
   inspectToolOutput,
   inspectToolText,
 } from '@/protection/toolResult';
-import { isBackgroundDenyMode, isAskUserQuestionInterrupt, isToolApprovalInterrupt } from '@/types/hitl';
+import {
+  isBackgroundDenyMode,
+  isAskUserQuestionInterrupt,
+  isToolApprovalInterrupt,
+} from '@/types/hitl';
 import {
   DEFAULT_TOOL_INPUT_ROUNDS,
   toolInputLimitMessage,
@@ -339,6 +343,8 @@ type RunToolBatchContext<T = unknown> = {
   replayCallPositions?: ReadonlyMap<ToolCall, number>;
   /** Tool-call identities owned by this ToolNode invocation. */
   approvalScopeCallIds?: ReadonlySet<string>;
+  /** The approved call may have finished before its result could be saved. */
+  interruptedApproval?: boolean;
   /**
    * Graph state the ToolNode was invoked with, threaded from `run()`
    * so `tool.invoke` can forward it as langgraph 1.4's `runtime.state`
@@ -3431,6 +3437,24 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               resolvedArgs,
               reason:
                 'Tool call was not included in the restored approval batch — failing closed',
+              hookRegistry,
+              runId,
+              threadId,
+            }),
+            resolvedArgs
+          );
+        }
+
+        if (
+          reviewedApproval != null &&
+          batchContext.interruptedApproval === true
+        ) {
+          return persistOutput(
+            this.blockDirectCall({
+              call,
+              resolvedArgs,
+              reason:
+                'Previous tool result unavailable after interruption. Check completion before retrying.',
               hookRegistry,
               runId,
               threadId,
@@ -6680,7 +6704,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     baseContext: Omit<RunToolBatchContext<T>, 'batchIndex'>
   ): Promise<(BaseMessage | Command)[]> {
     const batch = baseContext.replayBatchKey;
-    const pending = batch == null ? undefined : this.directResumes.get(batch);
+    let pending = batch == null ? undefined : this.directResumes.get(batch);
+    let interruptedApproval: string | undefined;
     const key = (position: number): string => {
       const call = directCalls[position];
       return directReplayKey(
@@ -6753,6 +6778,13 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       const additionalContexts: string[] = [];
       const output = await this.runDirectToolWithLifecycleHooks(call, config, {
         ...baseContext,
+        interruptedApproval:
+          interruptedApproval != null && interruptedApproval === key(position),
+        // A deferred call has never entered the reviewed group. Its own hooks
+        // still run, but it cannot have lost a concurrent approval there.
+        ...(pending?.deferred?.includes(key(position)) === true && {
+          approvalScopeCallIds: undefined,
+        }),
         batchIndex: batchIndices[position],
         additionalContextsSink: additionalContexts,
       });
@@ -6796,19 +6828,81 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     const pad = config.configurable?.__pregel_scratchpad as
       | { resume: unknown[]; interruptCounter: number; nullResume?: unknown }
       | undefined;
-    /** LangGraph retains every answer in the task. Cached calls no longer enter
-     * interrupt(), so start after their actual answers, including before event approvals. */
-    if (pending && pad && Array.isArray(pad.resume)) {
-      if (pending.consumed > pad.resume.length)
-        throw new Error('Missing retained tool replies');
+    // LangGraph only saves the prefix read by interrupt(). Discard a
+    // pending answer through that same path so the next id stays distinct.
+    const discardReply = (): void => {
+      if (
+        !pad ||
+        (pad.interruptCounter + 1 >= pad.resume.length &&
+          pad.nullResume === undefined)
+      ) {
+        return;
+      }
       pad.interruptCounter =
-        (pending.call == null ? pending.consumed : pad.resume.length) - 1;
+        pad.resume.length - (pad.nullResume === undefined ? 2 : 1);
+      AsyncLocalStorageProviderSingleton.runWithConfig(config, () =>
+        interrupt(null)
+      );
+    };
+    if (pad && Array.isArray(pad.resume)) {
+      if (
+        !pending &&
+        settledBatchResults != null &&
+        settledBatchResults.size > 0
+      ) {
+        const replay = getToolBatchReplayState(config.configurable);
+        const requests =
+          getToolApprovalReviewEvidence(config)?.payload.action_requests;
+        const id =
+          requests?.length === 1
+            ? requests[0].tool_call_id
+            : replay?.questionCallId;
+        const position = directCalls.findIndex(
+          (call) => id != null && call.id === id
+        );
+        // Older checkpoints have no cursor. Direct or event approval
+        // evidence identifies the incoming decision, never the older ones.
+        if (
+          replay &&
+          getToolReplayResumeStatus(config, replay.interruptId, false) ===
+            'active' &&
+          (requests != null || position >= 0)
+        ) {
+          const retained = Math.max(
+            0,
+            pad.resume.length - (pad.nullResume === undefined ? 1 : 0)
+          );
+          // A legacy question may be a later round of this same call.
+          // Without a trustworthy prefix, ask again instead of guessing.
+          if (requests == null && retained > 0) {
+            discardReply();
+            pending = { consumed: pad.resume.length };
+          } else {
+            pending = {
+              call: position < 0 ? undefined : key(position),
+              consumed: retained,
+            };
+          }
+        }
+      }
+      if (pending) {
+        // The task may already have saved this answer before a crash.
+        // LangGraph appends a retry for the first interrupt a second time.
+        if (pending.next != null && pad.resume.length > pending.next + 1) {
+          interruptedApproval = pending.call;
+          pad.resume.length = pending.next + 1;
+        }
+        pending.consumed = Math.min(pending.consumed, pad.resume.length);
+        pad.interruptCounter =
+          (pending.call == null ? pending.consumed : pad.resume.length) - 1;
+      }
     }
     /** A restored approval must block unreviewed siblings. If a question
      * also suspended, finish it before presenting the approval. */
     const failure = (
       positions: number[],
-      results: PromiseSettledResult<SettledDirectToolResult>[]
+      results: PromiseSettledResult<SettledDirectToolResult>[],
+      deferred?: number[]
     ): PromiseRejectedResult | undefined => {
       let selected: PromiseRejectedResult | undefined;
       let position = -1;
@@ -6833,6 +6927,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         const call = key(position);
         this.directResumes.set(batch, {
           call,
+          next: pad.resume.length,
+          ...(deferred != null &&
+            deferred.length > 0 && {
+            deferred: deferred
+              .map(key)
+              .filter(
+                (id) => !pending || pending.deferred?.includes(id) === true
+              ),
+          }),
           consumed:
             pending?.call === call ? pending.consumed : pad.resume.length,
         });
@@ -6861,8 +6964,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         );
       }
       pad.interruptCounter = pending!.consumed - 1;
-      const result = await runOne(directCalls[owner], owner);
+      let result: SettledDirectToolResult;
+      try {
+        result = await runOne(directCalls[owner], owner);
+      } catch (error) {
+        if (isGraphInterrupt(error)) {
+          this.directResumes.set(batch, {
+            ...pending!,
+            next: pad.resume.length,
+          });
+        }
+        throw error;
+      }
       this.throwIfBreakerTripped(config);
+      // Any terminal result can precede interrupt(), including a hook denial.
+      discardReply();
       pad.interruptCounter = pad.resume.length - 1;
       this.directResumes.set(batch, { consumed: pad.resume.length });
       return Promise.allSettled(
@@ -6947,7 +7063,11 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
      * a GraphInterrupt. Safety failures take precedence over approval pauses
      * regardless of input order. */
     this.throwIfBreakerTripped(config);
-    const failed = failure(interruptingPositions, interruptingResults);
+    const failed = failure(
+      interruptingPositions,
+      interruptingResults,
+      regularPositions
+    );
     if (failed) {
       const interruptingError: unknown = failed.reason;
       if (isGraphInterrupt(interruptingError)) {

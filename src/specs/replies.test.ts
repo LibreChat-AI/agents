@@ -10,6 +10,8 @@ import {
 } from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
+import { TOOL_BATCH_REPLAY_KEY } from '@/tools/toolBatchReplay';
+import { stripRunStepResumeState } from '@/tools/runStepResume';
 import { Constants, GraphEvents, Providers } from '@/common';
 import { askUserQuestion, askUserQuestions } from '@/hitl';
 import { HookRegistry } from '@/hooks';
@@ -19,7 +21,9 @@ type Plan = Record<string, string[][]>;
 type Options = {
   nested?: 'child' | 'handoff';
   addressed?: boolean;
-  guarded?: boolean;
+  guarded?: boolean | 'write';
+  retry?: boolean;
+  saver?: MemorySaver;
   event?: boolean;
   decisions?: t.ToolApprovalDecisionMap;
 };
@@ -47,12 +51,13 @@ async function play(
   {
     addressed = false,
     guarded = false,
+    retry = false,
+    saver = new MemorySaver(),
     event = false,
     decisions,
     nested,
   }: Options = {}
 ) {
-  const saver = new MemorySaver();
   const results: Record<string, string> = {};
   const pauses: string[] = [];
   const writes: string[] = [];
@@ -89,6 +94,9 @@ async function play(
     const ask = tool(
       ({ value }, { toolCall }) => {
         const options = { toolCallId: toolCall?.id };
+        if (value === 'unavailable' && pauses.length > 0) {
+          throw new Error('Unavailable on resume');
+        }
         if (value === 'twice') {
           const first = askUserQuestion({ question: 'left' }, options);
           const second = askUserQuestion({ question: 'right' }, options);
@@ -156,7 +164,8 @@ async function play(
       hooks,
       skipCleanup: true,
       returnContent: true,
-      interruptingToolNames: guarded ? ['ask'] : [],
+      interruptingToolNames:
+        guarded !== false ? [guarded === true ? 'ask' : guarded] : [],
       graphConfig: {
         ...(agents.length > 1
           ? {
@@ -188,6 +197,7 @@ async function play(
   };
   let run = await build();
   await run.processStream({ messages: [new HumanMessage('Start')] }, config);
+  let previous: Record<string, object> | undefined;
   for (let i = 0; i < 10; i++) {
     const pause = run.getInterrupt();
     if (!pause) break;
@@ -208,6 +218,11 @@ async function play(
       reply = Object.fromEntries(ids.map((id) => [id, decisions[id]]));
     } else throw new Error('Unexpected pause');
     run = await build();
+    if (retry && previous) {
+      await run.resume(previous, config);
+      expect(run.getInterrupt()?.interruptId).toBe(interruptId);
+    }
+    previous = { [interruptId]: reply };
     await run.resume(addressed ? { [interruptId]: reply } : reply, config);
   }
   expect(run.getInterrupt()).toBeUndefined();
@@ -322,4 +337,84 @@ it('replays both questions of one tool before the next sibling', async () => {
     twice: 'for-left,for-right',
     last: 'for-last',
   });
+});
+
+it('discards the reply of a call that fails before asking again', async () => {
+  const { pauses, results } = await play({ a: [['unavailable', 'next']] });
+  expect(pauses).toEqual(['unavailable', 'next']);
+  expect(results.next).toBe('for-next');
+});
+
+it('leaves the open question unchanged on a repeated interrupt map', async () => {
+  const { results } = await play({ a: [['first', 'next']] }, { retry: true });
+  expect(results).toEqual({ first: 'for-first', next: 'for-next' });
+});
+
+it('starts the deferred question after the guarded approval', async () => {
+  const { pauses, results } = await play(
+    { a: [['write', 'next']] },
+    { guarded: 'write', decisions: { write: { type: 'approve' } } }
+  );
+  expect(pauses).toEqual(['write', 'next']);
+  expect(results.next).toBe('for-next');
+});
+
+it('resumes a checkpoint that predates direct reply ownership', async () => {
+  class LegacySaver extends MemorySaver {
+    override async putWrites(...args: Parameters<MemorySaver['putWrites']>) {
+      for (const [channel, value] of args[1]) {
+        if (channel !== '__interrupt__') continue;
+        for (const entry of value as { value: unknown }[]) {
+          const payload = stripRunStepResumeState(entry.value) as {
+            [TOOL_BATCH_REPLAY_KEY]: { records: { direct?: unknown }[] };
+          };
+          for (const record of payload[TOOL_BATCH_REPLAY_KEY].records) {
+            delete record.direct;
+          }
+        }
+      }
+      return super.putWrites(...args);
+    }
+  }
+  const ids = ['write1', 'write2', 'write3'];
+  const { pauses, writes } = await play(
+    { a: [ids] },
+    {
+      saver: new LegacySaver(),
+      decisions: Object.fromEntries(ids.map((id) => [id, { type: 'approve' }])),
+    }
+  );
+  expect(pauses).toEqual(ids);
+  expect(writes).toEqual(ids);
+});
+
+it('finishes after an approval was saved but its result was lost', async () => {
+  class InterruptedSaver extends MemorySaver {
+    saved = false;
+    override async putWrites(...args: Parameters<MemorySaver['putWrites']>) {
+      await super.putWrites(...args);
+      const [config, writes, task] = args;
+      if (
+        !this.saved &&
+        writes.some(([channel]) => channel === '__interrupt__')
+      ) {
+        this.saved = true;
+        await super.putWrites(
+          config,
+          [['__resume__', [{ write1: { type: 'approve' } }]]],
+          task
+        );
+      }
+    }
+  }
+  const { pauses, writes, results } = await play(
+    { a: [['write1', 'write2']] },
+    {
+      saver: new InterruptedSaver(),
+      decisions: { write1: { type: 'approve' }, write2: { type: 'approve' } },
+    }
+  );
+  expect(pauses).toEqual(['write1', 'write2']);
+  expect(writes).toEqual(['write2']);
+  expect(results.write1).toContain('Check completion');
 });
