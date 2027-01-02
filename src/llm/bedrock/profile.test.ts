@@ -554,4 +554,72 @@ describe('CustomChatBedrockConverse inference profile isolation', () => {
       client.destroy();
     }
   });
+
+  it('omits malformed toolUse and unknown blocks so the next turn replays the saved text', async () => {
+    const client = new BedrockRuntimeClient({ region: 'us-east-1' });
+    const send = jest
+      .spyOn(client, 'send')
+      .mockImplementationOnce(async () => ({
+        $metadata: { requestId: 'req-broken-tool' },
+        output: {
+          message: {
+            role: 'assistant',
+            content: [
+              { text: 'Keep this answer.' },
+              {
+                toolUse: {
+                  toolUseId: 'tu-empty-name',
+                  name: '',
+                  input: { query: 'x' },
+                },
+              },
+              {
+                toolUse: {
+                  toolUseId: 'tu-bad-input',
+                  name: 'lookup',
+                  input: ['not-an-object'],
+                },
+              },
+              { $unknown: ['futureBlock', { value: 1 }] },
+            ],
+          },
+        },
+        stopReason: 'end_turn',
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        metrics: { latencyMs: 0 },
+      }))
+      .mockImplementationOnce(async () => okResponse);
+
+    const chat = new CustomChatBedrockConverse({
+      model: 'anthropic.claude-3-7-sonnet-20250219-v1:0',
+      applicationInferenceProfile: OPAQUE_PROFILE,
+      region: 'us-east-1',
+      client,
+      maxRetries: 0,
+    });
+
+    try {
+      const firstTurn = await chat.invoke([new HumanMessage('First')]);
+      expect(firstTurn.tool_calls).toEqual([]);
+      expect(firstTurn.content).toEqual([
+        { type: 'text', text: 'Keep this answer.' },
+      ]);
+
+      const secondTurn = await chat.invoke([
+        new HumanMessage('First'),
+        firstTurn,
+        new HumanMessage('Next'),
+      ]);
+      expect(secondTurn.content).toBe('OK');
+
+      const nextCmd = send.mock.calls[1]?.[0] as ConverseCommand;
+      expect(nextCmd).toBeInstanceOf(ConverseCommand);
+      expect(nextCmd.input.messages?.[1]).toEqual({
+        role: 'assistant',
+        content: [{ text: 'Keep this answer.' }],
+      });
+    } finally {
+      client.destroy();
+    }
+  });
 });

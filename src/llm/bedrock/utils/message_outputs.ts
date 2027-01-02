@@ -112,8 +112,7 @@ type BedrockResponseContentBlock =
       type: 'tool_result';
       toolResult: NonNullable<BedrockContentBlock['toolResult']>;
     }
-  | { type: 'video'; video: NonNullable<BedrockContentBlock['video']> }
-  | BedrockContentBlock;
+  | { type: 'video'; video: NonNullable<BedrockContentBlock['video']> };
 
 const BEDROCK_RESPONSE_PROVIDER = 'bedrock-converse' as const;
 
@@ -138,10 +137,9 @@ export function convertConverseMessageToLangChainMessage(
     '$metadata' in responseMetadata &&
     responseMetadata.$metadata != null &&
     typeof responseMetadata.$metadata === 'object' &&
-    'requestId' in responseMetadata.$metadata &&
-    typeof responseMetadata.$metadata.requestId === 'string'
+    'requestId' in responseMetadata.$metadata
   ) {
-    requestId = responseMetadata.$metadata.requestId;
+    requestId = responseMetadata.$metadata.requestId as string;
   }
 
   let tokenUsage:
@@ -244,13 +242,11 @@ export function convertConverseMessageToLangChainMessage(
       });
     } else if ('video' in block && block.video != null) {
       content.push({ type: 'video', video: block.video });
-    } else {
-      content.push(block);
     }
   }
 
   return new AIMessage({
-    content: content.length > 0 ? toLangChainContent(content as never) : '',
+    content: content.length > 0 ? toLangChainContent(content) : '',
     tool_calls: toolCalls.length > 0 ? toolCalls : undefined,
     response_metadata: normalizedResponseMetadata,
     usage_metadata: tokenUsage,
