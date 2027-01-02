@@ -445,6 +445,15 @@ function getFirstPersistedInterrupt(snapshot: InterruptStateSnapshot):
   const unique = [
     ...new Map(pending.map((entry) => [entry.id, entry])).values(),
   ];
+  if (unique.length > 1) {
+    const orders = new Map(
+      unique.map(({ id, value }) => [
+        id,
+        getRunStepResumeState(value)?.pauseOrder ?? 0,
+      ])
+    );
+    unique.sort((a, b) => orders.get(a.id)! - orders.get(b.id)!);
+  }
   return unique.length === 0 ? undefined : { ...unique[0], pending: unique };
 }
 
@@ -506,6 +515,7 @@ function watchSaves(
   saver: BaseCheckpointSaver,
   onFailure: (error: unknown) => void
 ): BaseCheckpointSaver {
+  let pauseOrder = 0;
   return new Proxy(saver, {
     get(target, key): unknown {
       const value: unknown = Reflect.get(target, key, target);
@@ -513,6 +523,20 @@ function watchSaves(
       if (key !== 'put' && key !== 'putWrites') return value.bind(target);
       return async (...args: unknown[]): Promise<unknown> => {
         try {
+          // Checkpoint task order can differ from the order the tools
+          // paused. Preserve that order on the private resume state.
+          if (key === 'putWrites') {
+            const writes = args[1] as Parameters<
+              BaseCheckpointSaver['putWrites']
+            >[1];
+            for (const [channel, entries] of writes) {
+              if (channel !== INTERRUPT || !Array.isArray(entries)) continue;
+              for (const entry of entries as { value: unknown }[]) {
+                const state = getRunStepResumeState(entry.value);
+                if (state != null) state.pauseOrder = ++pauseOrder;
+              }
+            }
+          }
           return await value.apply(target, args);
         } catch (error) {
           onFailure(error);
@@ -2532,9 +2556,15 @@ export class Run<_T extends t.BaseGraphState> {
     if (persistedInterrupt == null) {
       return;
     }
+    // The first pause can predate the creation of a sibling's tool step.
+    let latest: t.RunStepResumeState | undefined;
+    for (const entry of persistedInterrupt.pending) {
+      const state = getRunStepResumeState(entry.value);
+      if (state && (!latest || state.revision >= latest.revision))
+        latest = state;
+    }
     this.Graph?.restoreRunStepResumeState(
-      getRunStepResumeState(persistedInterrupt.value) ??
-        snapshot.values?.runStepState
+      latest ?? snapshot.values?.runStepState
     );
     const persistedMessages = getPersistedMessages(snapshot);
     if (persistedMessages != null) {

@@ -104,6 +104,7 @@ import {
 } from '@/utils/toolContent';
 import {
   attachSubagentResumeManifest,
+  getSubagentResumeManifest,
   SUBAGENT_RESUME_MANIFEST_CONFIG_KEY,
   SUBAGENT_RESUME_ATTEMPT_CONFIG_KEY,
   SUBAGENT_PARENT_BATCH_CONFIG_KEY,
@@ -3445,24 +3446,6 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           );
         }
 
-        if (
-          reviewedApproval != null &&
-          batchContext.interruptedApproval === true
-        ) {
-          return persistOutput(
-            this.blockDirectCall({
-              call,
-              resolvedArgs,
-              reason:
-                'Previous tool result unavailable after interruption. Check completion before retrying.',
-              hookRegistry,
-              runId,
-              threadId,
-            }),
-            resolvedArgs
-          );
-        }
-
         if (preResult.decision === 'ask' || reviewedApproval != null) {
           if (this.humanInTheLoop?.enabled !== true) {
             // Fail closed when there is no foreground approval channel.
@@ -3753,6 +3736,24 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               effectiveCall.args as Record<string, unknown>
             );
           }
+          if (
+            reviewedApproval != null &&
+            batchContext.interruptedApproval === true
+          ) {
+            return persistOutput(
+              this.blockDirectCall({
+                call,
+                resolvedArgs,
+                reason:
+                  'Previous tool result unavailable after interruption. Check completion before retrying.',
+                hookRegistry,
+                runId,
+                threadId,
+              }),
+              resolvedArgs
+            );
+          }
+
           // 'approve' (or 'edit' after applying edits) → fall through
         }
       }
@@ -6718,6 +6719,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         ? undefined
         : (this.settledDirectResultsByBatch.get(batch) ??
           new Map<string, SettledDirectToolResult>());
+    // An inferred legacy owner identifies a reply, not a prior scheduling group.
+    const firstGroup = !pending && settledBatchResults?.size === 0;
     const cacheResult = (
       position: number,
       result: SettledDirectToolResult
@@ -6725,7 +6728,15 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       if (batch == null || settledBatchResults == null) {
         return;
       }
-      settledBatchResults.set(key(position), result);
+      const call = key(position);
+      settledBatchResults.set(call, result);
+      // A parallel resume can finish this call without supplying a reply.
+      // Its cached result must not claim a later event or input pause.
+      if (pending?.call === call) {
+        this.directResumes.set(batch, {
+          consumed: pending.next ?? pending.consumed,
+        });
+      }
       this.settledDirectResultsByBatch.set(batch, settledBatchResults);
     };
     const restoreResult = (
@@ -6848,7 +6859,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       if (
         !pending &&
         settledBatchResults != null &&
-        settledBatchResults.size > 0
+        config.configurable?.[TOOL_BATCH_REPLAY_KEY] != null
       ) {
         const replay = getToolBatchReplayState(config.configurable);
         const requests =
@@ -6872,15 +6883,20 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             0,
             pad.resume.length - (pad.nullResume === undefined ? 1 : 0)
           );
-          // A legacy question may be a later round of this same call.
-          // Without a trustworthy prefix, ask again instead of guessing.
-          if (requests == null && retained > 0) {
+          // Before any sibling finished, the prefix belongs to the
+          // waiting call, including an approval before its question.
+          // Otherwise ask again if the legacy prefix is ambiguous.
+          if (
+            requests == null &&
+            retained > 0 &&
+            settledBatchResults.size > 0
+          ) {
             discardReply();
             pending = { consumed: pad.resume.length };
           } else {
             pending = {
               call: position < 0 ? undefined : key(position),
-              consumed: retained,
+              consumed: requests == null ? 0 : retained,
             };
           }
         }
@@ -6933,7 +6949,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             deferred: deferred
               .map(key)
               .filter(
-                (id) => !pending || pending.deferred?.includes(id) === true
+                (id) =>
+                  firstGroup ||
+                    !pending ||
+                    pending.deferred?.includes(id) === true
               ),
           }),
           consumed:
@@ -7058,18 +7077,18 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
     // Interrupting group first. Wait for every sibling to settle before
     // propagating an interrupt so approved subagents cannot keep running in
     // the background while the parent exposes the next pending approval.
-    const interruptingResults = await runGroup(interruptingPositions);
-    /** A sibling may have tripped the run-wide breaker while another raised
-     * a GraphInterrupt. Safety failures take precedence over approval pauses
-     * regardless of input order. */
-    this.throwIfBreakerTripped(config);
-    const failed = failure(
-      interruptingPositions,
-      interruptingResults,
-      regularPositions
-    );
-    if (failed) {
-      const interruptingError: unknown = failed.reason;
+    let interruptingResults: PromiseSettledResult<SettledDirectToolResult>[];
+    try {
+      interruptingResults = await runGroup(interruptingPositions);
+      this.throwIfBreakerTripped(config);
+      const failed = failure(
+        interruptingPositions,
+        interruptingResults,
+        regularPositions
+      );
+      if (failed) throw failed.reason;
+    } catch (interruptingError) {
+      this.throwIfBreakerTripped(config);
       if (isGraphInterrupt(interruptingError)) {
         const controllers = new Set<
           NonNullable<ReplayableSubagentTool[typeof SUBAGENT_REPLAY_CONTROLLER]>
@@ -7090,6 +7109,19 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           string,
           SubagentResumeManifest['executions'][number]
         >();
+        // When the owner pauses again on a rebuilt Run, its siblings
+        // have not started yet. Keep their executions until they re-enter.
+        if (
+          pending?.call != null &&
+          settledBatchResults?.has(pending.call) === false
+        ) {
+          const saved = getSubagentResumeManifest(config.configurable);
+          for (const execution of saved?.executions ?? []) {
+            if (parentToolCallIds.has(execution.parentToolCallId)) {
+              executionsByParentCall.set(execution.parentToolCallId, execution);
+            }
+          }
+        }
         for (const controller of controllers) {
           const manifest = await controller.getResumeManifest?.(
             parentToolCallIds,

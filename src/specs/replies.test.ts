@@ -60,6 +60,7 @@ async function play(
 ) {
   const results: Record<string, string> = {};
   const pauses: string[] = [];
+  const waiting: (string | undefined)[] = [];
   const writes: string[] = [];
   const config = {
     version: 'v2' as const,
@@ -74,7 +75,7 @@ async function play(
         const tools = messages.filter(
           (m): m is ToolMessage =>
             m instanceof ToolMessage &&
-            (agentId !== 'worker' || m.name === 'ask')
+            (agentId !== 'worker' || m.name === 'ask' || m.name === 'write')
         );
         for (const m of tools) results[m.tool_call_id] = m.text;
         let seen = 0;
@@ -113,6 +114,14 @@ async function play(
     );
     const write = tool(
       ({ value }) => {
+        if (value === 'writeThenAsk') {
+          const result = askUserQuestion(
+            { question: value },
+            { toolCallId: value }
+          );
+          writes.push(value);
+          return result.answer;
+        }
         writes.push(value);
         return value;
       },
@@ -202,6 +211,11 @@ async function play(
     const pause = run.getInterrupt();
     if (!pause) break;
     const { payload, interruptId } = pause;
+    waiting.push(
+      pause.pendingInterrupts?.find(
+        (entry) => entry.payload.type === 'tool_approval'
+      )?.interruptId
+    );
     let reply: object;
     if (payload.type === 'ask_user_question' && payload.tool_call_id != null) {
       const id =
@@ -226,7 +240,7 @@ async function play(
     await run.resume(addressed ? { [interruptId]: reply } : reply, config);
   }
   expect(run.getInterrupt()).toBeUndefined();
-  return { pauses, results, writes };
+  return { pauses, results, writes, waiting };
 }
 
 it.each<Plan>([
@@ -359,23 +373,24 @@ it('starts the deferred question after the guarded approval', async () => {
   expect(results.next).toBe('for-next');
 });
 
-it('resumes a checkpoint that predates direct reply ownership', async () => {
-  class LegacySaver extends MemorySaver {
-    override async putWrites(...args: Parameters<MemorySaver['putWrites']>) {
-      for (const [channel, value] of args[1]) {
-        if (channel !== '__interrupt__') continue;
-        for (const entry of value as { value: unknown }[]) {
-          const payload = stripRunStepResumeState(entry.value) as {
-            [TOOL_BATCH_REPLAY_KEY]: { records: { direct?: unknown }[] };
-          };
-          for (const record of payload[TOOL_BATCH_REPLAY_KEY].records) {
-            delete record.direct;
-          }
+class LegacySaver extends MemorySaver {
+  override async putWrites(...args: Parameters<MemorySaver['putWrites']>) {
+    for (const [channel, value] of args[1]) {
+      if (channel !== '__interrupt__') continue;
+      for (const entry of value as { value: unknown }[]) {
+        const payload = stripRunStepResumeState(entry.value) as {
+          [TOOL_BATCH_REPLAY_KEY]: { records: { direct?: unknown }[] };
+        };
+        for (const record of payload[TOOL_BATCH_REPLAY_KEY].records) {
+          delete record.direct;
         }
       }
-      return super.putWrites(...args);
     }
+    return super.putWrites(...args);
   }
+}
+
+it('resumes a checkpoint that predates direct reply ownership', async () => {
   const ids = ['write1', 'write2', 'write3'];
   const { pauses, writes } = await play(
     { a: [ids] },
@@ -388,25 +403,31 @@ it('resumes a checkpoint that predates direct reply ownership', async () => {
   expect(writes).toEqual(ids);
 });
 
-it('finishes after an approval was saved but its result was lost', async () => {
-  class InterruptedSaver extends MemorySaver {
-    saved = false;
-    override async putWrites(...args: Parameters<MemorySaver['putWrites']>) {
-      await super.putWrites(...args);
-      const [config, writes, task] = args;
-      if (
-        !this.saved &&
-        writes.some(([channel]) => channel === '__interrupt__')
-      ) {
-        this.saved = true;
-        await super.putWrites(
-          config,
-          [['__resume__', [{ write1: { type: 'approve' } }]]],
-          task
-        );
-      }
+class InterruptedSaver extends MemorySaver {
+  constructor(
+    private readonly decision: t.ToolApprovalDecision = { type: 'approve' }
+  ) {
+    super();
+  }
+  saved = false;
+  override async putWrites(...args: Parameters<MemorySaver['putWrites']>) {
+    await super.putWrites(...args);
+    const [config, writes, task] = args;
+    if (
+      !this.saved &&
+      writes.some(([channel]) => channel === '__interrupt__')
+    ) {
+      this.saved = true;
+      await super.putWrites(
+        config,
+        [['__resume__', [{ write1: this.decision }]]],
+        task
+      );
     }
   }
+}
+
+it('finishes after an approval was saved but its result was lost', async () => {
   const { pauses, writes, results } = await play(
     { a: [['write1', 'write2']] },
     {
@@ -417,4 +438,55 @@ it('finishes after an approval was saved but its result was lost', async () => {
   expect(pauses).toEqual(['write1', 'write2']);
   expect(writes).toEqual(['write2']);
   expect(results.write1).toContain('Check completion');
+});
+
+it('keeps a sibling child approval open while a tool asks again', async () => {
+  const { waiting, pauses, writes } = await play(
+    { root: [['twice', 'child']], worker: [['write']] },
+    {
+      nested: 'child',
+      guarded: true,
+      decisions: { write: { type: 'approve' } },
+    }
+  );
+  expect(pauses).toEqual(['left', 'right', 'write']);
+  expect(waiting[0]).toBeDefined();
+  expect(waiting[1]).toBe(waiting[0]);
+  expect(writes).toEqual(['write']);
+});
+
+it('keeps the first event decision when a parallel question ends early', async () => {
+  const { pauses, writes } = await play(
+    { a: [['first']], b: [['unavailable', 'write']] },
+    { event: true, decisions: { write: { type: 'approve' } } }
+  );
+  expect(pauses).toEqual(['first', 'write']);
+  expect(writes).toEqual(['write']);
+});
+
+it('keeps the original rejection when the host retries a failed step', async () => {
+  const { results, writes } = await play(
+    { a: [['write1', 'write2']] },
+    {
+      saver: new InterruptedSaver({ type: 'reject', reason: 'policy' }),
+      decisions: { write1: { type: 'approve' }, write2: { type: 'approve' } },
+    }
+  );
+  expect(results.write1).toContain('policy');
+  expect(writes).toEqual(['write2']);
+});
+
+it('resumes a legacy question inside an approved tool beside another approval', async () => {
+  const { results, writes } = await play(
+    { a: [['writeThenAsk', 'write2']] },
+    {
+      saver: new LegacySaver(),
+      decisions: {
+        writeThenAsk: { type: 'approve' },
+        write2: { type: 'reject' },
+      },
+    }
+  );
+  expect(results.writeThenAsk).toBe('for-writeThenAsk');
+  expect(writes).toEqual(['writeThenAsk']);
 });
