@@ -9,6 +9,8 @@ export type ActivityLabelToolEntry = {
   dispatchedToolName?: string;
   toolInput: unknown;
   toolOutput?: unknown;
+  /** `'respond'` when the user replied to the approval card instead of approving — the tool did not run and `toolOutput` is the user's text. */
+  approvalDecision?: 'respond';
   error?: string;
   status: 'success' | 'error';
 };

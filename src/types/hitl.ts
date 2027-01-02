@@ -73,9 +73,11 @@ export interface ToolApprovalReviewConfig {
  * Note on hook semantics: `respond` does NOT fire the per-tool
  * `PostToolUse` hook (no real tool execution happened, so the
  * "post-tool" semantic doesn't apply). It DOES appear in the
- * `PostToolBatch` entry array with `status: 'success'` and the
- * user-supplied text as `toolOutput`, so batch-level audit /
- * convention hooks see the full set of outcomes.
+ * `PostToolBatch` entry array with `status: 'success'`, the
+ * user-supplied text as `toolOutput`, and `approvalDecision: 'respond'`
+ * marking the entry as not executed, so batch-level audit /
+ * convention hooks see the full set of outcomes without mistaking a
+ * user reply for a completed action.
  */
 export type ToolApprovalDecision =
   | { type: 'approve' }

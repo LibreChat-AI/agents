@@ -5344,6 +5344,7 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
               turn: this.toolUsageCount.get(entry.call.name) ?? 0,
               status: 'success',
               toolOutput: truncatedResponse,
+              approvalDecision: 'respond',
             });
             /**
              * Safe to dispatch immediately — unlike `blockEntry` which
