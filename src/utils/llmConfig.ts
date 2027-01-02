@@ -207,6 +207,9 @@ export const llmConfigs: Record<string, t.BuiltInLLMConfig | undefined> = {
     apiKey: process.env.PERPLEXITY_API_KEY,
     configuration: {
       baseURL: 'https://api.perplexity.ai/',
+      defaultHeaders: {
+        'X-Pplx-Integration': 'librechat',
+      },
     },
   },
 };
