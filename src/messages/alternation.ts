@@ -20,19 +20,21 @@ import {
 import { Providers } from '@/common';
 
 /**
- * Providers whose APIs specify strict user/assistant alternation. Mistral
- * rejects consecutive user turns outright. Bedrock's Converse API documents
- * the alternation requirement across many model families; enforcement varies
- * by family — Claude on Converse currently tolerates adjacent user turns
- * (verified live, 2026-07-28) — so the payload is normalized for all of them
- * rather than betting on per-family leniency. Anthropic's own Messages API,
- * OpenAI and Gemini all accept consecutive user turns, so they are
- * deliberately absent.
+ * Built-in providers whose APIs or routed backends specify strict
+ * user/assistant alternation (Bedrock Converse, Mistral, OpenRouter, DeepSeek,
+ * Moonshot, Google/Vertex AI). First-party OpenAI, Azure, Anthropic, and xAI
+ * accept consecutive user turns natively, so they are omitted here and
+ * normalized only when routed through a custom base URL or proxy.
  */
 export const strictAlternationProviders: ReadonlySet<Providers> = new Set([
   Providers.BEDROCK,
   Providers.MISTRAL,
   Providers.MISTRALAI,
+  Providers.OPENROUTER,
+  Providers.DEEPSEEK,
+  Providers.MOONSHOT,
+  Providers.GOOGLE,
+  Providers.VERTEXAI,
 ]);
 
 /**
@@ -89,7 +91,7 @@ function joinStringContents(
   const contents: string[] = [];
   for (let index = 0; index < endIndex; index++) {
     const content = messages[index].content as string;
-    if (contents.length === 0 && content === '') {
+    if (content === '') {
       continue;
     }
     contents.push(content);

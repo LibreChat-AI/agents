@@ -1,11 +1,14 @@
-import type { ProviderModelConstructor, ProviderName } from '@/types';
-import { requireInternalModule } from '@/lazyRequire';
-import type { ProviderFamily } from '../provider-registration';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
+import type { ProviderModelConstructor, ProviderName } from '@/types';
+import type { StrictAlternationTarget } from '@/llm/endpointUrls';
+import type { ProviderFamily } from '../provider-registration';
 import {
   getRegisteredChatModelClass,
+  providerRequiresStrictAlternation,
   registerBuiltInProviderLoader,
 } from '@/llm/providerRegistry';
+import { isCustomProviderEndpoint } from '@/llm/endpointUrls';
+import { requireInternalModule } from '@/lazyRequire';
 import { Providers } from '@/common';
 
 /**
@@ -35,27 +38,34 @@ function initializeBuiltInProvider(
   });
 }
 
-const fromOpenAI =
-  (name: string) => (): ProviderModelClass =>
-    (requireInternalModule<Record<string, ProviderModelClass>>('llm/openai/index'))[
-      name
-    ];
+const fromOpenAI = (name: string) => (): ProviderModelClass =>
+  requireInternalModule<Record<string, ProviderModelClass>>('llm/openai/index')[
+    name
+  ];
 
-initializeBuiltInProvider(Providers.XAI, fromOpenAI('ChatXAI'), { family: 'openai' });
-initializeBuiltInProvider(Providers.OPENAI, fromOpenAI('ChatOpenAI'), { family: 'openai' });
+initializeBuiltInProvider(Providers.XAI, fromOpenAI('ChatXAI'), {
+  family: 'openai',
+});
+initializeBuiltInProvider(Providers.OPENAI, fromOpenAI('ChatOpenAI'), {
+  family: 'openai',
+});
 initializeBuiltInProvider(Providers.AZURE, fromOpenAI('AzureChatOpenAI'), {
   family: 'openai',
 });
 initializeBuiltInProvider(
   Providers.VERTEXAI,
-  () => (requireInternalModule<typeof import('@/llm/vertexai')>('llm/vertexai/index')).ChatVertexAI,
-  { family: 'google' }
+  () =>
+    requireInternalModule<typeof import('@/llm/vertexai')>('llm/vertexai/index')
+      .ChatVertexAI,
+  { family: 'google', strictAlternation: true }
 );
 initializeBuiltInProvider(Providers.DEEPSEEK, fromOpenAI('ChatDeepSeek'), {
   family: 'openai',
+  strictAlternation: true,
 });
 const loadMistral = (): ProviderModelClass =>
-  (requireInternalModule<typeof import('@/llm/mistral')>('llm/mistral/index')).CustomChatMistralAI;
+  requireInternalModule<typeof import('@/llm/mistral')>('llm/mistral/index')
+    .CustomChatMistralAI;
 initializeBuiltInProvider(Providers.MISTRALAI, loadMistral, {
   family: 'mistral',
   strictAlternation: true,
@@ -66,36 +76,58 @@ initializeBuiltInProvider(Providers.MISTRAL, loadMistral, {
 });
 initializeBuiltInProvider(
   Providers.ANTHROPIC,
-  () => (requireInternalModule<typeof import('@/llm/anthropic')>('llm/anthropic/index')).CustomAnthropic,
+  () =>
+    requireInternalModule<typeof import('@/llm/anthropic')>(
+      'llm/anthropic/index'
+    ).CustomAnthropic,
   { family: 'anthropic', manualToolStream: true }
 );
 initializeBuiltInProvider(
   Providers.OPENROUTER,
   () =>
-    (requireInternalModule<typeof import('@/llm/openrouter')>('llm/openrouter/index')).ChatOpenRouter,
-  { family: 'openai' }
+    requireInternalModule<typeof import('@/llm/openrouter')>(
+      'llm/openrouter/index'
+    ).ChatOpenRouter,
+  { family: 'openai', strictAlternation: true }
 );
 initializeBuiltInProvider(
   Providers.BEDROCK,
   () =>
-    (requireInternalModule<typeof import('@/llm/bedrock')>('llm/bedrock/index'))
+    requireInternalModule<typeof import('@/llm/bedrock')>('llm/bedrock/index')
       .CustomChatBedrockConverse,
   { family: 'bedrock', manualToolStream: true, strictAlternation: true }
 );
 initializeBuiltInProvider(
   Providers.GOOGLE,
   () =>
-    (requireInternalModule<typeof import('@/llm/google')>('llm/google/index'))
+    requireInternalModule<typeof import('@/llm/google')>('llm/google/index')
       .CustomChatGoogleGenerativeAI,
-  { family: 'google' }
+  { family: 'google', strictAlternation: true }
 );
 initializeBuiltInProvider(Providers.MOONSHOT, fromOpenAI('ChatMoonshot'), {
   family: 'generic',
+  strictAlternation: true,
 });
 
 export const getChatModelClass = <P extends ProviderName>(
   provider: P
 ): ProviderModelConstructor<P> => getRegisteredChatModelClass(provider);
+
+/**
+ * True when consecutive user turns must be coalesced for this provider call:
+ * either the provider is registered with strict alternation, or a tolerant
+ * provider (OpenAI, Azure, Anthropic, xAI) is routed to a custom base URL or
+ * proxy whose backend may enforce strict role alternation.
+ */
+export function requiresStrictAlternation(
+  provider: ProviderName,
+  target?: StrictAlternationTarget
+): boolean {
+  return (
+    providerRequiresStrictAlternation(provider) ||
+    isCustomProviderEndpoint(provider, target)
+  );
+}
 
 export {
   getProviderFamily,
@@ -103,6 +135,7 @@ export {
   providerUsesManualToolStream,
   registerProvider,
 } from '@/llm/providerRegistry';
+export type { StrictAlternationTarget } from '@/llm/endpointUrls';
 export type {
   ProviderFamily,
   ProviderRegistrationOptions,

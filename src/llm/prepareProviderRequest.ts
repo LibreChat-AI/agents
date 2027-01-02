@@ -46,8 +46,8 @@ import { createToolHistoryPreparation } from '@/messages/toolHistoryProjection';
 import { flattenLegacyContent, isLegacyConvertible } from '@/messages/content';
 import { isAnthropicLike, isGoogleLike, isOpenAILike } from '@/utils/llm';
 import { annotateMessagesForLLM } from '@/tools/toolOutputReferences';
-import { providerRequiresStrictAlternation } from '@/llm/providers';
 import { hasComputerCallOutputMarker } from '@/utils/toolContent';
+import { requiresStrictAlternation } from '@/llm/providers';
 import { getProviderFamily } from '@/llm/providerRegistry';
 import { Providers } from '@/common';
 
@@ -839,7 +839,7 @@ export function prepareProviderRequest({
         : (message): boolean => isRunProduced.call(context, message)
     )
     : removePredecessorHandoffCue(handoffGrounded);
-  const preparedMessages = providerRequiresStrictAlternation(provider)
+  const preparedMessages = requiresStrictAlternation(provider, { model })
     ? coalesceAdjacentUserTurns(cued)
     : cued;
 

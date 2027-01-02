@@ -230,11 +230,11 @@ import { createCloudflareCodingToolBundle } from '@/tools/cloudflare';
 import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { calculateMaxToolCallInputChars } from '@/utils/truncation';
 import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
-import { providerRequiresStrictAlternation } from '@/llm/providers';
 import { stripSignedReasoning } from '@/llm/bedrock/reasoningRetry';
 import { buildSubagentToolParams } from '@/tools/SubagentTool';
 import { initializeLangfuseTracing } from '@/instrumentation';
 import { isRunStepResumeState } from '@/tools/runStepResume';
+import { requiresStrictAlternation } from '@/llm/providers';
 import { resolveLocalToolsForBinding } from '@/tools/local';
 import { getTruncationStopReason } from '@/llm/truncation';
 import { SearchCitations } from '@/tools/search/citations';
@@ -4617,49 +4617,6 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         }
       }
 
-      /**
-       * Mistral rejects consecutive user turns outright; Bedrock's Converse
-       * API documents strict user/assistant alternation across its model
-       * families, with enforcement varying by family (Claude on Converse
-       * currently tolerates the shape — verified live — but the payload is
-       * normalized for all of them rather than betting on leniency). Four
-       * sites can emit them — the `PostToolBatch` and `PreemptBoundary` hook
-       * boundaries (a consolidated context message followed by one
-       * `HumanMessage` per injected entry), a queue drain carrying more than
-       * one steer, and `run.ts`'s pre-stream context push onto a payload that
-       * already ends on a user turn.
-       *
-       * Normalized here, at the last provider-facing hop, rather than at any
-       * one boundary: the boundaries must keep per-message identity, because
-       * `additional_kwargs.source`/`skillName` drive steer rendering and the
-       * trailing-steer anchor downstream. Graph state and the host's
-       * persisted messages are untouched — this shapes only what goes on the
-       * wire, for the providers that actually care.
-       *
-       * Runs AFTER synthetic-context compaction: that pass can rewrite or
-       * drop messages, so coalescing has to see its output, and it is the
-       * last shaping step before the cache breakpoint is chosen.
-       */
-      if (providerRequiresStrictAlternation(agentContext.provider)) {
-        /**
-         * Wrapped like every other provider transform: the merged message is
-         * a NEW object, and without re-attachment the final pre-invoke
-         * measurement would drop both source turns' calibrated shares and
-         * recharge the merge at full raw estimate — enough to flip a
-         * just-fits payload (the synthetic-context compaction above binary
-         * searches to exactly that) into a spurious pre-invoke overflow. The
-         * merge keeps the first source's id, so the keyed branch re-attaches
-         * that origin; the absorbed turn's tokens are charged as new raw
-         * growth, which only ever under-estimates by less than the old
-         * behavior over-estimated.
-         */
-        const beforeCoalesce = finalMessages;
-        finalMessages = trackProviderMessageOrigins(
-          beforeCoalesce,
-          coalesceAdjacentUserTurns(beforeCoalesce)
-        );
-      }
-
       // Determine the prompt-cache strategy up front. Two distinct facts:
       //
       //   `providerPromptCacheEnabled` — prompt caching is on for this provider
@@ -4733,6 +4690,27 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             { runId: this.runId, agentId }
           );
         }
+      }
+
+      /**
+       * Normalize consecutive user turns for strict providers and custom
+       * non-first-party endpoints. Runs after synthetic-context compaction and
+       * orphan tool stripping (both can drop an intermediate assistant turn
+       * and leave two user turns adjacent) and before tail prompt-cache
+       * anchoring so the marker lands on the merged turn.
+       */
+      if (
+        requiresStrictAlternation(agentContext.provider, {
+          model: this.overrideModel ?? model,
+          clientOptions:
+            this.overrideModel != null ? undefined : agentContext.clientOptions,
+        })
+      ) {
+        const beforeCoalesce = finalMessages;
+        finalMessages = trackProviderMessageOrigins(
+          beforeCoalesce,
+          coalesceAdjacentUserTurns(beforeCoalesce)
+        );
       }
 
       // Place the single tail prompt-cache breakpoint LAST, after thinking
@@ -5381,8 +5359,20 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                         )
                       )
                       : candidate;
+                    const alternated = requiresStrictAlternation(
+                      fallbackProvider,
+                      {
+                        model: fallbackModel,
+                        clientOptions: fallbackClientOptions,
+                      }
+                    )
+                      ? trackProviderMessageOrigins(
+                        sanitized,
+                        coalesceAdjacentUserTurns(sanitized)
+                      )
+                      : sanitized;
                     const cached = applyServingTailCache(
-                      sanitized,
+                      alternated,
                       fallbackProvider,
                       fallbackClientOptions
                     );

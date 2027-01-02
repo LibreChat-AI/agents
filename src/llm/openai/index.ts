@@ -77,6 +77,10 @@ import {
   projectStableInstructions,
   supportsStableBreakpoint,
 } from '@/messages/stableInstructions';
+import {
+  isFirstPartyAzureEndpoint,
+  isOfficialOpenAIBaseURL,
+} from '@/llm/endpointUrls';
 import { registerProviderTextChunkConstructor } from '@/llm/providerTextChunk';
 import { createResponsesToolArgumentConverter } from './responseToolArguments';
 import { isReasoningModel, _convertMessagesToOpenAIParams } from './utils';
@@ -2000,16 +2004,14 @@ export class CustomAzureOpenAIClient extends AzureOpenAIClient {
   }
 }
 
-const OFFICIAL_OPENAI_HOSTNAME = 'api.openai.com';
-
 /**
  * Official OpenAI (api.openai.com) and Azure OpenAI Chat Completions streams
  * emit tool-call deltas strictly sequentially by index: once a delta for a
  * later index appears, a prior index's arguments never change. Stamping this
  * adapter lets the stream handler seal a prior call for eager execution the
  * moment the next call begins. OpenAI-compatible endpoints (custom baseURL)
- * must NOT be stamped — e.g. live Kimi/Moonshot streams revise prior-index
- * args after advancing — so callers gate on the wire endpoint, not the class.
+ * must NOT be stamped (e.g. live Kimi/Moonshot streams revise prior-index
+ * args after advancing), so callers gate on the wire endpoint, not the class.
  */
 function stampSequentialStreamedToolCallAdapter(
   message: BaseMessageChunk
@@ -2025,75 +2027,6 @@ function stampSequentialStreamedToolCallAdapter(
     };
   }
   return message;
-}
-
-function isOfficialOpenAIBaseURL(baseURL: string | null | undefined): boolean {
-  // The OpenAI SDK falls back to OPENAI_BASE_URL when the client has no
-  // explicit baseURL, so an unset constructor value can still route to an
-  // OpenAI-compatible endpoint.
-  const effectiveBaseURL =
-    baseURL != null && baseURL !== '' ? baseURL : process.env.OPENAI_BASE_URL;
-  if (effectiveBaseURL == null || effectiveBaseURL === '') {
-    return true;
-  }
-  // Compared through the URL parser rather than textually: it normalizes the
-  // host case and drops the default :443, both of which spell the same
-  // first-party endpoint, while keeping a lookalike host such as
-  // `api.openai.com.example.net` a distinct hostname. A non-default port is
-  // someone else's listener, so it stays proxied.
-  let parsed: URL;
-  try {
-    parsed = new URL(effectiveBaseURL);
-  } catch {
-    return false;
-  }
-  return (
-    parsed.protocol === 'https:' &&
-    parsed.hostname === OFFICIAL_OPENAI_HOSTNAME &&
-    parsed.port === ''
-  );
-}
-
-const AZURE_FIRST_PARTY_HOST_SUFFIXES = [
-  '.openai.azure.com',
-  '.cognitiveservices.azure.com',
-  '.api.cognitive.microsoft.com',
-] as const;
-
-/**
- * Azure OpenAI is first-party when requests resolve to an instance-name
- * endpoint or an *.openai.azure.com / *.cognitiveservices.azure.com /
- * regional *.api.cognitive.microsoft.com base path. A custom
- * `clientConfig.baseURL` or a non-Azure `azureOpenAIBasePath` routes through
- * a proxy or Azure-compatible endpoint whose stream contract is unknown, so
- * those are not stamped.
- */
-function isFirstPartyAzureEndpoint(args: {
-  baseURL: string | null | undefined;
-  azureOpenAIBasePath: string | undefined;
-}): boolean {
-  if (args.baseURL != null && args.baseURL !== '') {
-    return false;
-  }
-  if (args.azureOpenAIBasePath == null || args.azureOpenAIBasePath === '') {
-    return true;
-  }
-  // Parsed rather than matched textually, for the reason given on
-  // `isOfficialOpenAIBaseURL`: the host case carries no meaning, so an
-  // equivalent mixed-case spelling must not read as a proxy. Any port is
-  // accepted here, as the previous pattern did.
-  let parsed: URL;
-  try {
-    parsed = new URL(args.azureOpenAIBasePath);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'https:') {
-    return false;
-  }
-  return AZURE_FIRST_PARTY_HOST_SUFFIXES.some((suffix) =>
-    parsed.hostname.endsWith(suffix)
-  );
 }
 
 /**

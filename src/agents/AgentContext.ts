@@ -57,6 +57,7 @@ import {
   DEFAULT_RESERVE_RATIO,
   ORIGINAL_CONTENT_MAX_CHARS,
   clampCalibrationRatio,
+  coalesceAdjacentUserTurns,
   createPruneMessages,
   findLastIndex,
   getProviderMessageProvenance,
@@ -90,6 +91,7 @@ import { markStableInstructions } from '@/messages/stableInstructions';
 import { markProviderTextInput } from '@/protection/providerTextInput';
 import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { buildSummaryCarrierText } from '@/summarization/shared';
+import { requiresStrictAlternation } from '@/llm/providers';
 import { createSchemaOnlyTools } from '@/tools/schema';
 import { apportionTokenCounts } from '@/utils/tokens';
 import { isThinkingEnabled } from '@/llm/request';
@@ -1483,6 +1485,16 @@ export class AgentContext {
 
         if (summaryMessageFirst) {
           body = [this.buildSummaryHumanMessage(undefined), ...body];
+        }
+        if (
+          promptCacheProvider == null &&
+          !bedrockCache &&
+          (summaryMessageFirst || hasSummaryBody) &&
+          requiresStrictAlternation(this.provider, {
+            clientOptions: this.clientOptions,
+          })
+        ) {
+          body = coalesceAdjacentUserTurns(body);
         }
         // The conversation block gets a breakpoint only while one is left after
         // tools, the stable block and the markers already in the body.
