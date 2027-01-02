@@ -19,6 +19,7 @@ import type { ExactTokenCountCache } from '@/llm/contextPressureMeter';
 import type * as t from '@/types';
 import {
   addTailCacheControl,
+  hasVolatileCacheBlock,
   isSyntheticMetaMessage,
   addBedrockTailCacheControl,
   isNovaModelId,
@@ -45,6 +46,18 @@ import {
   resolveEffectiveToolDefinition,
 } from '@/tools/CallerCapabilities';
 import {
+  DEFAULT_RESERVE_RATIO,
+  ORIGINAL_CONTENT_MAX_CHARS,
+  clampCalibrationRatio,
+  coalesceAdjacentUserTurns,
+  shouldPreserveCoalescedBlocks,
+  createPruneMessages,
+  findLastIndex,
+  getProviderMessageProvenance,
+  isSyntheticProviderContextMessage,
+  syncBudgetDerivedFields,
+} from '@/messages';
+import {
   bindableToolNames,
   filterBindableTools,
   isProgrammaticRunnerAutoBound,
@@ -53,17 +66,6 @@ import {
   resolveLocalImplementationNames,
   resolveLocalToolRegistry,
 } from '@/tools/local/resolveLocalExecutionTools';
-import {
-  DEFAULT_RESERVE_RATIO,
-  ORIGINAL_CONTENT_MAX_CHARS,
-  clampCalibrationRatio,
-  coalesceAdjacentUserTurns,
-  createPruneMessages,
-  findLastIndex,
-  getProviderMessageProvenance,
-  isSyntheticProviderContextMessage,
-  syncBudgetDerivedFields,
-} from '@/messages';
 import {
   ANTHROPIC_TOOL_TOKEN_MULTIPLIER,
   DEFAULT_TOOL_TOKEN_MULTIPLIER,
@@ -313,6 +315,9 @@ const MAX_SUMMARIZATION_FAILURES = 3;
 function isProviderContextMessage(message: BaseMessage): boolean {
   if (isSyntheticProviderContextMessage(message)) {
     return true;
+  }
+  if (hasVolatileCacheBlock(message)) {
+    return false;
   }
   const parts = getProviderMessageProvenance(message)?.parts ?? [];
   return (
@@ -1437,9 +1442,18 @@ export class AgentContext {
           this._summaryLocation === 'user_message' &&
           this.hasSummary();
 
+        const strictAlternation = requiresStrictAlternation(this.provider, {
+          clientOptions: this.clientOptions,
+        });
+        const coalesceOptions = {
+          separateBlocks: shouldPreserveCoalescedBlocks(
+            this.provider,
+            this.useLegacyContent
+          ),
+        };
+
         if (anchorsOnUser) {
-          return [
-            ...(systemMessage ? [systemMessage] : []),
+          let body = [
             ...(summaryMessageFirst
               ? [this.buildSummaryHumanMessage(undefined)]
               : []),
@@ -1452,6 +1466,10 @@ export class AgentContext {
               ttl: this.getPromptCacheTtl(promptCacheProvider),
             }),
           ];
+          if (strictAlternation) {
+            body = coalesceAdjacentUserTurns(body, coalesceOptions);
+          }
+          return systemMessage ? [systemMessage, ...body] : body;
         }
 
         const bodyWithSummary =
@@ -1475,7 +1493,8 @@ export class AgentContext {
         if (
           promptCacheProvider != null &&
           dynamicTail.length === 0 &&
-          body.length >= 2
+          (body.length >= 2 ||
+            (body.length === 1 && hasVolatileCacheBlock(body[0])))
         ) {
           body = addTailCacheControl(
             body,
@@ -1485,16 +1504,6 @@ export class AgentContext {
 
         if (summaryMessageFirst) {
           body = [this.buildSummaryHumanMessage(undefined), ...body];
-        }
-        if (
-          promptCacheProvider == null &&
-          !bedrockCache &&
-          (summaryMessageFirst || hasSummaryBody) &&
-          requiresStrictAlternation(this.provider, {
-            clientOptions: this.clientOptions,
-          })
-        ) {
-          body = coalesceAdjacentUserTurns(body);
         }
         // The conversation block gets a breakpoint only while one is left after
         // tools, the stable block and the markers already in the body.
@@ -1525,6 +1534,9 @@ export class AgentContext {
           (stablePoints > 0 ? 0 : toolPoints);
         if (bedrockCache && excess > 0) {
           body = dropEarliestCachePoints(body, excess);
+        }
+        if (strictAlternation) {
+          body = coalesceAdjacentUserTurns(body, coalesceOptions);
         }
         return system ? [system, ...body] : body;
       })

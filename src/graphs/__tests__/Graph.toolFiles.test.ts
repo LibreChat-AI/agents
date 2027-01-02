@@ -3,10 +3,13 @@ import { tool } from '@langchain/core/tools';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
+import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { AgentContext } from '@/agents/AgentContext';
 import { ToolNode } from '@/tools/ToolNode';
 import { Providers } from '@/common';
 import { Run } from '@/run';
+
+pinFirstPartyOpenAIEnv();
 
 type Block = Exclude<ToolMessage['content'], string>[number];
 

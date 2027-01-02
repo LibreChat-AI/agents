@@ -24,12 +24,15 @@ import {
   SUBAGENT_CONTEXT_VERSION,
 } from '@/common';
 import { SubagentExecutor } from '../subagent/SubagentExecutor';
+import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { OMITTED_IMAGE_TEXT } from '@/messages/vision';
 import { StandardGraph } from '@/graphs/Graph';
 import { HandlerRegistry } from '@/events';
 import { FakeChatModel } from '@/llm/fake';
 import { HookRegistry } from '@/hooks';
 import { createGraph } from '@/graphs';
+
+pinFirstPartyOpenAIEnv();
 
 const toolDefinition: LCTool = {
   name: 'inspect_file',

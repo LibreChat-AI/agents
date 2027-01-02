@@ -13,11 +13,13 @@ import {
   addBedrockTailCacheControl,
 } from '@/messages/cache';
 import { buildSummaryCarrierText } from '@/summarization/shared';
+import { pinFirstPartyOpenAIEnv } from '@/test/openaiEnv';
 import { createTokenCounter } from '@/utils/tokens';
 import { Constants, Providers } from '@/common';
 import { AgentContext } from '../AgentContext';
 
 describe('AgentContext', () => {
+  pinFirstPartyOpenAIEnv();
   type TestSystemContentBlock =
     | {
         type: 'text';
@@ -472,8 +474,11 @@ describe('AgentContext', () => {
       expect(first.slice(1).map((message) => message.content)).toEqual([
         'Q1',
         [{ type: 'text', text: 'A1' }, point],
-        'Tail one',
-        [{ type: 'text', text: 'Q2' }, point],
+        [
+          { type: 'text', text: 'Tail one' },
+          { type: 'text', text: 'Q2' },
+          point,
+        ],
       ]);
       expect(JSON.stringify(second.slice(0, 3))).toBe(
         JSON.stringify(first.slice(0, 3))
@@ -702,7 +707,7 @@ describe('AgentContext', () => {
           );
           /** The newest history point of the previous request, before its moved tail. */
           const history = marks(before)
-            .filter((index) => index < before.length - 2)
+            .filter((index) => index < before.length - 1)
             .pop()!;
 
           expect(before[history].getType()).toBe('ai');
@@ -710,7 +715,9 @@ describe('AgentContext', () => {
           expect(prefix(after, history)).toEqual(prefix(before, history));
           /** The newer point writes the history for the next turn; the last one the question. */
           expect(marks(after)).toContain(after.length - 1);
-          expect(after[after.length - 2].content).toBe('Per-turn context');
+          expect(after[after.length - 1].content).toEqual(
+            expect.arrayContaining([{ type: 'text', text: 'Per-turn context' }])
+          );
         }
       );
 
@@ -724,7 +731,7 @@ describe('AgentContext', () => {
           new HumanMessage('Q1'),
         ]);
 
-        expect(marks(result)).toEqual([0, 2, 4]);
+        expect(marks(result)).toEqual([0, 2, 3]);
       });
     });
 
@@ -770,9 +777,7 @@ describe('AgentContext', () => {
               cache_control: breakpoint,
             },
           ]);
-          expect(result.slice(1).map((m) => m.content)).toContain(
-            'Per-turn context'
-          );
+          expect(JSON.stringify(result.slice(1))).toContain('Per-turn context');
           expect(
             JSON.stringify(result).match(/"cache_control"/g)!.length
           ).toBeLessThanOrEqual(3);
@@ -929,8 +934,8 @@ describe('AgentContext', () => {
           { type: 'text', text: 'A1' },
           { cachePoint: { type: 'default', ttl: '1h' } },
         ],
-        'Tail one',
         [
+          { type: 'text', text: 'Tail one' },
           { type: 'text', text: 'Q2' },
           { cachePoint: { type: 'default', ttl: '1h' } },
         ],
@@ -985,9 +990,10 @@ describe('AgentContext', () => {
           cache_control: { type: 'ephemeral', ttl: '1h' },
         },
       ]);
-      expect(result[1].content).toBe('Hello');
-      expect(result[2].content).toBe('Dynamic instructions');
-      expect(result[3].content).toEqual([
+      expect(result).toHaveLength(2);
+      expect(result[1].content).toEqual([
+        { type: 'text', text: 'Hello' },
+        { type: 'text', text: 'Dynamic instructions' },
         {
           type: 'text',
           text: 'Second',
@@ -1022,12 +1028,12 @@ describe('AgentContext', () => {
         new HumanMessage('First'),
         new HumanMessage('Second'),
       ]);
-      const secondContent = result[2].content as TestSystemContentBlock[];
+      const secondContent = result[0].content as TestSystemContentBlock[];
 
-      expect(result).toHaveLength(3);
-      expect(result[0].content).toBe('First');
-      expect(result[1].content).toBe('Dynamic only');
-      expect(secondContent[0]).toMatchObject({
+      expect(result).toHaveLength(1);
+      expect(secondContent[0]).toEqual({ type: 'text', text: 'First' });
+      expect(secondContent[1]).toEqual({ type: 'text', text: 'Dynamic only' });
+      expect(secondContent[2]).toMatchObject({
         type: 'text',
         text: 'Second',
         cache_control: { type: 'ephemeral' },
@@ -1055,9 +1061,10 @@ describe('AgentContext', () => {
         new HumanMessage('Second'),
       ]);
 
-      expect(result[1].content).toBe('First');
-      expect(result[2].content).toBe('Dynamic instructions');
-      expect(result[3].content).toEqual([
+      expect(result).toHaveLength(2);
+      expect(result[1].content).toEqual([
+        { type: 'text', text: 'First' },
+        { type: 'text', text: 'Dynamic instructions' },
         {
           type: 'text',
           text: 'Second',
@@ -1083,8 +1090,11 @@ describe('AgentContext', () => {
         new HumanMessage('Latest'),
       ]);
 
-      expect(result[1].content).toBe('Latest');
-      expect(result[2].content).toBe('Dynamic instructions');
+      expect(result).toHaveLength(2);
+      expect(result[1].content).toEqual([
+        { type: 'text', text: 'Latest' },
+        { type: 'text', text: 'Dynamic instructions' },
+      ]);
     });
 
     it('caches stable Anthropic history before dynamic instructions', async () => {
@@ -1294,8 +1304,9 @@ describe('AgentContext', () => {
         text: 'Stable assistant history',
         cache_control: { type: 'ephemeral' },
       });
-      expect(result[3].content).toBe('Dynamic instructions');
-      expect(result[4].content).toEqual([
+      expect(result).toHaveLength(4);
+      expect(result[3].content).toEqual([
+        { type: 'text', text: 'Dynamic instructions' },
         {
           type: 'text',
           text: 'Latest',
@@ -1337,10 +1348,12 @@ describe('AgentContext', () => {
         }),
       ]);
 
-      expect(result[1].content).toBe('Use the tool');
-      expect(result[2].content).toBe('Dynamic instructions');
-      expect((result[3] as AIMessage).tool_calls?.[0]?.id).toBe('call_1');
-      expect(result[4].getType()).toBe('tool');
+      expect(result[1].content).toEqual([
+        { type: 'text', text: 'Use the tool' },
+        { type: 'text', text: 'Dynamic instructions' },
+      ]);
+      expect((result[2] as AIMessage).tool_calls?.[0]?.id).toBe('call_1');
+      expect(result[3].getType()).toBe('tool');
     });
 
     it('keeps OpenRouter stable history cacheable before dynamic tool-follow-up context', async () => {
@@ -1385,10 +1398,12 @@ describe('AgentContext', () => {
         text: 'Earlier assistant response',
         cache_control: { type: 'ephemeral' },
       });
-      expect(result[3].content).toBe('Dynamic instructions');
-      expect(result[4].content).toBe('Use the tool');
-      expect((result[5] as AIMessage).tool_calls?.[0]?.id).toBe('call_1');
-      expect(result[6].getType()).toBe('tool');
+      expect(result[3].content).toEqual([
+        { type: 'text', text: 'Dynamic instructions' },
+        { type: 'text', text: 'Use the tool' },
+      ]);
+      expect((result[4] as AIMessage).tool_calls?.[0]?.id).toBe('call_1');
+      expect(result[5].getType()).toBe('tool');
     });
 
     it('keeps OpenRouter dynamic context on latest no-tool turn after mixed prior turns', async () => {
@@ -1439,8 +1454,9 @@ describe('AgentContext', () => {
         text: '4',
         cache_control: { type: 'ephemeral' },
       });
-      expect(result[7].content).toBe('Dynamic instructions');
-      expect(result[8].content).toEqual([
+      expect(result).toHaveLength(8);
+      expect(result[7].content).toEqual([
+        { type: 'text', text: 'Dynamic instructions' },
         {
           type: 'text',
           text: 'Now answer without tools',
@@ -1465,9 +1481,14 @@ describe('AgentContext', () => {
         new HumanMessage('First'),
         new HumanMessage('Second'),
       ]);
-      const secondContent = result[2].content as TestSystemContentBlock[];
-      expect(result[1].content).toBe('First');
-      expect(secondContent[0]).toHaveProperty('cache_control');
+      const mergedContent = result[1].content as TestSystemContentBlock[];
+      expect(result).toHaveLength(2);
+      expect(mergedContent[0]).toEqual({ type: 'text', text: 'First' });
+      expect(mergedContent[1]).toMatchObject({
+        type: 'text',
+        text: 'Second',
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      });
     });
 
     it('places OpenRouter user-message summaries after the first stable message', async () => {
@@ -1488,15 +1509,17 @@ describe('AgentContext', () => {
         new HumanMessage('Second'),
       ]);
 
-      expect(result[1].content).toBe('First');
-      expect(result[2].content).toContain('Rotating summary');
-      expect(result[3].content).toEqual([
-        {
-          type: 'text',
-          text: 'Second',
-          cache_control: { type: 'ephemeral', ttl: '1h' },
-        },
-      ]);
+      expect(result).toHaveLength(2);
+      const blocks = result[1].content as TestSystemContentBlock[];
+      expect(blocks[0]).toEqual({ type: 'text', text: 'First' });
+      expect('text' in blocks[1] ? blocks[1].text : '').toContain(
+        'Rotating summary'
+      );
+      expect(blocks[2]).toEqual({
+        type: 'text',
+        text: 'Second',
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      });
     });
 
     it.each([Providers.ANTHROPIC, Providers.OPENROUTER])(

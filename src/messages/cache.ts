@@ -137,7 +137,11 @@ function deepCloneContent<T extends string | MessageContentComplex[]>(
   }
   if (Array.isArray(content)) {
     return content.map((block) => {
-      if (typeof block !== 'object' || block == null || isProxy(block)) {
+      if (
+        typeof block !== 'object' ||
+        (block as unknown) == null ||
+        isProxy(block)
+      ) {
         return block;
       }
       try {
@@ -357,12 +361,15 @@ export function addCacheControl<T extends AnthropicMessage | BaseMessage>(
           modified = true;
           continue; // skip cache point blocks
         }
-        const cloned = { ...block };
+        const volatile = isVolatileCacheBlock(block);
+        const cloned = volatile
+          ? markVolatileCacheBlock({ ...block })
+          : { ...block };
         if ('cache_control' in cloned) {
           delete (cloned as Record<string, unknown>).cache_control;
           modified = true;
         }
-        if ('type' in cloned && cloned.type === 'text') {
+        if (!volatile && 'type' in cloned && cloned.type === 'text') {
           lastTextIndex = workingContent.length;
         }
         workingContent.push(cloned as MessageContentComplex);
@@ -426,13 +433,47 @@ function hasOwnCacheControl(block: unknown): boolean {
   );
 }
 
-/** A copy of `block` without its `cache_control` key. */
+/** A copy of `block` without its `cache_control` key, preserving volatile block flags. */
 function withoutCacheControl(
   block: MessageContentComplex
 ): MessageContentComplex {
   const copy = { ...block } as Record<string, unknown>;
   delete copy.cache_control;
-  return copy as MessageContentComplex;
+  return isVolatileCacheBlock(block)
+    ? markVolatileCacheBlock(copy as MessageContentComplex)
+    : (copy as MessageContentComplex);
+}
+
+const VOLATILE_CACHE_BLOCK = Symbol.for('@librechat/agents/volatileCacheBlock');
+
+/**
+ * Tags a content block inside a coalesced user message as originating from a
+ * synthetic/meta turn so prompt-cache placement anchors before it without
+ * leaking any field onto the wire.
+ */
+export function markVolatileCacheBlock<T extends object>(block: T): T {
+  Object.defineProperty(block, VOLATILE_CACHE_BLOCK, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+  return block;
+}
+
+/** Whether a content block came from a volatile synthetic/meta source. */
+export function isVolatileCacheBlock(block: unknown): boolean {
+  if (typeof block !== 'object' || block == null || isProxy(block)) {
+    return false;
+  }
+  return (block as Record<PropertyKey, unknown>)[VOLATILE_CACHE_BLOCK] === true;
+}
+
+/** Whether a message carries any volatile synthetic/meta content block. */
+export function hasVolatileCacheBlock(message: MessageWithContent): boolean {
+  return (
+    Array.isArray(message.content) &&
+    message.content.some((block) => isVolatileCacheBlock(block))
+  );
 }
 
 const NON_WHITESPACE = /\S/;
@@ -571,11 +612,12 @@ export function addTailCacheControl<T extends AnthropicMessage | BaseMessage>(
           continue;
         }
         let next = block;
+        const volatile = isVolatileCacheBlock(block);
         if (hasOwnCacheControl(block)) {
           next = withoutCacheControl(block);
           changed ??= src.slice(0, j);
         }
-        if (canPlaceMarker && isTailCacheableBlock(next)) {
+        if (canPlaceMarker && !volatile && isTailCacheableBlock(next)) {
           tailIndex = changed?.length ?? j;
         }
         changed?.push(next);
@@ -716,13 +758,16 @@ function addCacheControlToRecentMessages<
           continue;
         }
 
-        const cloned = { ...block };
+        const volatile = isVolatileCacheBlock(block);
+        const cloned = volatile
+          ? markVolatileCacheBlock({ ...block })
+          : { ...block };
         if ('cache_control' in cloned) {
           delete (cloned as Record<string, unknown>).cache_control;
           modified = true;
         }
 
-        if ('type' in cloned && cloned.type === 'text') {
+        if (!volatile && 'type' in cloned && cloned.type === 'text') {
           const text = (cloned as { text?: string }).text;
           if (text != null && text.trim() !== '') {
             lastNonEmptyTextIndex = workingContent.length;
@@ -796,7 +841,11 @@ export function addCacheControlToStablePrefixMessages<
 function hasAnthropicCacheControl(content: MessageContentComplex[]): boolean {
   for (let i = 0; i < content.length; i++) {
     const block = content[i];
-    if (typeof block !== 'object' || block == null || isProxy(block)) {
+    if (
+      typeof block !== 'object' ||
+      (block as unknown) == null ||
+      isProxy(block)
+    ) {
       continue;
     }
     try {
@@ -960,13 +1009,16 @@ export function addBedrockCacheControl<
           modified = true;
           continue;
         }
-        const cloned = { ...block };
+        const volatile = isVolatileCacheBlock(block);
+        const cloned = volatile
+          ? markVolatileCacheBlock({ ...block })
+          : { ...block };
         if ('cache_control' in cloned) {
           delete (cloned as Record<string, unknown>).cache_control;
           modified = true;
         }
         const type = (cloned as { type?: string }).type;
-        if (type === ContentTypes.TEXT || type === 'text') {
+        if (!volatile && (type === ContentTypes.TEXT || type === 'text')) {
           const text = (cloned as { text?: string }).text;
           if (text != null && text.trim() !== '') {
             lastNonEmptyTextIndex = workingContent.length;
@@ -1167,11 +1219,12 @@ export function addBedrockTailCacheControl<
           canPlaceCachePoint = false;
         }
         let next = block;
+        const volatile = isVolatileCacheBlock(block);
         if (hasOwnCacheControl(block)) {
           next = withoutCacheControl(block);
           changed ??= src.slice(0, j);
         }
-        if (canPlaceCachePoint && isNonEmptyTextBlock(next)) {
+        if (canPlaceCachePoint && !volatile && isNonEmptyTextBlock(next)) {
           lastNonEmptyTextIndex = changed?.length ?? j;
         }
         changed?.push(next);

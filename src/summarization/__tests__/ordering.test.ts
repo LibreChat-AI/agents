@@ -139,18 +139,52 @@ describe.each([Providers.ANTHROPIC, Providers.OPENROUTER] as const)(
             const projected =
               await agentContext.systemRunnable!.invoke(retained);
 
-            expect(
-              projected.map((message) => [message.getType(), message.text])
-            ).toEqual([
-              ['system', stableInstructions],
-              ...(additionalInstructions
-                ? [['human', additionalInstructions]]
-                : []),
-              ['human', buildSummaryCarrierText(checkpoint)],
-              ...messages
-                .slice(retainedStart)
-                .map((message) => [message.getType(), message.text]),
-            ]);
+            if (provider === Providers.OPENROUTER) {
+              const openingBlocks = [
+                ...(additionalInstructions
+                  ? [{ type: 'text', text: additionalInstructions }]
+                  : []),
+                { type: 'text', text: buildSummaryCarrierText(checkpoint) },
+                ...(retained.length > 0
+                  ? [{ type: 'text', text: retained[0].text }]
+                  : []),
+              ];
+              expect(projected.map((message) => message.getType())).toEqual([
+                'system',
+                'human',
+                ...messages
+                  .slice(retainedStart + (retained.length > 0 ? 1 : 0))
+                  .map((message) => message.getType()),
+              ]);
+              expect(projected[0].text).toBe(stableInstructions);
+              expect(projected[1].content).toEqual(
+                openingBlocks.length === 1
+                  ? openingBlocks[0].text
+                  : openingBlocks
+              );
+              expect(
+                projected
+                  .slice(2)
+                  .map((message) => [message.getType(), message.text])
+              ).toEqual(
+                messages
+                  .slice(retainedStart + (retained.length > 0 ? 1 : 0))
+                  .map((message) => [message.getType(), message.text])
+              );
+            } else {
+              expect(
+                projected.map((message) => [message.getType(), message.text])
+              ).toEqual([
+                ['system', stableInstructions],
+                ...(additionalInstructions
+                  ? [['human', additionalInstructions]]
+                  : []),
+                ['human', buildSummaryCarrierText(checkpoint)],
+                ...messages
+                  .slice(retainedStart)
+                  .map((message) => [message.getType(), message.text]),
+              ]);
+            }
             expect(cacheAnchors(projected)).toEqual(
               retained.length > 0
                 ? [stableInstructions, 'A4']
@@ -170,9 +204,17 @@ describe.each([Providers.ANTHROPIC, Providers.OPENROUTER] as const)(
       });
       const messages = history();
       const before = await agentContext.systemRunnable!.invoke(messages);
-      expect(before.map((message) => message.text)).toContain(
-        `${dynamicInstructions}\n\n## Conversation Summary\n\n${priorSummary}`
-      );
+      if (provider === Providers.OPENROUTER) {
+        expect(JSON.stringify(before)).toContain(
+          JSON.stringify(
+            `${dynamicInstructions}\n\n## Conversation Summary\n\n${priorSummary}`
+          )
+        );
+      } else {
+        expect(before.map((message) => message.text)).toContain(
+          `${dynamicInstructions}\n\n## Conversation Summary\n\n${priorSummary}`
+        );
+      }
 
       const result = await node.invoke({
         messages,
@@ -184,23 +226,53 @@ describe.each([Providers.ANTHROPIC, Providers.OPENROUTER] as const)(
 
       expect(stream).toHaveBeenCalledTimes(1);
       expect(stream.mock.calls[0][0].at(-1)?.text).not.toContain(priorSummary);
-      expect(stream.mock.calls[0][0].at(-1)?.text).toContain('already present in the request prefix');
-      expect(stream.mock.calls[0][0].slice(0, -1).map(message => message.text).join('')).toContain(priorSummary);
+      expect(stream.mock.calls[0][0].at(-1)?.text).toContain(
+        'already present in the request prefix'
+      );
+      expect(
+        stream.mock.calls[0][0]
+          .slice(0, -1)
+          .map((message) => message.text)
+          .join('')
+      ).toContain(priorSummary);
       expect(agentContext.getSummaryText()).toBe(checkpoint);
       const retained = messagesStateReducer(messages, result.messages!);
       expect(retained).toEqual(messages.slice(4));
       const projected = await agentContext.systemRunnable!.invoke(retained);
-      expect(
-        projected.map((message) => [message.getType(), message.text])
-      ).toEqual([
-        ['system', stableInstructions],
-        ['human', dynamicInstructions],
-        ['human', buildSummaryCarrierText(checkpoint)],
-        ['human', 'H3'],
-        ['ai', 'A3'],
-        ['human', 'H4'],
-        ['ai', 'A4'],
-      ]);
+      if (provider === Providers.OPENROUTER) {
+        expect(projected.map((message) => message.getType())).toEqual([
+          'system',
+          'human',
+          'ai',
+          'human',
+          'ai',
+        ]);
+        expect(projected[0].text).toBe(stableInstructions);
+        expect(projected[1].content).toEqual([
+          { type: 'text', text: dynamicInstructions },
+          { type: 'text', text: buildSummaryCarrierText(checkpoint) },
+          { type: 'text', text: 'H3' },
+        ]);
+        expect(
+          projected.slice(2).map((message) => [message.getType(), message.text])
+        ).toEqual([
+          ['ai', 'A3'],
+          ['human', 'H4'],
+          ['ai', 'A4'],
+        ]);
+      } else {
+        expect(
+          projected.map((message) => [message.getType(), message.text])
+        ).toEqual([
+          ['system', stableInstructions],
+          ['human', dynamicInstructions],
+          ['human', buildSummaryCarrierText(checkpoint)],
+          ['human', 'H3'],
+          ['ai', 'A3'],
+          ['human', 'H4'],
+          ['ai', 'A4'],
+        ]);
+      }
       expect(cacheAnchors(projected)).toEqual([stableInstructions, 'A4']);
     });
   }

@@ -6,6 +6,8 @@
  * OpenAI primary that failed after a boundary injected two human turns hands
  * the same array to a Bedrock fallback, which rejects consecutive user turns.
  */
+import { z } from 'zod';
+import { tool } from '@langchain/core/tools';
 import { RunnableLambda } from '@langchain/core/runnables';
 import { convertMessagesToResponsesInput } from '@langchain/openai';
 import {
@@ -18,11 +20,26 @@ import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager
 import type { ChatGenerationChunk } from '@langchain/core/outputs';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
+import {
+  addBedrockTailCacheControl,
+  addTailCacheControl,
+  isSyntheticMetaMessage,
+} from '@/messages/cache';
+import { _convertMessagesToAnthropicPayload } from '@/llm/anthropic/utils/message_inputs';
+import {
+  isFirstPartyAzureEndpoint,
+  isOfficialOpenAIBaseURL,
+} from '@/llm/endpointUrls';
+import { _convertMessagesToOpenAIParams } from '@/llm/openai/utils';
+import { convertToConverseMessages } from '@/llm/bedrock/utils';
+import { requiresStrictAlternation } from '@/llm/providers';
 import { formatAgentMessages } from '@/messages/format';
 import { AgentContext } from '@/agents/AgentContext';
 import { ContentTypes, Providers } from '@/common';
+import { StandardGraph } from '@/graphs/Graph';
 import { FakeChatModel } from '@/llm/fake';
 import { attemptInvoke } from './invoke';
+import * as init from '@/llm/init';
 
 class CapturingChatModel extends FakeChatModel {
   readonly invocations: BaseMessage[][] = [];
@@ -117,7 +134,10 @@ describe('attemptInvoke alternation funnel', () => {
   it('coalesces adjacent user turns when the serving provider is strict', async () => {
     const sent = await invokeAs(Providers.BEDROCK);
     expect(sent.map((m) => m.getType())).toEqual(['human', 'ai', 'human']);
-    expect(sent[2].content).toBe('hook context\n\nsteer');
+    expect(sent[2].content).toEqual([
+      { type: 'text', text: 'hook context' },
+      { type: 'text', text: 'steer' },
+    ]);
   });
 
   it('leaves the payload alone for a tolerant provider', async () => {
@@ -144,7 +164,10 @@ describe('attemptInvoke alternation funnel', () => {
       'ai',
       'human',
     ]);
-    expect(model.invocations[0][2].content).toBe('hook context\n\nsteer');
+    expect(model.invocations[0][2].content).toEqual([
+      { type: 'text', text: 'hook context' },
+      { type: 'text', text: 'steer' },
+    ]);
   });
 
   it.each([
@@ -189,7 +212,18 @@ describe('attemptInvoke alternation funnel', () => {
       );
       const sent = await invokeAs(provider, messages, modelOptions);
       expect(sent.map((m) => m.getType())).toEqual(['human']);
-      expect(sent[0].content).toBe('Turn 1 prompt\n\nTurn 2 after stop');
+      const expectsBlocks =
+        provider === Providers.ANTHROPIC ||
+        provider === Providers.OPENROUTER ||
+        provider === Providers.BEDROCK;
+      expect(sent[0].content).toEqual(
+        expectsBlocks
+          ? [
+            { type: 'text', text: 'Turn 1 prompt' },
+            { type: 'text', text: 'Turn 2 after stop' },
+          ]
+          : 'Turn 1 prompt\n\nTurn 2 after stop'
+      );
     }
   );
 
@@ -462,5 +496,535 @@ describe('attemptInvoke alternation funnel', () => {
     ]);
     expect(sentNamed[2]).toBeInstanceOf(ToolMessage);
     expect((sentNamed[2] as ToolMessage).tool_call_id).toBe('call_1');
+  });
+
+  it('keeps Azure Responses API first-party URLs uncoalesced without changing tool-call stamping', () => {
+    const azureResponsesUrl = 'https://my-instance.openai.azure.com/openai/v1';
+    const azureCogUrl =
+      'https://my-instance.cognitiveservices.azure.com/openai/v1';
+    const proxyUrl = 'https://proxy.example.com/openai/v1';
+
+    expect(
+      requiresStrictAlternation(Providers.AZURE, {
+        clientOptions: { configuration: { baseURL: azureResponsesUrl } },
+      })
+    ).toBe(false);
+    expect(
+      requiresStrictAlternation(Providers.AZURE, {
+        model: { clientConfig: { baseURL: azureCogUrl } },
+      })
+    ).toBe(false);
+    expect(
+      requiresStrictAlternation(Providers.AZURE, {
+        clientOptions: { configuration: { baseURL: proxyUrl } },
+      })
+    ).toBe(true);
+
+    // Sequential tool-call stamp helper keeps main behavior: non-empty baseURL returns false.
+    expect(
+      isFirstPartyAzureEndpoint({
+        baseURL: azureResponsesUrl,
+        azureOpenAIBasePath: undefined,
+      })
+    ).toBe(false);
+  });
+
+  it('recognizes regional OpenAI, sovereign Azure, and trailing-dot hosts only for joining and leaves Foundry joined', () => {
+    for (const url of [
+      'https://eu.api.openai.com/v1',
+      'https://us.api.openai.com/v1',
+      'https://api.openai.com./v1',
+      'https://eu.api.openai.com./v1',
+      'https://us.api.openai.com./v1',
+    ]) {
+      expect(
+        requiresStrictAlternation(Providers.OPENAI, {
+          clientOptions: { configuration: { baseURL: url } },
+        })
+      ).toBe(false);
+    }
+    // Tool-call stamping helper remains strictly api.openai.com as on main.
+    expect(isOfficialOpenAIBaseURL('https://eu.api.openai.com/v1')).toBe(false);
+    expect(isOfficialOpenAIBaseURL('https://api.openai.com./v1')).toBe(false);
+
+    for (const url of [
+      'https://gov.openai.azure.us/openai/v1',
+      'https://cn.openai.azure.cn/openai/v1',
+      'https://my-org.openai.azure.com./openai/v1',
+      'https://gov.openai.azure.us./openai/deployments',
+    ]) {
+      expect(
+        requiresStrictAlternation(Providers.AZURE, {
+          clientOptions: { configuration: { baseURL: url } },
+        })
+      ).toBe(false);
+      expect(
+        requiresStrictAlternation(Providers.AZURE, {
+          clientOptions: { azureOpenAIBasePath: url },
+        })
+      ).toBe(false);
+    }
+
+    expect(
+      requiresStrictAlternation(Providers.ANTHROPIC, {
+        clientOptions: { anthropicApiUrl: 'https://api.anthropic.com.' },
+      })
+    ).toBe(false);
+    expect(
+      requiresStrictAlternation(Providers.XAI, {
+        clientOptions: { configuration: { baseURL: 'https://api.x.ai.' } },
+      })
+    ).toBe(false);
+
+    // Azure AI Foundry serves models from many makers, so it stays joined.
+    for (const foundryTarget of [
+      {
+        clientOptions: {
+          configuration: {
+            baseURL: 'https://my-project.services.ai.azure.com/models',
+          },
+        },
+      },
+      {
+        clientOptions: {
+          azureOpenAIBasePath:
+            'https://my-project.services.ai.azure.com/models',
+        },
+      },
+    ]) {
+      expect(requiresStrictAlternation(Providers.AZURE, foundryTarget)).toBe(
+        true
+      );
+    }
+  });
+
+  it('preserves first-turn cache breakpoint and byte-identical next-turn prefix when hook context follows user text on OpenRouter, custom Anthropic, and Bedrock', async () => {
+    const turn1Messages = (): BaseMessage[] => [
+      new HumanMessage({ id: 'u1', content: 'Analyze the repository' }),
+      new HumanMessage({
+        content: 'Volatile hook context for turn 1',
+        additional_kwargs: { isMeta: true, source: 'hook' },
+      }),
+    ];
+    const turn2Messages = (): BaseMessage[] => [
+      new HumanMessage({ id: 'u1', content: 'Analyze the repository' }),
+      new AIMessage({ id: 'a1', content: 'Repository analyzed.' }),
+      new HumanMessage({ id: 'u2', content: 'Check test coverage' }),
+      new HumanMessage({
+        content: 'Volatile hook context for turn 2',
+        additional_kwargs: { isMeta: true, source: 'hook' },
+      }),
+    ];
+
+    const runGraphTurns = async (
+      provider: Providers,
+      clientOptions: Record<string, unknown>,
+      instructions?: string
+    ): Promise<[BaseMessage[], BaseMessage[]]> => {
+      const model1 = new CapturingChatModel(
+        provider === Providers.ANTHROPIC
+          ? { apiUrl: clientOptions.anthropicApiUrl as string }
+          : undefined
+      );
+      const model2 = new CapturingChatModel(
+        provider === Providers.ANTHROPIC
+          ? { apiUrl: clientOptions.anthropicApiUrl as string }
+          : undefined
+      );
+      const spy = jest
+        .spyOn(init, 'initializeModel')
+        .mockReturnValueOnce(model1)
+        .mockReturnValueOnce(model2);
+      try {
+        const graph1 = new StandardGraph({
+          runId: `cache-t1-${provider}`,
+          agents: [
+            {
+              agentId: 'default',
+              provider,
+              clientOptions: clientOptions as t.ClientOptions,
+              instructions,
+            },
+          ],
+        });
+        await graph1
+          .createWorkflow()
+          .invoke(
+            { messages: turn1Messages() },
+            { configurable: { thread_id: `t1-${provider}` } }
+          );
+
+        const graph2 = new StandardGraph({
+          runId: `cache-t2-${provider}`,
+          agents: [
+            {
+              agentId: 'default',
+              provider,
+              clientOptions: clientOptions as t.ClientOptions,
+              instructions,
+            },
+          ],
+        });
+        await graph2
+          .createWorkflow()
+          .invoke(
+            { messages: turn2Messages() },
+            { configurable: { thread_id: `t2-${provider}` } }
+          );
+
+        return [model1.invocations[0], model2.invocations[0]];
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    const normalizeContentBlocks = (
+      content: unknown
+    ): Array<Record<string, unknown>> =>
+      typeof content === 'string'
+        ? [{ type: 'text', text: content }]
+        : (content as Array<Record<string, unknown>>);
+
+    // 1. OpenRouter (both without instructions and with stable instructions)
+    const [orTurn1, orTurn2] = await runGraphTurns(
+      Providers.OPENROUTER,
+      { model: 'anthropic/claude-sonnet-4-5', promptCache: true },
+      'Stable system prompt'
+    );
+    expect(orTurn1.map((m) => m.getType())).toEqual(['system', 'human']);
+    expect(isSyntheticMetaMessage(orTurn1[1])).toBe(false);
+    const orWire1 = _convertMessagesToOpenAIParams(
+      orTurn1,
+      'anthropic/claude-sonnet-4-5',
+      { preserveToolCacheControl: true }
+    );
+    const orWire2 = _convertMessagesToOpenAIParams(
+      orTurn2,
+      'anthropic/claude-sonnet-4-5',
+      { preserveToolCacheControl: true }
+    );
+    const orBlocks1 = normalizeContentBlocks(orWire1[1].content);
+    const orMarkerIdx = orBlocks1.findIndex((b) => 'cache_control' in b);
+    expect(orMarkerIdx).toBe(0);
+    expect(orBlocks1[1]).toEqual({
+      type: 'text',
+      text: 'Volatile hook context for turn 1',
+    });
+    const orPrefix1 = orBlocks1.slice(0, orMarkerIdx + 1).map((b) => {
+      const copy = { ...b };
+      delete copy.cache_control;
+      return copy;
+    });
+    expect(JSON.stringify(orPrefix1)).toBe(
+      JSON.stringify(normalizeContentBlocks(orWire2[1].content))
+    );
+
+    // 2. Custom Anthropic proxy
+    const [anthTurn1, anthTurn2] = await runGraphTurns(
+      Providers.ANTHROPIC,
+      {
+        model: 'claude-sonnet-4-5',
+        anthropicApiUrl: 'https://proxy.example.com/anthropic',
+        promptCache: true,
+      },
+      'Stable system prompt'
+    );
+    expect(anthTurn1.map((m) => m.getType())).toEqual(['system', 'human']);
+    expect(isSyntheticMetaMessage(anthTurn1[1])).toBe(false);
+    const anthWire1 = _convertMessagesToAnthropicPayload(anthTurn1);
+    const anthWire2 = _convertMessagesToAnthropicPayload(anthTurn2);
+    const anthBlocks1 = normalizeContentBlocks(anthWire1.messages[0].content);
+    const anthMarkerIdx = anthBlocks1.findIndex((b) => 'cache_control' in b);
+    expect(anthMarkerIdx).toBe(0);
+    expect(anthBlocks1[1]).toEqual({
+      type: 'text',
+      text: 'Volatile hook context for turn 1',
+    });
+    const anthPrefix1 = anthBlocks1.slice(0, anthMarkerIdx + 1).map((b) => {
+      const copy = { ...b };
+      delete copy.cache_control;
+      return copy;
+    });
+    expect(JSON.stringify(anthPrefix1)).toBe(
+      JSON.stringify(normalizeContentBlocks(anthWire2.messages[0].content))
+    );
+
+    // 3. Bedrock
+    const [brTurn1, brTurn2] = await runGraphTurns(
+      Providers.BEDROCK,
+      {
+        model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+        promptCache: true,
+      },
+      'Stable system prompt'
+    );
+    expect(brTurn1.map((m) => m.getType())).toEqual(['system', 'human']);
+    expect(isSyntheticMetaMessage(brTurn1[1])).toBe(false);
+    const brWire1 = convertToConverseMessages(brTurn1, {
+      model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+    });
+    const brWire2 = convertToConverseMessages(brTurn2, {
+      model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+    });
+    const brContent1 = brWire1.converseMessages[0].content ?? [];
+    const brCachePointIdx = brContent1.findIndex((b) => 'cachePoint' in b);
+    expect(brCachePointIdx).toBe(1);
+    expect(brContent1[2]).toEqual({
+      text: 'Volatile hook context for turn 1',
+    });
+    const brContent2 = brWire2.converseMessages[0].content ?? [];
+    expect(JSON.stringify(brContent1.slice(0, brCachePointIdx))).toBe(
+      JSON.stringify(brContent2.slice(0, brCachePointIdx))
+    );
+    expect(JSON.stringify(brWire1.converseSystem)).toBe(
+      JSON.stringify(brWire2.converseSystem)
+    );
+  });
+
+  it('keeps single user message with separate blocks and unchanged stable prefix when prompt caching is on with dynamic instructions or summary', async () => {
+    const history = (): BaseMessage[] => [
+      new HumanMessage('Q1'),
+      new AIMessage('A1'),
+      new HumanMessage('Q2'),
+    ];
+    const nextHistory = (): BaseMessage[] => [
+      new HumanMessage('Q1'),
+      new AIMessage('A1'),
+      new HumanMessage('Q2'),
+      new AIMessage('A2'),
+      new HumanMessage('Q3'),
+    ];
+
+    for (const cfg of [
+      {
+        label: 'OpenRouter Claude',
+        provider: Providers.OPENROUTER,
+        clientOptions: {
+          model: 'anthropic/claude-sonnet-4-5',
+          promptCache: true,
+        },
+      },
+      {
+        label: 'Custom Anthropic',
+        provider: Providers.ANTHROPIC,
+        clientOptions: {
+          model: 'claude-sonnet-4-5',
+          anthropicApiUrl: 'https://proxy.example.com/anthropic',
+          promptCache: true,
+        },
+      },
+    ]) {
+      const ctx1 = AgentContext.fromConfig({
+        agentId: `e-${cfg.label}-1`,
+        provider: cfg.provider,
+        clientOptions: cfg.clientOptions as t.ClientOptions,
+        instructions: 'Stable instructions',
+        additional_instructions: 'Current time: Monday',
+      });
+      ctx1.setSummary('Prior summary', 10);
+      const out1 = await ctx1.systemRunnable!.invoke(history());
+      expect(out1.map((m) => m.getType())).toEqual([
+        'system',
+        'human',
+        'ai',
+        'human',
+      ]);
+      expect(Array.isArray(out1[3].content)).toBe(true);
+      const blocks = out1[3].content as Array<Record<string, unknown>>;
+      expect(blocks).toHaveLength(3);
+      expect(blocks[0]).toEqual({ type: 'text', text: 'Current time: Monday' });
+      expect(String(blocks[1].text)).toContain('Prior summary');
+      expect(blocks[2]).toMatchObject({
+        type: 'text',
+        text: 'Q2',
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      });
+
+      const ctx2 = AgentContext.fromConfig({
+        agentId: `e-${cfg.label}-2`,
+        provider: cfg.provider,
+        clientOptions: cfg.clientOptions as t.ClientOptions,
+        instructions: 'Stable instructions',
+        additional_instructions: 'Current time: Tuesday',
+      });
+      const out2a = await ctx2.systemRunnable!.invoke(history());
+      const out2b = await ctx2.systemRunnable!.invoke(nextHistory());
+      expect(out2a.map((m) => m.getType())).toEqual([
+        'system',
+        'human',
+        'ai',
+        'human',
+      ]);
+      expect(out2b.map((m) => m.getType())).toEqual([
+        'system',
+        'human',
+        'ai',
+        'human',
+        'ai',
+        'human',
+      ]);
+      // Stable prefix through A1* matches Turn 3 byte-for-byte.
+      const a1 = out2a[2].content as Array<Record<string, unknown>>;
+      expect(a1[0]).toHaveProperty('cache_control');
+      expect(JSON.stringify(out2a.slice(0, 2))).toBe(
+        JSON.stringify(out2b.slice(0, 2))
+      );
+      expect(out2a[2].text).toBe(out2b[2].text);
+    }
+
+    // OpenRouter openai/* user-anchored layout also emits alternating roles with marker on Q2.
+    const orOpenAI1 = AgentContext.fromConfig({
+      agentId: 'e-or-openai-1',
+      provider: Providers.OPENROUTER,
+      clientOptions: { model: 'openai/gpt-6-luna', promptCache: true },
+      instructions: 'Stable instructions',
+      additional_instructions: 'Current time: Monday',
+    });
+    const orOpenAIOut1 = await orOpenAI1.systemRunnable!.invoke(history());
+    expect(orOpenAIOut1.map((m) => m.getType())).toEqual([
+      'system',
+      'human',
+      'ai',
+      'human',
+    ]);
+    const orOpenAIBlocks = orOpenAIOut1[3].content as Array<
+      Record<string, unknown>
+    >;
+    expect(orOpenAIBlocks).toEqual([
+      {
+        type: 'text',
+        text: 'Q2',
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      },
+      { type: 'text', text: 'Current time: Monday' },
+    ]);
+  });
+
+  it('still sanitizes orphan tool blocks on Anthropic-like Bedrock with a pruner, bound tools, and without prompt cache', async () => {
+    const search = tool(async () => 'found', {
+      name: 'search',
+      description: 'search',
+      schema: z.object({}),
+    });
+    const model = new CapturingChatModel();
+    const tokenCounter: t.TokenCounter = (msg) =>
+      Math.ceil(JSON.stringify(msg.content).length / 4);
+    const graph = new StandardGraph({
+      runId: 'bedrock-orphan-prune-nocache',
+      agents: [
+        {
+          agentId: 'bedrock-pruner-nocache',
+          provider: Providers.BEDROCK,
+          clientOptions: {
+            model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+            promptCache: false,
+          },
+          maxContextTokens: 200_000,
+          tools: [search],
+        },
+      ],
+      tokenCounter,
+      indexTokenCountMap: { '0': 5, '1': 10, '2': 5 },
+    });
+    graph.overrideModel = model;
+
+    await graph.createWorkflow().invoke(
+      {
+        messages: [
+          new HumanMessage('First turn'),
+          new AIMessage({
+            content: [
+              {
+                type: 'tool_use',
+                id: 'orphan_call_1',
+                name: 'search',
+                input: {},
+              },
+            ],
+            tool_calls: [
+              {
+                id: 'orphan_call_1',
+                name: 'search',
+                args: {},
+                type: 'tool_call',
+              },
+            ],
+          }),
+          new HumanMessage('Second turn after orphan'),
+        ],
+      },
+      { configurable: { thread_id: 'bedrock-orphan-prune-nocache' } }
+    );
+
+    expect(model.invocations).toHaveLength(1);
+    expect(model.invocations[0].map((m) => m.getType())).toEqual(['human']);
+    expect(JSON.stringify(model.invocations[0])).not.toContain('orphan_call_1');
+  });
+
+  it('preserves cached prefix on cache-hit summarization requests for OpenRouter, custom Anthropic, and Bedrock', async () => {
+    const servingHistory = [
+      new HumanMessage('Question 1'),
+      new AIMessage('Answer 1'),
+      new HumanMessage('Question 2'),
+    ];
+    const summaryInstruction = new HumanMessage('Write a checkpoint.');
+
+    // OpenRouter & custom Anthropic
+    for (const cfg of [
+      {
+        provider: Providers.OPENROUTER,
+        modelOptions: undefined,
+      },
+      {
+        provider: Providers.ANTHROPIC,
+        modelOptions: { apiUrl: 'https://proxy.example.com/anthropic' },
+      },
+    ]) {
+      const servingCached = addTailCacheControl(servingHistory, '1h');
+      const sentSummary = await invokeAs(
+        cfg.provider,
+        [...servingCached, summaryInstruction],
+        cfg.modelOptions
+      );
+      expect(sentSummary.map((m) => m.getType())).toEqual([
+        'human',
+        'ai',
+        'human',
+      ]);
+      expect(sentSummary[2].content).toEqual([
+        {
+          type: 'text',
+          text: 'Question 2',
+          cache_control: { type: 'ephemeral', ttl: '1h' },
+        },
+        { type: 'text', text: 'Write a checkpoint.' },
+      ]);
+    }
+
+    // Bedrock
+    const bedrockCached = addBedrockTailCacheControl(servingHistory, '1h');
+    const bedrockSummary = await invokeAs(Providers.BEDROCK, [
+      ...bedrockCached,
+      summaryInstruction,
+    ]);
+    expect(bedrockSummary.map((m) => m.getType())).toEqual([
+      'human',
+      'ai',
+      'human',
+    ]);
+    const converseSummary = convertToConverseMessages(bedrockSummary, {
+      model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+    });
+    const converseServing = convertToConverseMessages(bedrockCached, {
+      model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+    });
+    const summaryLast = converseSummary.converseMessages[2].content ?? [];
+    const cpIdx = summaryLast.findIndex((b) => 'cachePoint' in b);
+    expect(cpIdx).toBe(1);
+    expect(JSON.stringify(summaryLast.slice(0, cpIdx))).toBe(
+      JSON.stringify(
+        (converseServing.converseMessages[2].content ?? []).slice(0, 1)
+      )
+    );
   });
 });

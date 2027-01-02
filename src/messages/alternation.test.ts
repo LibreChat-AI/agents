@@ -33,20 +33,16 @@ describe('strictAlternationProviders', () => {
 });
 
 describe('coalesceAdjacentUserTurns', () => {
-  it('leaves an already-alternating run untouched, returning the SAME array', () => {
+  it('leaves an already-alternating run untouched, returning the SAME array in both string and block modes', () => {
     const messages = [
       new HumanMessage({ content: 'question' }),
       new AIMessage({ content: 'answer' }),
       new HumanMessage({ content: 'follow-up' }),
     ];
-    const result = coalesceAdjacentUserTurns(messages);
-    /**
-     * Identity, not just equality: the pass runs twice for a primary
-     * Bedrock/Mistral call (createCallModel, then the attemptInvoke funnel),
-     * so the normalized second pass must not reallocate a context-sized
-     * array — and origin tracking early-exits on `before === after`.
-     */
-    expect(result).toBe(messages);
+    expect(coalesceAdjacentUserTurns(messages)).toBe(messages);
+    expect(coalesceAdjacentUserTurns(messages, { separateBlocks: true })).toBe(
+      messages
+    );
   });
 
   it('is idempotent by identity: re-coalescing merged output is a no-op', () => {
@@ -800,6 +796,39 @@ describe('coalesceAdjacentUserTurns', () => {
     expect(result).toHaveLength(1);
     expect(result[0].content).toHaveLength(blockCount + 1);
     expect(messages[1].content).toBe(largeContent);
+  });
+
+  it('preserves the first non-null id when an earlier joined message has no id', () => {
+    const result = coalesceAdjacentUserTurns([
+      new HumanMessage({ content: '<summary>\nprior\n</summary>' }),
+      new HumanMessage({ id: 'real-user-id', content: 'actual question' }),
+    ]);
+
+    expect(result).toHaveLength(1);
+    expect(result[0].id).toBe('real-user-id');
+  });
+
+  it('keeps name when every source shares the same name and drops it otherwise', () => {
+    const same = coalesceAdjacentUserTurns([
+      new HumanMessage({ content: 'first', name: 'alice' }),
+      new HumanMessage({ content: 'second', name: 'alice' }),
+    ]);
+    expect(same).toHaveLength(1);
+    expect(same[0].name).toBe('alice');
+
+    const different = coalesceAdjacentUserTurns([
+      new HumanMessage({ content: 'first', name: 'alice' }),
+      new HumanMessage({ content: 'second', name: 'bob' }),
+    ]);
+    expect(different).toHaveLength(1);
+    expect(different[0].name).toBeUndefined();
+
+    const partial = coalesceAdjacentUserTurns([
+      new HumanMessage({ content: 'first', name: 'alice' }),
+      new HumanMessage({ content: 'second' }),
+    ]);
+    expect(partial).toHaveLength(1);
+    expect(partial[0].name).toBeUndefined();
   });
 
   it('does not mutate the input array or its messages', () => {

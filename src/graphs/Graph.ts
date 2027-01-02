@@ -88,6 +88,7 @@ import {
   splitAtRecencyBoundary,
   convertInjectedMessages,
   coalesceAdjacentUserTurns,
+  shouldPreserveCoalescedBlocks,
   appendPredecessorHandoffCue,
   appendInstructionlessHandoffCue,
   stampSyntheticProviderMessage,
@@ -4617,56 +4618,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         }
       }
 
-      // Determine the prompt-cache strategy up front. Two distinct facts:
-      //
-      //   `providerPromptCacheEnabled` — prompt caching is on for this provider
-      //   at all. This drives orphan cleanup, because EVERY cached send must be
-      //   sanitized — including the system-runnable path, where AgentContext (not
-      //   this node) adds the body marker.
-      //
-      //   `willAddTailCache` — THIS node will add the marker itself. Anthropic /
-      //   OpenRouter defer to the system runnable when one owns the system-prompt
-      //   breakpoint, so they exclude that case; Bedrock always marks here.
-      const anthropicPromptCacheEnabled =
-        agentContext.provider === Providers.ANTHROPIC &&
-        (agentContext.clientOptions as t.AnthropicClientOptions | undefined)
-          ?.promptCache === true;
-      const openRouterPromptCacheEnabled =
-        agentContext.provider === Providers.OPENROUTER &&
-        (
-          agentContext.clientOptions as
-            | t.ProviderOptionsMap[Providers.OPENROUTER]
-            | undefined
-        )?.promptCache === true;
-      // Message/system cache points work on all cache-capable Bedrock models,
-      // including Nova (verified live: HTTP 200 with cacheWriteInputTokens). Only
-      // the tool checkpoint is Claude-only, so this is gated on promptCache alone.
-      const bedrockPromptCacheEnabled =
-        agentContext.provider === Providers.BEDROCK &&
-        (
-          agentContext.clientOptions as
-            | t.BedrockAnthropicClientOptions
-            | undefined
-        )?.promptCache === true;
-      const providerPromptCacheEnabled =
-        anthropicPromptCacheEnabled ||
-        openRouterPromptCacheEnabled ||
-        bedrockPromptCacheEnabled;
-
-      // Intentionally broad: runs when the pruner wasn't used, when any
-      // post-pruning transform (ensureThinkingBlock, etc.) reassigned
-      // finalMessages, OR when this is a prompt-cached send. The last clause
-      // matters because the marker is now applied AFTER this gate (and, for the
-      // system-runnable path, in AgentContext entirely): without it, a cached
-      // send whose pruner returned the context unchanged would skip cleanup and
-      // could ship orphaned AI/tool pairs from persisted history.
-      // sanitizeOrphanToolBlocks fast-paths to a Set diff check when no orphans
-      // exist, so the cost is negligible.
-      const needsOrphanSanitize =
-        anthropicLike &&
-        (!agentContext.pruneMessages ||
-          finalMessages !== messagesToUse ||
-          providerPromptCacheEnabled);
+      // Always run on Anthropic-like providers: `pruneMessages` returns early
+      // without orphan repair when history already fits within budget, so a
+      // pruned, uncached Bedrock Claude send still needs this check before
+      // adjacent user turns are coalesced. `sanitizeOrphanToolBlocks`
+      // fast-paths to a single Set diff check with no allocations when no
+      // orphans exist.
+      const needsOrphanSanitize = anthropicLike;
       if (needsOrphanSanitize) {
         const beforeSanitize = finalMessages.length;
         const beforeSanitizeMessages = finalMessages;
@@ -4709,7 +4667,12 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         const beforeCoalesce = finalMessages;
         finalMessages = trackProviderMessageOrigins(
           beforeCoalesce,
-          coalesceAdjacentUserTurns(beforeCoalesce)
+          coalesceAdjacentUserTurns(beforeCoalesce, {
+            separateBlocks: shouldPreserveCoalescedBlocks(
+              agentContext.provider,
+              agentContext.useLegacyContent
+            ),
+          })
         );
       }
 
@@ -5368,7 +5331,12 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                     )
                       ? trackProviderMessageOrigins(
                         sanitized,
-                        coalesceAdjacentUserTurns(sanitized)
+                        coalesceAdjacentUserTurns(sanitized, {
+                          separateBlocks: shouldPreserveCoalescedBlocks(
+                            fallbackProvider,
+                            agentContext.useLegacyContent
+                          ),
+                        })
                       )
                       : sanitized;
                     const cached = applyServingTailCache(

@@ -20,6 +20,13 @@ import {
   projectToolStreamContentForProvider,
 } from '@/messages/core';
 import {
+  coalesceAdjacentUserTurns,
+  shouldPreserveCoalescedBlocks,
+  appendPredecessorHandoffCue,
+  appendInstructionlessHandoffCue,
+  removePredecessorHandoffCue,
+} from '@/messages';
+import {
   stripAnthropicCacheControl,
   stripBedrockCacheControl,
   isTailCacheableBlock,
@@ -27,12 +34,6 @@ import {
   getCacheControl,
   cloneMessage,
 } from '@/messages/cache';
-import {
-  coalesceAdjacentUserTurns,
-  appendPredecessorHandoffCue,
-  appendInstructionlessHandoffCue,
-  removePredecessorHandoffCue,
-} from '@/messages';
 import {
   omitImageBlock,
   isImageContentBlock,
@@ -840,7 +841,12 @@ export function prepareProviderRequest({
     )
     : removePredecessorHandoffCue(handoffGrounded);
   const preparedMessages = requiresStrictAlternation(provider, { model })
-    ? coalesceAdjacentUserTurns(cued)
+    ? coalesceAdjacentUserTurns(cued, {
+      separateBlocks: shouldPreserveCoalescedBlocks(
+        provider,
+        useLegacyContent
+      ),
+    })
     : cued;
 
   const request: PreparedProviderRequestData = {

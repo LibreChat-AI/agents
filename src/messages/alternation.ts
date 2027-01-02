@@ -3,6 +3,7 @@ import { HumanMessage } from '@langchain/core/messages';
 import type { BaseMessage, MessageContent } from '@langchain/core/messages';
 import type { ProviderMessageProvenancePart } from './provenance';
 import type { ProviderToolCallIndex } from './toolResultTypes';
+import type { ProviderName } from '@/types';
 import {
   appendProviderMessageToolCalls,
   appendProviderToolCallDescriptor,
@@ -17,6 +18,7 @@ import {
   setInvalidProviderMessageProvenance,
   setProviderMessageProvenance,
 } from './provenance';
+import { isSyntheticMetaMessage, markVolatileCacheBlock } from './cache';
 import { Providers } from '@/common';
 
 /**
@@ -77,6 +79,35 @@ function isToolResultMessage(
   return true;
 }
 
+export interface CoalesceAdjacentUserTurnsOptions {
+  /**
+   * Keep each joined source turn as separate content blocks instead of
+   * concatenating strings with `\n\n`. Used for block-capable prompt-caching
+   * providers (Anthropic, OpenRouter, Bedrock) so cache breakpoints anchor on
+   * real user blocks without merging trailing volatile meta/hook/dynamic text.
+   */
+  separateBlocks?: boolean;
+}
+
+/**
+ * Whether coalescing for this provider should keep separate content blocks
+ * rather than concatenating string turns. Disabled for legacy string-only
+ * content mode.
+ */
+export function shouldPreserveCoalescedBlocks(
+  provider: ProviderName,
+  useLegacyContent?: boolean
+): boolean {
+  if (useLegacyContent === true) {
+    return false;
+  }
+  return (
+    provider === Providers.ANTHROPIC ||
+    provider === Providers.OPENROUTER ||
+    provider === Providers.BEDROCK
+  );
+}
+
 function toBlocks(content: MessageContent): Exclude<MessageContent, string> {
   if (typeof content === 'string') {
     return content === '' ? [] : [{ type: 'text', text: content }];
@@ -99,25 +130,28 @@ function joinStringContents(
   return contents.join('\n\n');
 }
 
-function joinContents(messages: readonly BaseMessage[]): MessageContent {
-  const firstArrayIndex = messages.findIndex((message) =>
-    Array.isArray(message.content)
-  );
-  if (firstArrayIndex === -1) {
+function joinContents(
+  messages: readonly BaseMessage[],
+  useBlocks: boolean,
+  tagVolatileMetaBlocks: boolean
+): MessageContent {
+  if (!useBlocks) {
     return joinStringContents(messages);
   }
 
-  const prefix = joinStringContents(messages, firstArrayIndex);
   const blocks: Exclude<MessageContent, string> = [];
-  const appendBlocks = (content: MessageContent): void => {
-    const contentBlocks = toBlocks(content);
-    for (let index = 0; index < contentBlocks.length; index++) {
-      blocks.push(contentBlocks[index]);
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    const isVolatile = tagVolatileMetaBlocks && isSyntheticMetaMessage(message);
+    const contentBlocks = toBlocks(message.content);
+    for (let blockIndex = 0; blockIndex < contentBlocks.length; blockIndex++) {
+      const block = contentBlocks[blockIndex];
+      if (isVolatile && typeof block === 'object' && (block as unknown) != null) {
+        blocks.push(markVolatileCacheBlock({ ...block }));
+      } else {
+        blocks.push(block);
+      }
     }
-  };
-  appendBlocks(prefix);
-  for (let index = firstArrayIndex; index < messages.length; index++) {
-    appendBlocks(messages[index].content);
   }
   return blocks;
 }
@@ -187,7 +221,8 @@ function hasProviderVisibleContent(message: BaseMessage): boolean {
  * combining one with a text turn would orphan the pairing.
  */
 export function coalesceAdjacentUserTurns(
-  messages: BaseMessage[]
+  messages: BaseMessage[],
+  options?: CoalesceAdjacentUserTurnsOptions
 ): BaseMessage[] {
   let result: BaseMessage[] | null = null;
   let pairedToolCalls: ProviderToolCallIndex = new Map();
@@ -228,6 +263,16 @@ export function coalesceAdjacentUserTurns(
     result ??= messages.slice(0, index);
     const run = messages.slice(index, endIndex);
     const last = run[run.length - 1];
+    let lastNonMeta: BaseMessage | undefined;
+    for (let runIndex = run.length - 1; runIndex >= 0; runIndex--) {
+      if (!isSyntheticMetaMessage(run[runIndex])) {
+        lastNonMeta = run[runIndex];
+        break;
+      }
+    }
+    const useBlocks =
+      options?.separateBlocks === true ||
+      run.some((message) => Array.isArray(message.content));
     const provenanceParts: ProviderMessageProvenancePart[] = [];
     let hasInvalidProvenance = false;
     for (const message of run) {
@@ -247,21 +292,28 @@ export function coalesceAdjacentUserTurns(
       provenanceParts.push({ attribution: 'user' });
     }
 
+    const kwargsSource = useBlocks && lastNonMeta != null ? lastNonMeta : last;
+    const preservedId = run.find((message) => message.id != null)?.id;
+    const sharedName =
+      first.name != null &&
+      first.name !== '' &&
+      run.every((message) => message.name === first.name)
+        ? first.name
+        : undefined;
+
     const mergedMessage = new HumanMessage({
-      content: joinContents(run),
+      content: joinContents(run, useBlocks, useBlocks && lastNonMeta != null),
       /**
-       * The LATER turn's kwargs, deliberately. The one provider-path consumer
-       * of these flags is the prompt-cache tail anchor, and it reasons
-       * positionally: `isSyntheticMetaMessage` decides whether a breakpoint
-       * may be inserted after the message's LAST text block. Merging keeps
-       * the last block's provenance only if the last part's kwargs survive —
-       * a skill body absorbed into a real user turn must stay anchorable
-       * (the real turn ends it), while a real steer absorbed into a trailing
-       * skill body must not pin the cache to the volatile body. The first
-       * turn's id is kept so origin tracking can re-attach by key.
+       * When joining into separate blocks with at least one non-meta source,
+       * keep the last real user turn's kwargs so the merged message stays
+       * cache-anchorable while trailing synthetic/meta blocks carry the
+       * non-enumerable volatile flag and are skipped by cache placement.
+       * When flattened to a string (legacy/string-only endpoints), keep the
+       * last source's kwargs so a trailing volatile turn cannot be pinned.
        */
-      additional_kwargs: { ...last.additional_kwargs },
-      ...(first.id != null && { id: first.id }),
+      additional_kwargs: { ...kwargsSource.additional_kwargs },
+      ...(preservedId != null && { id: preservedId }),
+      ...(sharedName != null && { name: sharedName }),
     });
     if (hasInvalidProvenance) {
       setInvalidProviderMessageProvenance(mergedMessage);

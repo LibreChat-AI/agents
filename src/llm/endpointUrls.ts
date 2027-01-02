@@ -5,8 +5,29 @@ const OFFICIAL_OPENAI_HOSTNAME = 'api.openai.com';
 const OFFICIAL_ANTHROPIC_HOSTNAME = 'api.anthropic.com';
 const OFFICIAL_XAI_HOSTNAME = 'api.x.ai';
 
+const OPENAI_FIRST_PARTY_ALTERNATION_HOSTS = new Set([
+  'api.openai.com',
+  'eu.api.openai.com',
+  'us.api.openai.com',
+]);
+
 const AZURE_FIRST_PARTY_HOST_SUFFIXES = [
   '.openai.azure.com',
+  '.cognitiveservices.azure.com',
+  '.api.cognitive.microsoft.com',
+] as const;
+
+/**
+ * First-party Azure OpenAI host suffixes for alternation joining only.
+ * Includes US Government and China clouds. `*.services.ai.azure.com` (Azure AI
+ * Foundry) serves models of many makers (Mistral, Llama, DeepSeek, etc.) that
+ * enforce strict role alternation, so it is intentionally excluded here and
+ * stays joined.
+ */
+const AZURE_FIRST_PARTY_ALTERNATION_HOST_SUFFIXES = [
+  '.openai.azure.com',
+  '.openai.azure.us',
+  '.openai.azure.cn',
   '.cognitiveservices.azure.com',
   '.api.cognitive.microsoft.com',
 ] as const;
@@ -172,6 +193,88 @@ function resolveOpenAIBaseURL(
   );
 }
 
+function normalizeAlternationHostname(hostname: string): string {
+  return hostname.endsWith('.') ? hostname.slice(0, -1) : hostname;
+}
+
+function isFirstPartyAlternationHttpsHost(
+  effectiveBaseURL: string | null | undefined,
+  matchesHost: (normalizedHost: string) => boolean
+): boolean {
+  if (effectiveBaseURL == null || effectiveBaseURL === '') {
+    return true;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(effectiveBaseURL);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' || parsed.port !== '') {
+    return false;
+  }
+  return matchesHost(normalizeAlternationHostname(parsed.hostname));
+}
+
+function isFirstPartyOpenAIAlternationURL(
+  baseURL: string | null | undefined
+): boolean {
+  const effectiveBaseURL =
+    baseURL != null && baseURL !== '' ? baseURL : process.env.OPENAI_BASE_URL;
+  return isFirstPartyAlternationHttpsHost(effectiveBaseURL, (host) =>
+    OPENAI_FIRST_PARTY_ALTERNATION_HOSTS.has(host)
+  );
+}
+
+/**
+ * Alternation-only Azure endpoint check. Unlike {@link isFirstPartyAzureEndpoint}
+ * (which gates OpenAI sequential tool-call stamping and rejects any non-empty
+ * `baseURL`), this tests the hostname of `baseURL` when set (for example,
+ * LibreChat sets `configuration.baseURL` to
+ * `https://<instance>.openai.azure.com/openai/v1` for the Azure Responses API).
+ * `*.services.ai.azure.com` (Azure AI Foundry) serves models from many makers
+ * and intentionally returns `false` so adjacent user turns stay joined.
+ */
+function isFirstPartyAzureAlternationEndpoint(args: {
+  baseURL: string | null | undefined;
+  azureOpenAIBasePath: string | undefined;
+}): boolean {
+  const effectiveURL =
+    args.baseURL != null && args.baseURL !== ''
+      ? args.baseURL
+      : args.azureOpenAIBasePath;
+  return isFirstPartyAlternationHttpsHost(effectiveURL, (host) =>
+    AZURE_FIRST_PARTY_ALTERNATION_HOST_SUFFIXES.some(
+      (suffix) => host.endsWith(suffix) && host.length > suffix.length
+    )
+  );
+}
+
+function isFirstPartyAnthropicAlternationURL(
+  baseURL: string | null | undefined,
+  options?: { ignoreEnv?: boolean }
+): boolean {
+  let effectiveBaseURL: string | undefined;
+  if (baseURL != null && baseURL !== '') {
+    effectiveBaseURL = baseURL;
+  } else if (options?.ignoreEnv !== true) {
+    effectiveBaseURL = process.env.ANTHROPIC_BASE_URL;
+  }
+  return isFirstPartyAlternationHttpsHost(
+    effectiveBaseURL,
+    (host) => host === OFFICIAL_ANTHROPIC_HOSTNAME
+  );
+}
+
+function isFirstPartyXAIAlternationURL(
+  baseURL: string | null | undefined
+): boolean {
+  return isFirstPartyAlternationHttpsHost(
+    baseURL,
+    (host) => host === OFFICIAL_XAI_HOSTNAME
+  );
+}
+
 /**
  * True when a normally tolerant provider (OpenAI, Azure, Anthropic, xAI) is
  * pointed at a non-first-party base URL or proxy. Custom endpoints (vLLM,
@@ -186,7 +289,9 @@ export function isCustomProviderEndpoint(
   const options = asEndpointObject(target?.clientOptions);
 
   if (provider === Providers.OPENAI) {
-    return !isOfficialOpenAIBaseURL(resolveOpenAIBaseURL(model, options));
+    return !isFirstPartyOpenAIAlternationURL(
+      resolveOpenAIBaseURL(model, options)
+    );
   }
 
   if (provider === Providers.AZURE) {
@@ -195,7 +300,10 @@ export function isCustomProviderEndpoint(
       readNonEmptyString(model?.azureOpenAIBasePath) ??
       readNonEmptyString(options?.azureOpenAIBasePath) ??
       readNonEmptyString(process.env.AZURE_OPENAI_BASE_PATH);
-    return !isFirstPartyAzureEndpoint({ baseURL, azureOpenAIBasePath });
+    return !isFirstPartyAzureAlternationEndpoint({
+      baseURL,
+      azureOpenAIBasePath,
+    });
   }
 
   if (provider === Providers.ANTHROPIC) {
@@ -207,13 +315,13 @@ export function isCustomProviderEndpoint(
     const hasCustomClientFactory =
       typeof model?.createClient === 'function' ||
       typeof options?.createClient === 'function';
-    return !isOfficialAnthropicBaseURL(baseURL, {
+    return !isFirstPartyAnthropicAlternationURL(baseURL, {
       ignoreEnv: hasCustomClientFactory,
     });
   }
 
   if (provider === Providers.XAI) {
-    return !isOfficialXAIBaseURL(resolveOpenAIBaseURL(model, options));
+    return !isFirstPartyXAIAlternationURL(resolveOpenAIBaseURL(model, options));
   }
 
   return false;
