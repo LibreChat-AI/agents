@@ -28,14 +28,15 @@ import {
   createCompileCheckToolDefinition,
 } from './CompileCheckTool';
 import { classifyAttachment, imageAttachmentContent } from './attachments';
+import { SEARCH_LIMIT_MS, SEARCH_LIMIT_NOTICE } from './searchLimit';
 import { createLocalFileCheckpointer } from './FileCheckpointer';
+import { Constants, LOCAL_CODING_BUNDLE_NAMES } from '@/common';
 import { isWorkspaceClientTimeoutError } from './workspaceFS';
 import { applyEdit, locateEdit } from './editStrategies';
-import { decodeFile, encodeFile } from './textEncoding';
-import { withIntent } from '@/tools/intentArg';
-import { runPostEditSyntaxCheck } from './syntaxCheck';
 import { capHeadTail, capLines } from './toolResultCaps';
-import { Constants, LOCAL_CODING_BUNDLE_NAMES } from '@/common';
+import { decodeFile, encodeFile } from './textEncoding';
+import { runPostEditSyntaxCheck } from './syntaxCheck';
+import { withIntent } from '@/tools/intentArg';
 
 const MAX_READ_CHARS = 256000;
 const DEFAULT_MAX_RESULTS = 200;
@@ -452,11 +453,7 @@ export function createLocalReadFileTool(
         offset?: number;
         limit?: number;
       };
-      const path = await resolveWorkspacePathSafe(
-        input.path,
-        config,
-        'read'
-      );
+      const path = await resolveWorkspacePathSafe(input.path, config, 'read');
       const fileStat = await fs.stat(path);
       if (!fileStat.isFile()) {
         throw new Error(`Path is not a file: ${input.path}`);
@@ -586,11 +583,7 @@ export function createLocalWriteFileTool(
       if (config.readOnly === true) {
         throw new Error('write_file is blocked in read-only local mode.');
       }
-      const path = await resolveWorkspacePathSafe(
-        input.path,
-        config,
-        'write'
-      );
+      const path = await resolveWorkspacePathSafe(input.path, config, 'write');
       if (checkpointer != null) {
         await checkpointer.captureBeforeWrite(path);
       }
@@ -698,11 +691,7 @@ export function createLocalEditFileTool(
         throw new Error('edit_file requires old_text/new_text or edits[].');
       }
 
-      const path = await resolveWorkspacePathSafe(
-        input.path,
-        config,
-        'write'
-      );
+      const path = await resolveWorkspacePathSafe(input.path, config, 'write');
       const raw = await fs.readFile(path, 'utf8');
       const encoding = decodeFile(raw);
       const original = encoding.text;
@@ -911,12 +900,14 @@ function compileGlob(pattern: string): (path: string) => boolean {
   };
 }
 
+/** Yields each file, and `undefined` before each folder so callers can check their limit there. */
 async function* walkFiles(
   root: string,
   fs: import('./workspaceFS').WorkspaceFS
-): AsyncGenerator<string> {
+): AsyncGenerator<string | undefined> {
   const stack: string[] = [root];
   while (stack.length > 0) {
+    yield undefined;
     const dir = stack.pop() as string;
     let entries;
     try {
@@ -969,7 +960,6 @@ async function* walkFiles(
  * ripgrep uses RE2 internally and has no backtracking.
  */
 const MAX_FALLBACK_PATTERN_LENGTH = 1024;
-const FALLBACK_GREP_BUDGET_MS = 5000;
 // Per-file byte cap. Codex P2 #41 — without it, the whole-file
 // `readFile` + `split('\n')` for a multi-GB log is an unbounded
 // allocation that the wall-clock budget (checked between files)
@@ -1053,8 +1043,6 @@ function compileFallbackRegex(pattern: string): RegExp {
  * diagnostic skip-sentinels (Codex P2 [43]). */
 type FallbackGrepResult = { matches: string[]; skipped: string[] };
 
-const FALLBACK_GREP_TIMEOUT_NOTICE = `[results may be incomplete: the search stopped after ${FALLBACK_GREP_BUDGET_MS / 1000} s. Narrow the path or glob, or simplify the pattern]`;
-
 /** A line number, starting at 1, and the text of that line. */
 type LineMatch = [line: number, text: string];
 
@@ -1137,10 +1125,7 @@ function capFallbackGrepDisplay(
   if (matches.length === 0) {
     return skipText === '' ? 'No matches found.' : skipText;
   }
-  const matchText = capLines(
-    matches,
-    Math.max(1, maxChars - skipText.length)
-  );
+  const matchText = capLines(matches, Math.max(1, maxChars - skipText.length));
   return skipText === '' ? matchText : `${matchText}\n${skipText}`;
 }
 
@@ -1151,7 +1136,7 @@ async function grepFiles(
   maxResults: number,
   fs: import('./workspaceFS').WorkspaceFS
 ): Promise<FallbackGrepResult> {
-  const deadline = Date.now() + FALLBACK_GREP_BUDGET_MS;
+  const deadline = Date.now() + SEARCH_LIMIT_MS;
   const matchesGlob =
     globFilter != null && globFilter !== ''
       ? compileGlob(globFilter)
@@ -1167,7 +1152,7 @@ async function grepFiles(
   const skippedDiagnostics: string[] = [];
   const outOfTime = (): FallbackGrepResult => ({
     matches,
-    skipped: [FALLBACK_GREP_TIMEOUT_NOTICE, ...skippedDiagnostics],
+    skipped: [SEARCH_LIMIT_NOTICE, ...skippedDiagnostics],
   });
   for await (const file of walkFiles(root, fs)) {
     if (Date.now() > deadline) {
@@ -1175,6 +1160,7 @@ async function grepFiles(
       // than letting a slow pattern hang the Run.
       return outOfTime();
     }
+    if (file == null) continue;
     if (matchesGlob != null) {
       const rel = file.startsWith(root + '/')
         ? file.slice(root.length + 1)
@@ -1246,7 +1232,7 @@ async function fallbackGrep(
 ): Promise<FallbackGrepResult> {
   const matcher = createLineMatcher(
     compileFallbackRegex(pattern),
-    AbortSignal.timeout(FALLBACK_GREP_BUDGET_MS)
+    AbortSignal.timeout(SEARCH_LIMIT_MS)
   );
   try {
     return await grepFiles(root, matcher, globFilter, maxResults, fs);
@@ -1259,22 +1245,28 @@ async function fallbackGlob(
   root: string,
   pattern: string,
   maxResults: number,
-  fs: import('./workspaceFS').WorkspaceFS
-): Promise<string[]> {
+  fs: import('./workspaceFS').WorkspaceFS,
+  signal?: AbortSignal
+): Promise<{ files: string[]; complete: boolean }> {
+  const deadline = Date.now() + SEARCH_LIMIT_MS;
   const matchesGlob = compileGlob(pattern);
-  const out: string[] = [];
+  const files: string[] = [];
   for await (const file of walkFiles(root, fs)) {
+    if (signal?.aborted === true || Date.now() > deadline) {
+      return { files, complete: false };
+    }
+    if (file == null) continue;
     const rel = file.startsWith(root + '/')
       ? file.slice(root.length + 1)
       : file;
     if (matchesGlob(rel)) {
-      out.push(file);
-      if (out.length >= maxResults) {
+      files.push(file);
+      if (files.length >= maxResults) {
         break;
       }
     }
   }
-  return out;
+  return { files, complete: true };
 }
 
 export function createLocalGrepSearchTool(
@@ -1356,7 +1348,10 @@ export function createLocalGrepSearchTool(
             ? lines.join('\n')
             : result.stderr.trim() || 'No matches found.';
         let output = joined;
-        if (config.toolResultMaxChars != null && config.toolResultMaxChars > 0) {
+        if (
+          config.toolResultMaxChars != null &&
+          config.toolResultMaxChars > 0
+        ) {
           output =
             lines.length > 0
               ? capLines(lines, config.toolResultMaxChars)
@@ -1377,7 +1372,11 @@ export function createLocalGrepSearchTool(
         // skip sentinels used to inflate the count and the budget).
         const display =
           config.toolResultMaxChars != null && config.toolResultMaxChars > 0
-            ? capFallbackGrepDisplay(matches, skipped, config.toolResultMaxChars)
+            ? capFallbackGrepDisplay(
+              matches,
+              skipped,
+              config.toolResultMaxChars
+            )
             : formatFallbackGrepDisplay({ matches, skipped });
         return [
           display,
@@ -1421,7 +1420,7 @@ export function createLocalGlobSearchTool(
 ): DynamicStructuredTool {
   const fs = getWorkspaceFS(config);
   return tool(
-    async (rawInput) => {
+    async (rawInput, runConfig) => {
       const input = rawInput as {
         pattern: string;
         path?: string;
@@ -1480,9 +1479,16 @@ export function createLocalGlobSearchTool(
         ];
       }
 
-      const files = await fallbackGlob(target, input.pattern, maxResults, fs);
+      const { files, complete } = await fallbackGlob(
+        target,
+        input.pattern,
+        maxResults,
+        fs,
+        runConfig.signal
+      );
+      const lines = complete ? files : [...files, SEARCH_LIMIT_NOTICE];
       return [
-        files.length > 0 ? files.join('\n') : 'No files found.',
+        lines.length > 0 ? lines.join('\n') : 'No files found.',
         { files, engine: 'node-fallback' },
       ];
     },
@@ -1572,7 +1578,9 @@ export function createLocalCodingTools(
   };
   // Select by name before constructing, so omitted tools are never built.
   const names =
-    config.codingToolNames == null ? undefined : new Set(config.codingToolNames);
+    config.codingToolNames == null
+      ? undefined
+      : new Set(config.codingToolNames);
   return LOCAL_CODING_BUNDLE_NAMES.filter(
     (name) => names == null || names.has(name)
   ).map(create);

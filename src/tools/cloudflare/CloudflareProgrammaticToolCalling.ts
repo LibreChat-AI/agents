@@ -21,6 +21,10 @@ import {
   selectProgrammaticTools,
   type ProgrammaticInvocationParams,
 } from '@/tools/ProgrammaticCallerPolicy';
+import {
+  SEARCH_LIMIT_MS,
+  SEARCH_LIMIT_NOTICE,
+} from '@/tools/local/searchLimit';
 import { runWithReferenceFiles } from '@/tools/shellReferences';
 import { Constants } from '@/common';
 import {
@@ -245,7 +249,7 @@ function createPythonNativeToolSource(
   workspaceRoot: string
 ): string {
   return `
-import asyncio, fnmatch, glob, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile
+import asyncio, fnmatch, glob, json, os, pathlib, re, shlex, shutil, signal, subprocess, sys, tempfile
 
 WORKSPACE = ${JSON.stringify(workspaceRoot)}
 SHELL = ${JSON.stringify(config.shell ?? 'bash')}
@@ -532,16 +536,32 @@ async def grep_search(pattern, path=".", glob=None, max_results=200):
                 pass
     return "\\n".join(out) if out else "No matches found."
 
+SEARCH_LIMIT_MS = ${SEARCH_LIMIT_MS}
+
+class _SearchLimit(Exception):
+    pass
+
+def _stop_search(*_):
+    raise _SearchLimit()
+
 async def glob_search(pattern, path=".", max_results=200):
     root = _resolve(path)
     target = pattern if os.path.isabs(pattern) else os.path.join(root, pattern)
     matches = []
-    for match in glob_module.glob(target, recursive=True):
-        resolved = os.path.abspath(match)
-        if _is_within_workspace(resolved):
-            matches.append(resolved)
-            if len(matches) >= max_results:
-                break
+    previous = signal.signal(signal.SIGALRM, _stop_search)
+    signal.setitimer(signal.ITIMER_REAL, SEARCH_LIMIT_MS / 1000)
+    try:
+        for match in glob_module.iglob(target, recursive=True):
+            resolved = os.path.abspath(match)
+            if _is_within_workspace(resolved):
+                matches.append(resolved)
+                if len(matches) >= max_results:
+                    break
+    except _SearchLimit:
+        matches.append(${JSON.stringify(SEARCH_LIMIT_NOTICE)})
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
     return "\\n".join(matches) if matches else "No files found."
 
 async def compile_check(command=None, timeout_ms=None):
@@ -567,6 +587,7 @@ const fs = require("fs");
 const fsp = fs.promises;
 const path = require("path");
 const cp = require("child_process");
+const vm = require("vm");
 
 const WORKSPACE = ${JSON.stringify(workspaceRoot)};
 const SHELL = ${JSON.stringify(config.shell ?? 'bash')};
@@ -789,15 +810,15 @@ function globMatch(relativePath, pattern) {
   return matcher.test(relativePath) || matcher.test(path.basename(relativePath));
 }
 
-async function walkFiles(root, visit) {
-  const entries = await fsp.readdir(root, { withFileTypes: true });
+function walkFiles(root, visit) {
+  const entries = fs.readdirSync(root, { withFileTypes: true });
   for (const entry of entries) {
     const full = path.join(root, entry.name);
     if (entry.isDirectory()) {
       if ([".git", "node_modules", ".venv", "dist", "build"].includes(entry.name)) continue;
-      await walkFiles(full, visit);
+      walkFiles(full, visit);
     } else if (entry.isFile()) {
-      await visit(full);
+      visit(full);
     }
   }
 }
@@ -923,13 +944,13 @@ async function grep_search(payload) {
   const regex = new RegExp(payload.pattern);
   const maxResults = payload.max_results || 200;
   const out = [];
-  await walkFiles(root, async (filePath) => {
+  walkFiles(root, (filePath) => {
     if (out.length >= maxResults) return;
     const relative = path.relative(root, filePath);
     if (payload.glob && !globMatch(relative, payload.glob)) return;
     let text = "";
     try {
-      text = await fsp.readFile(filePath, "utf8");
+      text = fs.readFileSync(filePath, "utf8");
     } catch {
       return;
     }
@@ -942,15 +963,24 @@ async function grep_search(payload) {
   return out.join("\\n") || "No matches found.";
 }
 
+const SEARCH_LIMIT_MS = ${SEARCH_LIMIT_MS};
+
 async function glob_search(payload) {
   const root = resolvePath(payload.path || ".");
   const maxResults = payload.max_results || 200;
   const out = [];
-  await walkFiles(root, async (filePath) => {
+  const search = () => walkFiles(root, (filePath) => {
     if (out.length >= maxResults) return;
     const relative = path.relative(root, filePath);
     if (globMatch(relative, payload.pattern)) out.push(filePath);
   });
+  try {
+    // Unlike a check between files, this also ends a match that is still running.
+    vm.runInNewContext("search()", { search }, { timeout: SEARCH_LIMIT_MS });
+  } catch (error) {
+    if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+    out.push(${JSON.stringify(SEARCH_LIMIT_NOTICE)});
+  }
   return out.join("\\n") || "No files found.";
 }
 
@@ -1053,9 +1083,8 @@ async function runProgrammatic(args: {
   cloudflareConfig: t.CloudflareSandboxExecutionConfig;
   runtime: 'python' | 'bash';
 }): Promise<[string, t.ProgrammaticExecutionArtifact]> {
-  const toolCall = (args.config?.toolCall ?? {}) as Partial<
-    t.ProgrammaticCache
-  > & { tools?: t.LCTool[] };
+  const toolCall = (args.config?.toolCall ??
+    {}) as Partial<t.ProgrammaticCache> & { tools?: t.LCTool[] };
   const toolDefs = resolveProgrammaticToolDefinitions(toolCall);
   const programmaticToolName =
     toolCall.programmaticToolName ??

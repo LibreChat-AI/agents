@@ -45,9 +45,12 @@ import {
   _resetSyntaxCheckProbeCacheForTests,
 } from '../local/syntaxCheck';
 import { createLocalProgrammaticToolCallingTool } from '../local/LocalProgrammaticToolCalling';
+import {
+  nodeWorkspaceFS,
+  WorkspaceClientTimeoutError,
+} from '../local/workspaceFS';
 import { LocalFileCheckpointerImpl } from '../local/FileCheckpointer';
 import { getProviderMessageProvenance } from '@/messages/provenance';
-import { WorkspaceClientTimeoutError } from '../local/workspaceFS';
 import { createCompileCheckTool } from '../local/CompileCheckTool';
 import { runBashAstChecks } from '../local/bashAst';
 import { Constants, Providers } from '@/common';
@@ -180,10 +183,7 @@ describe('local execution tools', () => {
   it('preserves host caller restrictions for synthesized coding tools', () => {
     const registry = resolveLocalToolRegistry({
       toolRegistry: new Map([
-        [
-          'write_file',
-          { name: 'write_file', allowed_callers: ['direct'] },
-        ],
+        ['write_file', { name: 'write_file', allowed_callers: ['direct'] }],
       ]),
       toolExecution: { engine: 'local' },
     });
@@ -958,6 +958,89 @@ describe('local search fallback', () => {
       expected
     );
   });
+
+  describe('with slow folders', () => {
+    const FOLDERS = 20;
+
+    /** One file, then empty folders; `onRead` runs each time a folder is read. */
+    const slowSearch = async (
+      name: string,
+      onRead: () => void,
+      signal?: AbortSignal
+    ): Promise<{ text: string; file: string }> => {
+      const cwd = await createTempDir();
+      await fsWriteFile(join(cwd, 'a.ts'), 'needle\n');
+      for (let i = 0; i < FOLDERS; i++) await mkdir(join(cwd, `empty-${i}`));
+      const readdir = ((path: string, options: { withFileTypes: true }) => {
+        onRead();
+        return nodeWorkspaceFS.readdir(path, options);
+      }) as WorkspaceFS['readdir'];
+      const { tools } = createLocalCodingToolBundle({
+        cwd,
+        env: { PATH: '/nonexistent' },
+        exec: { fs: { ...nodeWorkspaceFS, readdir } },
+      });
+      const result = await tools
+        .find((candidate) => candidate.name === name)!
+        .invoke(
+          { pattern: name === 'glob_search' ? '*.ts' : 'needle' },
+          { signal }
+        );
+      return { text: String(result), file: join(cwd, 'a.ts') };
+    };
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it.each(['glob_search', 'grep_search'])(
+      '%s ends within its time limit and says the list is not complete',
+      async (name) => {
+        let now = Date.now();
+        let reads = 0;
+        jest.spyOn(Date, 'now').mockImplementation(() => now);
+
+        const { text, file } = await slowSearch(name, () => {
+          reads++;
+          now += 1_000;
+        });
+
+        expect(text).toContain(file);
+        expect(text).toContain(
+          '[results may be incomplete: the search stopped after 5 s.'
+        );
+        expect(reads).toBe(6);
+      }
+    );
+
+    it('adds no note when the list is complete', async () => {
+      let reads = 0;
+
+      const { text, file } = await slowSearch('glob_search', () => reads++);
+
+      expect(text).toBe(file);
+      expect(reads).toBe(FOLDERS + 1);
+    });
+
+    it('reads no more folders once the run is stopped', async () => {
+      const run = new AbortController();
+      let reads = 0;
+
+      await expect(
+        slowSearch(
+          'glob_search',
+          () => {
+            reads++;
+            if (reads === 3) run.abort();
+          },
+          run.signal
+        )
+      ).rejects.toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(reads).toBe(3);
+    });
+  });
 });
 
 describe('codex review fixes', () => {
@@ -1264,10 +1347,14 @@ setTimeout(() => {}, 10000);
 
     it('returns after a timeout although a command the shell started lives on', async () => {
       const start = Date.now();
-      const result = await spawnLocalProcess('bash', ['-c', 'sleep 12; echo done'], {
-        timeoutMs: 500,
-        sandbox: { enabled: false },
-      });
+      const result = await spawnLocalProcess(
+        'bash',
+        ['-c', 'sleep 12; echo done'],
+        {
+          timeoutMs: 500,
+          sandbox: { enabled: false },
+        }
+      );
       expect(Date.now() - start).toBeLessThan(8000);
       expect(result.timedOut).toBe(true);
       expect(result.stdout).not.toContain('done');
