@@ -70,6 +70,16 @@ export function isGoogleLike(provider?: ProviderName): boolean {
   );
 }
 
+export function isMistralLike(provider?: ProviderName): boolean {
+  if (provider == null) {
+    return false;
+  }
+  return (
+    getProviderFamily(provider) === 'mistral' ||
+    ([Providers.MISTRAL, Providers.MISTRALAI] as string[]).includes(provider)
+  );
+}
+
 /** Returns true for native Anthropic or Bedrock running a Claude model. */
 export function isAnthropicLike(
   provider?: ProviderName,

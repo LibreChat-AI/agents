@@ -50,6 +50,7 @@ import {
   ORIGINAL_CONTENT_MAX_CHARS,
   clampCalibrationRatio,
   coalesceAdjacentUserTurns,
+  shouldBridgeToolToUser,
   shouldPreserveCoalescedBlocks,
   createPruneMessages,
   findLastIndex,
@@ -1450,6 +1451,7 @@ export class AgentContext {
             this.provider,
             this.useLegacyContent
           ),
+          bridgeToolToUser: shouldBridgeToolToUser(this.provider),
         };
 
         if (anchorsOnUser) {

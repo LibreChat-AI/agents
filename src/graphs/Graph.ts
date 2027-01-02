@@ -88,6 +88,7 @@ import {
   splitAtRecencyBoundary,
   convertInjectedMessages,
   coalesceAdjacentUserTurns,
+  shouldBridgeToolToUser,
   shouldPreserveCoalescedBlocks,
   appendPredecessorHandoffCue,
   appendInstructionlessHandoffCue,
@@ -99,6 +100,7 @@ import {
   isAnthropicLike,
   isOpenAILike,
   isGoogleLike,
+  isMistralLike,
   apportionTokenCounts,
   calculateMaxToolResultChars,
   composeAbortSignals,
@@ -4443,7 +4445,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         }
         if (
           (isOpenAILike(provider) && provider !== Providers.DEEPSEEK) ||
-          isGoogleLike(provider)
+          isGoogleLike(provider) ||
+          isMistralLike(provider)
         ) {
           return trackProviderMessageOrigins(
             candidate,
@@ -4672,6 +4675,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
               agentContext.provider,
               agentContext.useLegacyContent
             ),
+            bridgeToolToUser: shouldBridgeToolToUser(agentContext.provider),
           })
         );
       }
@@ -5336,6 +5340,8 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
                             fallbackProvider,
                             agentContext.useLegacyContent
                           ),
+                          bridgeToolToUser:
+                              shouldBridgeToolToUser(fallbackProvider),
                         })
                       )
                       : sanitized;

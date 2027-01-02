@@ -1,5 +1,5 @@
 // src/messages/alternation.ts
-import { HumanMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import type { BaseMessage, MessageContent } from '@langchain/core/messages';
 import type { ProviderMessageProvenancePart } from './provenance';
 import type { ProviderToolCallIndex } from './toolResultTypes';
@@ -17,8 +17,10 @@ import {
   inspectProviderSourceMessageIds,
   setInvalidProviderMessageProvenance,
   setProviderMessageProvenance,
+  stampSyntheticProviderMessage,
 } from './provenance';
 import { isSyntheticMetaMessage, markVolatileCacheBlock } from './cache';
+import { getProviderFamily } from '@/llm/providerRegistry';
 import { Providers } from '@/common';
 
 /**
@@ -87,6 +89,43 @@ export interface CoalesceAdjacentUserTurnsOptions {
    * real user blocks without merging trailing volatile meta/hook/dynamic text.
    */
   separateBlocks?: boolean;
+  /**
+   * Insert a synthetic assistant turn whenever a `tool` message is immediately
+   * followed by a `human` message. Required by strict `tool`-role providers
+   * (Mistral, Scaleway, Azure AI Foundry, OpenRouter, custom proxies) that
+   * reject `role: 'user'` after `role: 'tool'`. Defaults to `false`.
+   */
+  bridgeToolToUser?: boolean;
+}
+
+const TOOL_TO_USER_BRIDGE_TEXT = 'Tool result received.';
+
+function createToolToUserBridgeMessage(): AIMessage {
+  return stampSyntheticProviderMessage(
+    new AIMessage({
+      content: TOOL_TO_USER_BRIDGE_TEXT,
+      additional_kwargs: { isMeta: true },
+    })
+  );
+}
+
+/**
+ * Whether `provider` sends tool results with a distinct `tool` wire role
+ * rather than folding them into `user`-role turns (Anthropic, Bedrock
+ * Converse, Google/Vertex AI). Only `tool`-role protocols can reject a `user`
+ * turn directly after a `tool` turn under strict role alternation.
+ */
+export function shouldBridgeToolToUser(provider: ProviderName): boolean {
+  const family = getProviderFamily(provider);
+  return !(
+    provider === Providers.ANTHROPIC ||
+    family === 'anthropic' ||
+    provider === Providers.BEDROCK ||
+    family === 'bedrock' ||
+    provider === Providers.GOOGLE ||
+    provider === Providers.VERTEXAI ||
+    family === 'google'
+  );
 }
 
 /**
@@ -254,13 +293,24 @@ export function coalesceAdjacentUserTurns(
     ) {
       endIndex++;
     }
+    const needsBridge =
+      options?.bridgeToolToUser === true &&
+      index > 0 &&
+      messages[index - 1].getType() === 'tool';
     if (endIndex === index + 1) {
+      if (needsBridge) {
+        result ??= messages.slice(0, index);
+        result.push(createToolToUserBridgeMessage());
+      }
       result?.push(first);
       pairedToolCalls = new Map();
       index = endIndex;
       continue;
     }
     result ??= messages.slice(0, index);
+    if (needsBridge) {
+      result.push(createToolToUserBridgeMessage());
+    }
     const run = messages.slice(index, endIndex);
     const last = run[run.length - 1];
     let lastNonMeta: BaseMessage | undefined;

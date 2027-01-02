@@ -32,6 +32,7 @@ import {
 } from '@/messages/cache';
 import {
   coalesceAdjacentUserTurns,
+  shouldBridgeToolToUser,
   shouldPreserveCoalescedBlocks,
   appendPredecessorHandoffCue,
   appendInstructionlessHandoffCue,
@@ -859,6 +860,7 @@ export function prepareProviderRequest({
         provider,
         useLegacyContent
       ),
+      bridgeToolToUser: shouldBridgeToolToUser(provider),
     })
     : cued;
 

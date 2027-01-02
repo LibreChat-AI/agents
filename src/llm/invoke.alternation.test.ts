@@ -33,6 +33,7 @@ import {
   isOfficialOpenAIBaseURL,
 } from '@/llm/endpointUrls';
 import { prepareProviderRequest } from '@/llm/prepareProviderRequest';
+import { getProviderMessageProvenance } from '@/messages/provenance';
 import { _convertMessagesToOpenAIParams } from '@/llm/openai/utils';
 import { coalesceAdjacentUserTurns } from '@/messages/alternation';
 import { convertToConverseMessages } from '@/llm/bedrock/utils';
@@ -500,6 +501,7 @@ describe('attemptInvoke alternation funnel', () => {
       'human',
       'ai',
       'tool',
+      'ai',
       'human',
     ]);
     expect(sentNamed[2]).toBeInstanceOf(ToolMessage);
@@ -1424,5 +1426,132 @@ describe('attemptInvoke alternation funnel', () => {
     expect(markedBlocks[1]).not.toHaveProperty('cache_control');
     expect(markedBlocks[2]).not.toHaveProperty('cache_control');
     expect(markedBlocks[3]).not.toHaveProperty('cache_control');
+  });
+
+  it('bridges tool pictures for Mistral, custom OpenAI, Azure AI Foundry, and OpenRouter while preserving tolerant providers', async () => {
+    const imgA = 'data:image/png;base64,AAAA';
+    const imgB = 'data:image/png;base64,BBBB';
+    const drawTools: t.LCTool[] = ['draw_0', 'draw_1'].map((name) => ({
+      name,
+      description: 'Draw a picture',
+      parameters: { type: 'object', properties: {} },
+    }));
+    const buildHistory = (
+      urls: string[],
+      opts?: { keep?: boolean; followUp?: string }
+    ): BaseMessage[] => [
+      new HumanMessage('Show the pictures'),
+      new AIMessage({
+        content: '',
+        tool_calls: urls.map((_, i) => ({
+          id: `call_${i}`,
+          name: `draw_${i}`,
+          args: {},
+          type: 'tool_call' as const,
+        })),
+      }),
+      ...urls.map(
+        (url, i) =>
+          new ToolMessage({
+            id: `tool_${i}`,
+            content: `Image ${i}`,
+            name: `draw_${i}`,
+            tool_call_id: `call_${i}`,
+            artifact: {
+              content: [{ type: 'image_url', image_url: { url } }],
+              ...(opts?.keep === true ? { keep: {} } : {}),
+            },
+          })
+      ),
+      ...(opts?.followUp != null ? [new HumanMessage(opts.followUp)] : []),
+    ];
+    const runPictureGraph = async (
+      provider: Providers,
+      messages: BaseMessage[],
+      clientOptions?: Record<string, unknown>,
+      modelOptions?: ConstructorParameters<typeof CapturingChatModel>[0],
+      extra?: {
+        keepArtifacts?: t.KeepArtifactsConfig;
+        vision?: boolean;
+        subagentScope?: boolean;
+      }
+    ): Promise<BaseMessage[]> => {
+      const model = new CapturingChatModel(modelOptions);
+      const spy = jest.spyOn(init, 'initializeModel').mockReturnValueOnce(model);
+      try {
+        const graph = new StandardGraph({
+          runId: `tool-pic-${provider}`,
+          subagentScope: extra?.subagentScope,
+          agents: [
+            {
+              agentId: 'default',
+              provider,
+              clientOptions: clientOptions as t.ClientOptions | undefined,
+              keepArtifacts: extra?.keepArtifacts,
+              vision: extra?.vision,
+              toolDefinitions: drawTools,
+            },
+          ],
+        });
+        await graph.createWorkflow().invoke(
+          { messages },
+          { configurable: { thread_id: `tool-pic-${provider}` } }
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      return model.invocations[0];
+    };
+
+    const strictCases = [
+      [Providers.MISTRAL, undefined, undefined],
+      [Providers.MISTRALAI, undefined, undefined],
+      [Providers.OPENAI, { configuration: { baseURL: 'https://api.scaleway.ai/v1' } }, { baseURL: 'https://api.scaleway.ai/v1' }],
+      [Providers.AZURE, { azureOpenAIBasePath: 'https://foundry.services.ai.azure.com/models' }, { azureOpenAIBasePath: 'https://foundry.services.ai.azure.com/models' }],
+      [Providers.OPENROUTER, { model: 'mistralai/mistral-large' }, undefined],
+    ] as const;
+    for (const [provider, clientOptions, modelOptions] of strictCases) {
+      const sent = await runPictureGraph(provider, buildHistory([imgA, imgB]), clientOptions, modelOptions);
+      expect(sent.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'tool', 'ai', 'human']);
+      expect(isSyntheticMetaMessage(sent[4])).toBe(true);
+      expect(getProviderMessageProvenance(sent[4])?.parts).toEqual([{ attribution: 'synthetic' }]);
+      expect(_convertMessagesToOpenAIParams(sent).map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'assistant', 'user']);
+      expect(JSON.stringify(sent[5].content)).toContain(imgA);
+      expect(JSON.stringify(sent[5].content)).toContain(imgB);
+    }
+
+    const subagentSent = await runPictureGraph(Providers.MISTRAL, buildHistory([imgA]), undefined, undefined, { subagentScope: true });
+    expect(subagentSent.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'ai', 'human']);
+    expect(JSON.stringify(subagentSent[4].content)).toContain(imgA);
+
+    const visionOffSent = await runPictureGraph(Providers.MISTRAL, buildHistory([imgA]), undefined, undefined, { vision: false });
+    expect(visionOffSent.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'ai', 'human']);
+    expect(JSON.stringify(visionOffSent[4].content)).toContain(OMITTED_IMAGE_TEXT);
+    expect(JSON.stringify(visionOffSent[4].content)).not.toContain(imgA);
+
+    const preservedCases = [
+      [Providers.OPENAI, { configuration: { baseURL: 'https://api.openai.com/v1' } }, { baseURL: 'https://api.openai.com/v1' }, ['human', 'ai', 'tool', 'human']],
+      [Providers.AZURE, { azureOpenAIBasePath: 'https://my-org.openai.azure.com/openai/deployments' }, { azureOpenAIBasePath: 'https://my-org.openai.azure.com/openai/deployments' }, ['human', 'ai', 'tool', 'human']],
+      [Providers.GOOGLE, undefined, undefined, ['human', 'ai', 'tool', 'human']],
+      [Providers.ANTHROPIC, undefined, undefined, ['human', 'ai', 'tool']],
+      [Providers.ANTHROPIC, { anthropicApiUrl: 'https://proxy.example.com/anthropic' }, { apiUrl: 'https://proxy.example.com/anthropic' }, ['human', 'ai', 'tool']],
+      [Providers.BEDROCK, { model: 'anthropic.claude-sonnet-4-5-20250929-v1:0' }, undefined, ['human', 'ai', 'tool']],
+    ] as const;
+    for (const [provider, clientOptions, modelOptions, expectedRoles] of preservedCases) {
+      const sent = await runPictureGraph(provider, buildHistory([imgA]), clientOptions, modelOptions);
+      expect(sent.map((m) => m.getType())).toEqual(expectedRoles);
+      expect(JSON.stringify(sent.at(-1)?.content)).toContain(imgA);
+    }
+
+    const keptBeforeUser = await runPictureGraph(
+      Providers.MISTRAL,
+      buildHistory([imgA], { keep: true, followUp: 'Make it blue' }),
+      undefined,
+      undefined,
+      { keepArtifacts: { images: 4, chars: 100_000, dropAtOnce: 1, previews: 4 } }
+    );
+    expect(keptBeforeUser.map((m) => m.getType())).toEqual(['human', 'ai', 'tool', 'ai', 'human']);
+    expect(JSON.stringify(keptBeforeUser[4].content)).toContain(imgA);
+    expect(JSON.stringify(keptBeforeUser[4].content)).toContain('Make it blue');
   });
 });
