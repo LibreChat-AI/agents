@@ -1,10 +1,15 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { DynamicStructuredTool } from '@langchain/core/tools';
+import { ChatGoogleGenerativeAI } from '@langchain/google-genai';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import type { UsageMetadata } from '@langchain/core/messages';
+import type { RequestListener } from 'node:http';
 import type * as t from '@/types';
 import { ChatModelStreamHandler, createContentAggregator } from '@/stream';
-import { ContentTypes, GraphEvents, Providers } from '@/common';
+import { ContentTypes, GraphEvents, Providers, StepTypes } from '@/common';
 import { ModelEndHandler, ToolEndHandler } from '@/events';
+import { ChatVertexAI } from '@/llm/vertexai';
 import { Run } from '@/run';
 
 type ToolCallDelta = {
@@ -816,4 +821,816 @@ describe('mixed reasoning and content stream chunks', () => {
       );
     }
   });
+});
+
+type OpenToolContinuationCase = {
+  name: string;
+  toolCallId: string;
+  secondToolCallId: string;
+  round1: WireChunkSpec[];
+  expectedThink: string;
+  expectedText: string;
+  expectedLiveTextBeforeCompletion?: string;
+};
+
+const OPEN_TOOL_CONTINUATION_CASES: OpenToolContinuationCase[] = [
+  {
+    name: 'reasoning before first fragment + mixed whitespace continuation stays on open tool step',
+    toolCallId: 'call_open_1',
+    secondToolCallId: 'call_open_1_b',
+    round1: [
+      { delta: { role: 'assistant', reasoning: 'a' } },
+      {
+        delta: {
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_open_1',
+              type: 'function',
+              function: { name: 'get_weather', arguments: '{"city":' },
+            },
+          ],
+        },
+      },
+      {
+        delta: {
+          reasoning: 'b',
+          content: '\n',
+          tool_calls: [{ index: 0, function: { arguments: '"Berlin"}' } }],
+        },
+      },
+      {
+        delta: {
+          tool_calls: [
+            {
+              index: 1,
+              id: 'call_open_1_b',
+              type: 'function',
+              function: { name: 'get_weather', arguments: '{"city":"Paris"}' },
+            },
+          ],
+        },
+        finish_reason: 'tool_calls',
+      },
+    ],
+    expectedThink: 'ab',
+    expectedText: '\nSunny 18C.',
+    expectedLiveTextBeforeCompletion: '\n',
+  },
+  {
+    name: 'no reasoning before first fragment (tokenTypeSwitch undefined) + mixed continuation without text',
+    toolCallId: 'call_open_2',
+    secondToolCallId: 'call_open_2_b',
+    round1: [
+      {
+        delta: {
+          role: 'assistant',
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_open_2',
+              type: 'function',
+              function: { name: 'get_weather', arguments: '{"city":' },
+            },
+          ],
+        },
+      },
+      {
+        delta: {
+          reasoning: 'b',
+          content: '',
+          tool_calls: [{ index: 0, function: { arguments: '"Berlin"}' } }],
+        },
+      },
+      {
+        delta: {
+          tool_calls: [
+            {
+              index: 1,
+              id: 'call_open_2_b',
+              type: 'function',
+              function: { name: 'get_weather', arguments: '{"city":"Paris"}' },
+            },
+          ],
+        },
+        finish_reason: 'tool_calls',
+      },
+    ],
+    expectedThink: 'b',
+    expectedText: 'Sunny 18C.',
+  },
+  {
+    name: 'no reasoning before first fragment (tokenTypeSwitch undefined) + mixed whitespace continuation',
+    toolCallId: 'call_open_3',
+    secondToolCallId: 'call_open_3_b',
+    round1: [
+      {
+        delta: {
+          role: 'assistant',
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_open_3',
+              type: 'function',
+              function: { name: 'get_weather', arguments: '{"city":' },
+            },
+          ],
+        },
+      },
+      {
+        delta: {
+          reasoning: 'b',
+          content: '\n',
+          tool_calls: [{ index: 0, function: { arguments: '"Berlin"}' } }],
+        },
+      },
+      {
+        delta: {
+          tool_calls: [
+            {
+              index: 1,
+              id: 'call_open_3_b',
+              type: 'function',
+              function: { name: 'get_weather', arguments: '{"city":"Paris"}' },
+            },
+          ],
+        },
+        finish_reason: 'tool_calls',
+      },
+    ],
+    expectedThink: 'b',
+    expectedText: '\nSunny 18C.',
+    expectedLiveTextBeforeCompletion: '\n',
+  },
+];
+
+describe('mixed reasoning with open tool-call continuation fragments', () => {
+  it.each(OPEN_TOOL_CONTINUATION_CASES)('$name', async (testCase) => {
+    const rounds: WireChunkSpec[][] = [
+      testCase.round1,
+      [
+        {
+          delta: { role: 'assistant', content: 'Sunny 18C.' },
+          finish_reason: 'stop',
+        },
+      ],
+    ];
+    let roundIndex = 0;
+    const fakeFetch = jest.fn<ReturnType<typeof globalThis.fetch>, FetchArgs>(
+      async () => {
+        const round = rounds[Math.min(roundIndex, rounds.length - 1)];
+        roundIndex += 1;
+        return toSseResponse(round, 'gpt-4.1');
+      }
+    );
+
+    const { contentParts, aggregateContent } = createContentAggregator();
+    const runSteps: t.RunStep[] = [];
+    const stepDeltas: t.RunStepDeltaEvent[] = [];
+    const messageStepsWithDeltas = new Set<string>();
+    const executedBatches: Array<
+      Array<{ id: string; name: string; args: unknown; eager: boolean }>
+    > = [];
+    let preCompletionParts: Array<t.MessageContentComplex | undefined> | undefined;
+
+    const aggregate = (event: GraphEvents, data: t.StreamEventData): void => {
+      aggregateContent({
+        event,
+        data: data as
+          | t.RunStep
+          | t.MessageDeltaEvent
+          | t.ReasoningDeltaEvent
+          | t.RunStepDeltaEvent
+          | { result: t.ToolEndEvent },
+      });
+    };
+
+    const run = await Run.create<t.IState>({
+      runId: `open-tool-continuation-${testCase.toolCallId}`,
+      graphConfig: {
+        type: 'standard',
+        agents: [
+          {
+            agentId: 'agent',
+            provider: Providers.OPENAI,
+            clientOptions: {
+              model: 'gpt-4.1',
+              apiKey: 'test-key',
+              streaming: true,
+              maxRetries: 0,
+              _lc_stream_delay: 0,
+              configuration: {
+                fetch: fakeFetch,
+              },
+            },
+            toolDefinitions: [
+              {
+                name: 'get_weather',
+                description: 'Get weather for a city',
+                parameters: {
+                  type: 'object',
+                  properties: { city: { type: 'string' } },
+                  required: ['city'],
+                } as unknown as t.JsonSchemaType,
+              },
+            ],
+          },
+        ],
+      },
+      eagerEventToolExecution: { enabled: true },
+      returnContent: true,
+      skipCleanup: true,
+      customHandlers: {
+        [GraphEvents.TOOL_END]: new ToolEndHandler(),
+        [GraphEvents.ON_RUN_STEP]: {
+          handle: (event: GraphEvents.ON_RUN_STEP, data: t.StreamEventData) => {
+            runSteps.push(data as t.RunStep);
+            aggregate(event, data);
+          },
+        },
+        [GraphEvents.ON_RUN_STEP_DELTA]: {
+          handle: (
+            event: GraphEvents.ON_RUN_STEP_DELTA,
+            data: t.StreamEventData
+          ) => {
+            stepDeltas.push(data as t.RunStepDeltaEvent);
+            aggregate(event, data);
+          },
+        },
+        [GraphEvents.ON_RUN_STEP_COMPLETED]: {
+          handle: (
+            event: GraphEvents.ON_RUN_STEP_COMPLETED,
+            data: t.StreamEventData
+          ) => {
+            const payload = data as unknown as {
+              result: t.ToolEndEvent;
+            };
+            if (payload.result.tool_call.id === testCase.toolCallId) {
+              preCompletionParts ??= structuredClone(contentParts);
+            }
+            aggregate(event, data);
+          },
+        },
+        [GraphEvents.ON_REASONING_DELTA]: {
+          handle: (
+            event: GraphEvents.ON_REASONING_DELTA,
+            data: t.StreamEventData
+          ) => {
+            messageStepsWithDeltas.add((data as t.ReasoningDeltaEvent).id);
+            aggregate(event, data);
+          },
+        },
+        [GraphEvents.ON_MESSAGE_DELTA]: {
+          handle: (
+            event: GraphEvents.ON_MESSAGE_DELTA,
+            data: t.StreamEventData
+          ) => {
+            messageStepsWithDeltas.add((data as t.MessageDeltaEvent).id);
+            aggregate(event, data);
+          },
+        },
+        [GraphEvents.ON_TOOL_EXECUTE]: {
+          handle: (_event, data, _metadata, graph): void => {
+            const batch = data as unknown as t.ToolExecuteBatchRequest;
+            executedBatches.push(
+              batch.toolCalls.map(({ id, name, args }) => ({
+                id,
+                name,
+                args,
+                eager: graph?.eagerEventToolExecutions.has(id) === true,
+              }))
+            );
+            batch.resolve(
+              batch.toolCalls.map(({ id, args }) => ({
+                toolCallId: id,
+                status: 'success' as const,
+                content: JSON.stringify({
+                  city: (args as { city?: string }).city,
+                  temp_c: 18,
+                }),
+              }))
+            );
+          },
+        },
+      },
+    });
+
+    await run.processStream(
+      { messages: [new HumanMessage('Weather in Berlin and Paris?')] },
+      {
+        configurable: { thread_id: `thread-${testCase.toolCallId}` },
+        version: 'v2',
+      }
+    );
+
+    const toolSteps = runSteps.filter(
+      (step) => step.stepDetails.type === StepTypes.TOOL_CALLS
+    );
+    expect(toolSteps).toHaveLength(2);
+    const unnamedToolSteps = toolSteps.filter(
+      (step) => ((step.stepDetails as t.ToolCallsDetails).tool_calls?.length ?? 0) === 0
+    );
+    expect(unnamedToolSteps).toHaveLength(0);
+    expect(
+      (toolSteps[0].stepDetails as t.ToolCallsDetails).tool_calls
+    ).toMatchObject([{ id: testCase.toolCallId, name: 'get_weather' }]);
+    expect(
+      (toolSteps[1].stepDetails as t.ToolCallsDetails).tool_calls
+    ).toMatchObject([{ id: testCase.secondToolCallId, name: 'get_weather' }]);
+    expect(stepDeltas.map((delta) => delta.id)).toEqual([
+      toolSteps[0].id,
+      toolSteps[0].id,
+      toolSteps[1].id,
+    ]);
+
+    const emptyMessageSteps = runSteps.filter(
+      (step) =>
+        step.stepDetails.type === StepTypes.MESSAGE_CREATION &&
+        !messageStepsWithDeltas.has(step.id)
+    );
+    expect(emptyMessageSteps).toHaveLength(1);
+
+    expect(preCompletionParts).toBeDefined();
+    const firstPreCompletionTool = (preCompletionParts ?? []).find(
+      (part): part is t.ToolCallContent =>
+        part?.type === ContentTypes.TOOL_CALL &&
+        part.tool_call?.id === testCase.toolCallId
+    );
+    expect(firstPreCompletionTool?.tool_call).toMatchObject({
+      id: testCase.toolCallId,
+      name: 'get_weather',
+      args: '{"city":"Berlin"}',
+    });
+
+    if (testCase.expectedLiveTextBeforeCompletion != null) {
+      const preText = (preCompletionParts ?? [])
+        .filter((part): part is t.MessageDeltaUpdate => part?.type === ContentTypes.TEXT)
+        .map((part) => part.text)
+        .join('');
+      expect(preText).toBe(testCase.expectedLiveTextBeforeCompletion);
+    }
+
+    const executedById = new Map(
+      executedBatches.flat().map((entry) => [entry.id, entry])
+    );
+    expect(executedById.get(testCase.toolCallId)).toEqual({
+      id: testCase.toolCallId,
+      name: 'get_weather',
+      args: { city: 'Berlin' },
+      eager: true,
+    });
+    expect(executedById.get(testCase.secondToolCallId)).toEqual({
+      id: testCase.secondToolCallId,
+      name: 'get_weather',
+      args: { city: 'Paris' },
+      eager: true,
+    });
+
+    const parts = contentParts.filter(
+      (part): part is t.MessageContentComplex => part != null
+    );
+    const think = parts
+      .filter((part) => part.type === ContentTypes.THINK)
+      .map((part) => (part as t.ReasoningContentText).think)
+      .join('');
+    const text = parts
+      .filter((part) => part.type === ContentTypes.TEXT)
+      .map((part) => (part as t.MessageDeltaUpdate).text)
+      .join('');
+    expect(think).toBe(testCase.expectedThink);
+    expect(text).toBe(testCase.expectedText);
+    const trailingHoles = contentParts
+      .slice(toolSteps[0].index)
+      .filter((part) => part == null);
+    expect(trailingHoles).toHaveLength(0);
+  });
+});
+
+type GeminiWirePart =
+  | { thought?: boolean; text: string }
+  | {
+      functionCall: {
+        id?: string;
+        name: string;
+        args: Record<string, unknown>;
+      };
+    };
+
+type GeminiWireResponse = {
+  candidates: Array<{
+    index: number;
+    content: { role: 'model'; parts: GeminiWirePart[] };
+    finishReason?: string;
+  }>;
+};
+
+function geminiChunk(
+  parts: GeminiWirePart[],
+  finishReason?: string
+): GeminiWireResponse {
+  return {
+    candidates: [
+      {
+        index: 0,
+        content: { role: 'model', parts },
+        ...(finishReason != null ? { finishReason } : {}),
+      },
+    ],
+  };
+}
+
+function fcPart(city: string, id?: string): GeminiWirePart {
+  return {
+    functionCall: {
+      ...(id != null ? { id } : {}),
+      name: 'get_weather',
+      args: { city },
+    },
+  };
+}
+
+async function withLocalServer(
+  handler: RequestListener,
+  fn: (baseUrl: string) => Promise<void>
+): Promise<void> {
+  const server = createServer(handler);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (address == null || typeof address === 'string') {
+    throw new Error('Missing port');
+  }
+  try {
+    await fn(`http://127.0.0.1:${address.port}/gateway`);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
+}
+
+function summarizeRunSteps(runSteps: t.RunStep[]): Array<Record<string, unknown>> {
+  return runSteps.map((step) => {
+    if (step.stepDetails.type === StepTypes.MESSAGE_CREATION) {
+      return {
+        index: step.index,
+        type: step.type,
+        contentType: step.stepDetails.message_creation.content_type,
+      };
+    }
+    return {
+      index: step.index,
+      type: step.type,
+      toolCalls: (step.stepDetails.tool_calls ?? []).map((call) => ({
+        id: call.id,
+        name: 'function' in call ? call.function.name : call.name,
+      })),
+    };
+  });
+}
+
+describe('Google and Vertex thought + functionCall chunks', () => {
+  const makeWeatherTool = (): DynamicStructuredTool =>
+    new DynamicStructuredTool({
+      name: 'get_weather',
+      description: 'Get weather for a city',
+      schema: {
+        type: 'object',
+        properties: { city: { type: 'string' } },
+        required: ['city'],
+      },
+      func: async (input: unknown): Promise<string> =>
+        JSON.stringify({ city: (input as { city?: string }).city, temp_c: 18 }),
+    });
+
+  async function runWithAggregator({
+    runId,
+    provider,
+    llmConfig,
+    overrideModel,
+  }: {
+    runId: string;
+    provider: t.ProviderName;
+    llmConfig: Record<string, unknown>;
+    overrideModel?: t.ChatModel;
+  }): Promise<{
+    runSteps: t.RunStep[];
+    contentParts: Array<t.MessageContentComplex | undefined>;
+    warnings: string[];
+  }> {
+    const warnings: string[] = [];
+    const warnSpy = jest
+      .spyOn(console, 'warn')
+      .mockImplementation((...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '));
+      });
+    try {
+      const { contentParts, aggregateContent } = createContentAggregator();
+      const runSteps: t.RunStep[] = [];
+      const aggregate = (event: GraphEvents, data: t.StreamEventData): void => {
+        aggregateContent({
+          event,
+          data: data as
+            | t.RunStep
+            | t.MessageDeltaEvent
+            | t.ReasoningDeltaEvent
+            | t.RunStepDeltaEvent
+            | { result: t.ToolEndEvent },
+        });
+      };
+
+      const run = await Run.create<t.IState>({
+        runId,
+        graphConfig: {
+          type: 'standard',
+          llmConfig: { provider, ...llmConfig } as t.LLMConfig,
+          tools: [makeWeatherTool()],
+        },
+        returnContent: true,
+        skipCleanup: true,
+        customHandlers: {
+          [GraphEvents.TOOL_END]: new ToolEndHandler(),
+          [GraphEvents.ON_RUN_STEP]: {
+            handle: (
+              event: GraphEvents.ON_RUN_STEP,
+              data: t.StreamEventData
+            ) => {
+              runSteps.push(data as t.RunStep);
+              aggregate(event, data);
+            },
+          },
+          [GraphEvents.ON_RUN_STEP_DELTA]: {
+            handle: (
+              event: GraphEvents.ON_RUN_STEP_DELTA,
+              data: t.StreamEventData
+            ) => aggregate(event, data),
+          },
+          [GraphEvents.ON_RUN_STEP_COMPLETED]: {
+            handle: (
+              event: GraphEvents.ON_RUN_STEP_COMPLETED,
+              data: t.StreamEventData
+            ) => aggregate(event, data),
+          },
+          [GraphEvents.ON_REASONING_DELTA]: {
+            handle: (
+              event: GraphEvents.ON_REASONING_DELTA,
+              data: t.StreamEventData
+            ) => aggregate(event, data),
+          },
+          [GraphEvents.ON_MESSAGE_DELTA]: {
+            handle: (
+              event: GraphEvents.ON_MESSAGE_DELTA,
+              data: t.StreamEventData
+            ) => aggregate(event, data),
+          },
+        },
+      });
+      if (overrideModel != null && run.Graph != null) {
+        run.Graph.overrideModel = overrideModel;
+      }
+
+      await run.processStream(
+        { messages: [new HumanMessage('Weather in Berlin and Paris?')] },
+        { configurable: { thread_id: `thread-${runId}` }, version: 'v2' }
+      );
+
+      return { runSteps, contentParts, warnings };
+    } finally {
+      warnSpy.mockRestore();
+    }
+  }
+
+  it('CustomChatGoogleGenerativeAI: thought + functionCall chunks match main step shape with no extra holes', async () => {
+    const runGoogleRounds = async (
+      runId: string,
+      rounds: GeminiWireResponse[][]
+    ) => {
+      let roundIndex = 0;
+      let result!: Awaited<ReturnType<typeof runWithAggregator>>;
+      await withLocalServer(
+        (request, response) => {
+          request.resume();
+          const round = rounds[Math.min(roundIndex, rounds.length - 1)];
+          roundIndex += 1;
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          for (const payload of round) {
+            response.write(`data: ${JSON.stringify(payload)}\n\n`);
+          }
+          response.end();
+        },
+        async (baseUrl) => {
+          result = await runWithAggregator({
+            runId,
+            provider: Providers.GOOGLE,
+            llmConfig: {
+              model: 'gemini-2.5-flash',
+              apiKey: 'test-key',
+              baseUrl,
+              _lc_stream_delay: 0,
+              maxRetries: 0,
+            },
+          });
+        }
+      );
+      return result;
+    };
+
+    const round2 = [geminiChunk([{ text: 'Google done.' }], 'STOP')];
+
+    const baseline = await runGoogleRounds('google-separate-baseline', [
+      [
+        geminiChunk([{ thought: true, text: 'T1 ' }]),
+        geminiChunk([fcPart('Berlin', 'call_g1')]),
+        geminiChunk([fcPart('Paris', 'call_g2')], 'STOP'),
+      ],
+      round2,
+    ]);
+
+    const mixed = await runGoogleRounds('google-mixed-thought-fc', [
+      [
+        geminiChunk([{ thought: true, text: 'T1 ' }, fcPart('Berlin', 'call_g1')]),
+        geminiChunk(
+          [{ thought: true, text: 'T2' }, fcPart('Paris', 'call_g2')],
+          'STOP'
+        ),
+      ],
+      round2,
+    ]);
+
+    expect(mixed.warnings).toEqual([]);
+    expect(summarizeRunSteps(mixed.runSteps)).toEqual(
+      summarizeRunSteps(baseline.runSteps)
+    );
+    expect(mixed.contentParts.map((part) => part?.type)).toEqual(
+      baseline.contentParts.map((part) => part?.type)
+    );
+    const think = mixed.contentParts
+      .filter((part): part is t.ReasoningContentText => part?.type === ContentTypes.THINK)
+      .map((part) => part.think)
+      .join('');
+    const text = mixed.contentParts
+      .filter((part): part is t.MessageDeltaUpdate => part?.type === ContentTypes.TEXT)
+      .map((part) => part.text)
+      .join('');
+    expect(think).toBe('T1 T2');
+    expect(text).toBe('Google done.');
+
+    const withText = await runGoogleRounds('google-mixed-thought-text-fc', [
+      [
+        geminiChunk(
+          [
+            { thought: true, text: 'T1' },
+            { text: 'Checking.' },
+            fcPart('Berlin', 'call_g3'),
+          ],
+          'STOP'
+        ),
+      ],
+      round2,
+    ]);
+    expect(withText.contentParts.map((part) => part?.type)).toEqual([
+      ContentTypes.THINK,
+      ContentTypes.TEXT,
+      ContentTypes.TOOL_CALL,
+      ContentTypes.TEXT,
+    ]);
+    expect(
+      (withText.contentParts[0] as t.ReasoningContentText).think
+    ).toBe('T1');
+    expect((withText.contentParts[1] as t.MessageDeltaUpdate).text).toBe(
+      'Checking.'
+    );
+  });
+
+  it('@langchain/google-genai ChatGoogleGenerativeAI: thought + functionCall chunks preserve thoughts without holes', async () => {
+    const model = new ChatGoogleGenerativeAI({
+      apiKey: 'test-key',
+      model: 'gemini-2.5-flash',
+      maxRetries: 0,
+    });
+    const rounds: GeminiWireResponse[][] = [
+      [
+        geminiChunk([{ thought: true, text: 'LG1 ' }, fcPart('Berlin', 'call_lg1')]),
+        geminiChunk(
+          [{ thought: true, text: 'LG2' }, fcPart('Paris', 'call_lg2')],
+          'STOP'
+        ),
+      ],
+      [geminiChunk([{ text: 'LangChain Google done.' }], 'STOP')],
+    ];
+    let roundIndex = 0;
+    (
+      model as unknown as {
+        client: { generateContentStream: unknown };
+      }
+    ).client.generateContentStream = jest.fn(async () => {
+      const chunks = rounds[Math.min(roundIndex, rounds.length - 1)];
+      roundIndex += 1;
+      return {
+        stream: (async function* () {
+          for (const chunk of chunks) {
+            yield chunk;
+          }
+        })(),
+      };
+    });
+
+    const result = await runWithAggregator({
+      runId: 'langchain-google-genai-mixed',
+      provider: Providers.GOOGLE,
+      llmConfig: { model: 'gemini-2.5-flash', apiKey: 'test-key' },
+      overrideModel: model as unknown as t.ChatModel,
+    });
+
+    expect(result.warnings).toEqual([]);
+    expect(result.contentParts.map((part) => part?.type)).toEqual([
+      ContentTypes.THINK,
+      undefined,
+      ContentTypes.TOOL_CALL,
+      ContentTypes.TOOL_CALL,
+      ContentTypes.TEXT,
+    ]);
+    expect((result.contentParts[0] as t.ReasoningContentText).think).toBe(
+      'LG1 LG2'
+    );
+    expect((result.contentParts[4] as t.MessageDeltaUpdate).text).toBe(
+      'LangChain Google done.'
+    );
+  });
+
+  it.each(['gemini-2.5-flash', 'gemini-3-flash'])(
+    'ChatVertexAI (%s): thought + functionCall and thought + text chunks preserve thoughts without holes or mismatches',
+    async (modelName) => {
+      const model = new ChatVertexAI({
+        model: modelName,
+        authOptions: {
+          projectId: 'test-project',
+          credentials: { client_email: 'test@test', private_key: 'test' },
+        },
+        maxRetries: 0,
+      });
+
+      const rounds: GeminiWireResponse[][] = [
+        [
+          geminiChunk([{ thought: true, text: 'VT1 ' }, fcPart('Berlin')]),
+          geminiChunk([{ thought: true, text: 'VT2' }, fcPart('Paris')], 'STOP'),
+        ],
+        [
+          geminiChunk(
+            [{ thought: true, text: 'VT3' }, { text: 'Vertex done.' }],
+            'STOP'
+          ),
+        ],
+      ];
+      let roundIndex = 0;
+      (
+        model as unknown as {
+          streamedConnection: { request: unknown };
+        }
+      ).streamedConnection.request = jest.fn(async () => {
+        const outputs = rounds[Math.min(roundIndex, rounds.length - 1)];
+        roundIndex += 1;
+        let idx = 0;
+        return {
+          data: {
+            get streamDone(): boolean {
+              return idx > outputs.length;
+            },
+            async nextChunk(): Promise<unknown> {
+              const output = idx < outputs.length ? outputs[idx] : null;
+              idx += 1;
+              return output;
+            },
+          },
+        };
+      });
+
+      const result = await runWithAggregator({
+        runId: `vertex-mixed-${modelName}`,
+        provider: Providers.VERTEXAI,
+        llmConfig: { model: modelName },
+        overrideModel: model as unknown as t.ChatModel,
+      });
+
+      expect(result.warnings).toEqual([]);
+      expect(result.contentParts.map((part) => part?.type)).toEqual([
+        ContentTypes.THINK,
+        undefined,
+        ContentTypes.TOOL_CALL,
+        ContentTypes.TOOL_CALL,
+        ContentTypes.THINK,
+        ContentTypes.TEXT,
+      ]);
+      expect((result.contentParts[0] as t.ReasoningContentText).think).toBe(
+        'VT1 VT2'
+      );
+      expect((result.contentParts[4] as t.ReasoningContentText).think).toBe(
+        'VT3'
+      );
+      expect((result.contentParts[5] as t.MessageDeltaUpdate).text).toBe(
+        'Vertex done.'
+      );
+    }
+  );
 });
