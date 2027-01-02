@@ -71,7 +71,7 @@ const thought = { type: 'reasoning', reasoning: 'r' };
 const text = { type: 'text', text: 'a' };
 const tool = ContentTypes.TOOL_CALL;
 
-it.each<[string, Chunk[], string[]]>([
+it.each<[string, Chunk[], string[], Providers?]>([
   [
     'middle',
     [delta('r1'), delta('r2', 'a1'), { content: 'a2' }],
@@ -82,7 +82,23 @@ it.each<[string, Chunk[], string[]]>([
   [
     'consecutive',
     [delta('r1', 'a1'), delta('r2', 'a2')],
-    ['think:r1r2', 'text:a1', 'text:a2'],
+    ['think:r1', 'text:a1a2'],
+  ],
+  [
+    'OpenRouter word',
+    [delta('r1', 'Hel'), delta('r2', 'lo')],
+    ['think:r1', 'text:Hello'],
+    Providers.OPENROUTER,
+  ],
+  [
+    'word before a tool',
+    [{ content: 'Hel' }, { ...delta('r', 'lo'), tool_call_chunks: start }],
+    ['text:Hello', tool],
+  ],
+  [
+    'reasoning inside inline tags',
+    [{ content: '<think>a' }, delta('x', 'b</think>answer')],
+    ['think:<think>ab</think>', 'text:answer'],
   ],
   ['array', [{ content: [thought, text] }], ['think:r', 'text:a']],
   [
@@ -108,8 +124,8 @@ it.each<[string, Chunk[], string[]]>([
     ],
     ['text:a'],
   ],
-])('streams %s', async (_, chunks, expected) => {
-  expect(await stream(chunks)).toEqual(expected);
+])('streams %s', async (_, chunks, expected, provider = Providers.OPENAI) => {
+  expect(await stream(chunks, provider)).toEqual(expected);
 });
 
 it.each(['a', ''])('keeps reasoning and "%s" before a tool', async (answer) => {

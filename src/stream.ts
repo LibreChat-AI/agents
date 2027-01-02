@@ -1829,7 +1829,7 @@ function hasCurrentTextDeltaStep({
   graph: StandardGraph;
   metadata?: Record<string, unknown>;
 }): boolean {
-  if (metadata == null) {
+  if (metadata == null || graph.stepKeyIds.size === 0) {
     return false;
   }
   const baseStepKey = graph.getStepBaseKey(metadata);
@@ -1904,7 +1904,7 @@ export function dispatchesChatModelStream(handler?: t.EventHandler): boolean {
  * must stay on the step opened by the first chunk. */
 function splitMixedChunk(
   chunk: Partial<AIMessageChunk>,
-  { provider, reasoningKey }: AgentContext,
+  { provider, reasoningKey, inlineText, lastToken }: AgentContext,
   graph: StandardGraph,
   metadata?: Record<string, unknown>
 ): Partial<AIMessageChunk>[] | undefined {
@@ -1920,6 +1920,13 @@ function splitMixedChunk(
   const distinct =
     typeof reasoning === 'string' && reasoning !== '' && reasoning !== content;
   if (!structured && !distinct) return;
+  if (
+    lastToken != null &&
+    !lastToken.endsWith(THINK_CLOSE) &&
+    inlineText?.attempt === metadata?.[STREAM_LIMIT_ATTEMPT_KEY]
+  ) {
+    return;
+  }
   if (
     parts &&
     isGoogleLike(provider) &&
@@ -1945,15 +1952,20 @@ function splitMixedChunk(
   const text = parts ? parts.filter(isTextContentPart) : (content ?? '');
   if (!tool && !text.length) return;
 
+  const rest = { ...chunk, content: text, additional_kwargs: {} };
+  // Once a tool step opens, string deltas are treated as arguments.
+  const beforeTool =
+    tool && text.length && !calls.some((call) => call.args === text)
+      ? [{ content: text }, { ...rest, content: '' }]
+      : undefined;
+  // A new reasoning transition would split the answer mid-word.
+  if (text.length && hasCurrentTextDeltaStep({ graph, metadata })) {
+    return beforeTool;
+  }
   const first: Partial<AIMessageChunk> = structured
     ? { content: blocks }
     : { content: '', additional_kwargs: { [reasoningKey]: reasoning } };
-  const rest = { ...chunk, content: text, additional_kwargs: {} };
-  // Once a tool step opens, string deltas are treated as arguments.
-  if (tool && text.length && !calls.some((call) => call.args === text)) {
-    return [first, { content: text }, { ...rest, content: '' }];
-  }
-  return [first, rest];
+  return beforeTool ? [first, ...beforeTool] : [first, rest];
 }
 
 export class ChatModelStreamHandler implements t.EventHandler {
