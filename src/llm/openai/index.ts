@@ -211,27 +211,70 @@ type OpenAIManagedRequestParams = {
   safety_identifier?: string;
 };
 
-function stripResponsesToolCacheControl<T>(tools: T): T {
+type ResponsesToolExtras = {
+  cache_control?: unknown;
+};
+
+type ResponsesToolCandidate = {
+  cache_control?: unknown;
+  extras?: unknown;
+  strict?: boolean | null;
+};
+
+/**
+ * Strips Anthropic-style `cache_control` markers and maps `strict: null` from
+ * `@langchain/openai` to `strict: false` on Responses tools. Leaving `strict`
+ * out makes OpenAI's Responses API try to promote the schema to strict mode,
+ * while `null` is rejected by strict OpenAI-compatible servers.
+ */
+function normalizeResponsesTools<T>(tools: T): T {
   if (!Array.isArray(tools)) {
     return tools;
   }
 
-  return tools.map((tool) => {
-    if (tool == null || typeof tool !== 'object') {
-      return tool;
+  let normalized: unknown[] | undefined;
+  for (let i = 0; i < tools.length; i++) {
+    const tool: unknown = tools[i];
+    if (tool == null || typeof tool !== 'object' || Array.isArray(tool)) {
+      normalized?.push(tool);
+      continue;
     }
-    const clone = { ...(tool as Record<string, unknown>) };
-    delete clone.cache_control;
-    if (
-      clone.extras != null &&
-      typeof clone.extras === 'object' &&
-      !Array.isArray(clone.extras)
-    ) {
-      clone.extras = { ...(clone.extras as Record<string, unknown>) };
-      delete (clone.extras as Record<string, unknown>).cache_control;
+    const record = tool as ResponsesToolCandidate;
+    const hasCacheControl = Object.hasOwn(record, 'cache_control');
+    const hasNullStrict =
+      Object.hasOwn(record, 'strict') && record.strict === null;
+    const rawExtras = record.extras;
+    const extras =
+      rawExtras != null &&
+      typeof rawExtras === 'object' &&
+      !Array.isArray(rawExtras)
+        ? (rawExtras as ResponsesToolExtras)
+        : undefined;
+    const hasExtrasCacheControl =
+      extras != null && Object.hasOwn(extras, 'cache_control');
+
+    if (!hasCacheControl && !hasNullStrict && !hasExtrasCacheControl) {
+      normalized?.push(tool);
+      continue;
     }
-    return clone;
-  }) as T;
+
+    normalized ??= (tools as unknown[]).slice(0, i);
+    const clone: ResponsesToolCandidate = { ...record };
+    if (hasCacheControl) {
+      delete clone.cache_control;
+    }
+    if (hasNullStrict) {
+      clone.strict = false;
+    }
+    if (hasExtrasCacheControl) {
+      const clonedExtras: ResponsesToolExtras = { ...extras };
+      delete clonedExtras.cache_control;
+      clone.extras = clonedExtras;
+    }
+    normalized.push(clone);
+  }
+
+  return (normalized ?? tools) as T;
 }
 
 type ResponsesReplayTarget = {
@@ -2634,7 +2677,7 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
     const params = {
       ...baseParams,
       ...(baseParams.tools != null && {
-        tools: stripResponsesToolCacheControl(baseParams.tools),
+        tools: normalizeResponsesTools(baseParams.tools),
       }),
       ...(cacheControl != null && {
         cache_control: cacheControl,
@@ -2949,7 +2992,7 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
   invocationParams(
     options?: this['ParsedCallOptions']
   ): ReturnType<OriginalAzureChatOpenAIResponses['invocationParams']> {
-    const params = applyManagedRequestParams(
+    const baseParams = applyManagedRequestParams(
       preserveResponsesToolChoice(
         super.invocationParams(normalizeResponsesToolChoice(options)),
         options?.tool_choice
@@ -2959,6 +3002,12 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
         safetyIdentifier: this.safetyIdentifier,
       }
     );
+    const params = {
+      ...baseParams,
+      ...(baseParams.tools != null && {
+        tools: normalizeResponsesTools(baseParams.tools),
+      }),
+    };
     if (
       shouldIncludeEncryptedReasoning(this.model, params, this.astraRulesApply)
     ) {
