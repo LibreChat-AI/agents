@@ -37,18 +37,22 @@ type ChunkInput = string | Partial<AIMessageChunk>;
 async function streamChunks(
   chunks: ChunkInput[],
   afterTool?: string[],
-  options?: { abortAfter?: number; throwAfter?: number; invokeOnly?: boolean; hostHandlers?: boolean; onReasoning?: (g: NonNullable<Run<t.IState>['Graph']>) => void }
+  options?: { abortAfter?: number; throwAfter?: number; throwOnFlush?: boolean; invokeOnly?: boolean; hostHandlers?: boolean; onReasoning?: (g: NonNullable<Run<t.IState>['Graph']>) => void }
 ): Promise<{
   think: string;
   text: string;
   types: string[];
   parts: t.MessageContentComplex[];
   stored?: t.MessageContentComplex[];
+  openSteps: number;
 }> {
   const { contentParts, aggregateContent } = createContentAggregator();
   const ref: { graph?: NonNullable<Run<t.IState>['Graph']> } = {};
   const aggregate: t.EventHandler = {
     handle: (event, data) => {
+      if (options?.throwOnFlush === true && event === GraphEvents.ON_MESSAGE_DELTA && (data as { delta?: { content?: Array<{ text?: string }> } }).delta?.content?.[0]?.text === '<') {
+        throw new Error('host delta fail');
+      }
       aggregateContent({
         event: event as GraphEvents,
         data: data as t.RunStep,
@@ -135,6 +139,7 @@ async function streamChunks(
     types: parts.map((part) => part.type ?? ''),
     parts,
     stored,
+    openSteps: run.Graph.contentData.filter((s) => s.status == null || s.status === 'in_progress').length,
   };
 }
 
@@ -261,7 +266,7 @@ describe('inline <think> tags', () => {
     expect(filterSubagentResult([new AIMessageChunk('<thinking>Plan</thinking>\n\n')])).toBe('Task completed');
   });
 
-  it.each<[string, ChunkInput[], { hostHandlers?: boolean; throwAfter?: number; onReasoning?: (g: NonNullable<Run<t.IState>['Graph']>) => void } | undefined, t.MessageContentComplex[]]>([
+  it.each<[string, ChunkInput[], { hostHandlers?: boolean; throwAfter?: number; throwOnFlush?: boolean; onReasoning?: (g: NonNullable<Run<t.IState>['Graph']>) => void } | undefined, t.MessageContentComplex[]]>([
     ['fence on same line as closing tag', ['<think>p</think>```xml\n<a>\n\n<thinking>\n</a>\n```'], undefined, [{ type: ContentTypes.THINK, think: '<think>p</think>' }, { type: ContentTypes.TEXT, text: '```xml\n<a>\n\n<thinking>\n</a>\n```' }]],
     ['native reasoning after inline block', ['<think>a</think>', { content: '', additional_kwargs: { reasoning_content: 'r' } }, 'Hel', 'lo'], undefined, [{ type: ContentTypes.THINK, think: '<think>a</think>r' }, { type: ContentTypes.TEXT, text: 'Hello' }]],
     ['whitespace before native reasoning', ['\n\n', { content: '', additional_kwargs: { reasoning_content: 'r' } }, 'Answer'], undefined, [{ type: ContentTypes.THINK, think: 'r' }, { type: ContentTypes.TEXT, text: '\n\nAnswer' }]],
@@ -270,9 +275,12 @@ describe('inline <think> tags', () => {
     ['provider error with host handlers', ['x\n<'], { hostHandlers: true, throwAfter: 1 }, [{ type: ContentTypes.TEXT, text: 'x\n<' }]],
     ['native reasoning then inline block', [{ content: '', additional_kwargs: { reasoning_content: 'r1' } }, '<think>r2</think>Answer'], undefined, [{ type: ContentTypes.THINK, think: 'r1' }, { type: ContentTypes.THINK, think: '<think>r2</think>' }, { type: ContentTypes.TEXT, text: 'Answer' }]],
     ['mid-stream tool finish keeps block open', ['<think>a', 'b</think>c'], { onReasoning: (g) => { g.invokedToolIds ??= new Set(['t1']); } }, [{ type: ContentTypes.THINK, think: '<think>a' }, { type: ContentTypes.THINK, think: 'b</think>' }, { type: ContentTypes.TEXT, text: 'c' }]],
+    ['text past splitter before <thinking>', [{ content: [{ type: ContentTypes.TEXT, text: 'Use ', citations: [{ cited_text: 'c' }] }] }, '<thinking> tags for this.'], undefined, [{ type: ContentTypes.TEXT, text: 'Use <thinking> tags for this.', citations: [{ cited_text: 'c' }] }]],
+    ['throwing host handler on flush still closes steps', ['x\n<'], { hostHandlers: true, throwAfter: 1, throwOnFlush: true }, [{ type: ContentTypes.TEXT, text: 'x\n' }]],
   ])('handles edge case: %s', async (_, chunks, opts, expected) => {
     const res = await streamChunks(chunks, undefined, opts);
     expect(res.parts).toEqual(expected);
+    expect(res.openSteps).toBe(0);
   });
 
   it('recognizes a thinking block after a closed code fence and with host handlers', async () => {

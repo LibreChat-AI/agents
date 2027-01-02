@@ -2075,10 +2075,14 @@ export class Run<_T extends t.BaseGraphState> {
        * content and session serialization.
        */
       if (!this.isAwaitingResume(streamThrew)) {
-        try {
-          if (this.providerTextProtection == null && !isInlineFlushBlocked(streamErr)) {
+        if (this.providerTextProtection == null && !isInlineFlushBlocked(streamErr)) {
+          try {
             await flushInlineText(this.Graph);
+          } catch {
+            /* flush must not prevent step closure or mask the stream outcome */
           }
+        }
+        try {
           await this.Graph.closeUnfinishedRunSteps(
             this.resolveSweepStatus(streamThrew, streamAborted),
             terminalAt

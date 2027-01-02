@@ -230,6 +230,20 @@ export function plainInlineText(content: unknown, allowToolUse = false): string 
   return out;
 }
 
+function noteBypassedText(inlineText: InlineTextState, content: unknown): void {
+  if (inlineText.closeTag != null) return;
+  let text = '';
+  if (typeof content === 'string') text = content;
+  else if (Array.isArray(content)) {
+    for (const part of content as Array<{ text?: unknown } | null>) {
+      if (typeof part?.text === 'string') text += part.text;
+    }
+  }
+  if (text === '') return;
+  inlineText.started = true;
+  for (const ch of text) stepCode(inlineText, ch);
+}
+
 /** Inline `<think>` / `<thinking>` state for this model attempt; an earlier attempt's is dropped. */
 function getInlineText(
   agentContext: AgentContext,
@@ -2520,6 +2534,7 @@ export class ChatModelStreamHandler implements t.EventHandler {
             metadata
           );
         }
+        noteBypassedText(inlineText, content);
         return;
       }
     }
@@ -2648,6 +2663,7 @@ hasToolCallChunks: ${hasToolCallChunks}
       return;
     } else if (typeof content === 'string') {
       if (agentContext.currentTokenType === ContentTypes.TEXT) {
+        if (inlineSource == null) noteBypassedText(inlineText, content);
         await graph.dispatchMessageDelta(
           stepId,
           {
@@ -2675,6 +2691,7 @@ hasToolCallChunks: ${hasToolCallChunks}
         );
       }
     } else if (content.every((c) => isTextContentPart(c))) {
+      if (inlineSource == null) noteBypassedText(inlineText, content);
       await graph.dispatchMessageDelta(
         stepId,
         {
