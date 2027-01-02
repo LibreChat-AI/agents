@@ -120,6 +120,7 @@ import { stampSyntheticProviderMessage } from '@/messages/provenance';
 import { ToolResultProtectionError } from '@/protection/toolResult';
 import { isOpenAILike, isLibreChatOpenAIModel } from '@/utils/llm';
 import { executeHooks, mergeAggregatedHookResults } from '@/hooks';
+import { flushInlineText, isInlineFlushBlocked } from '@/stream';
 import { convertInjectedMessages } from '@/messages/injected';
 import { initializeLangfuseTracing } from './instrumentation';
 import { seedRunInitialSessions } from '@/utils/toolSessions';
@@ -1716,6 +1717,7 @@ export class Run<_T extends t.BaseGraphState> {
      * preserving session hooks would leak them into the next run.
      */
     let streamThrew = false;
+    let streamErr: unknown;
     let streamAborted = false;
     /**
      * When the stream itself ended — captured before the post-stream work in
@@ -1822,6 +1824,7 @@ export class Run<_T extends t.BaseGraphState> {
           }
 
           if (eventName === GraphEvents.CHAT_MODEL_END && this.Graph != null) {
+            await flushInlineText(this.Graph, metadata);
             await this.Graph.settleSearchCitations(metadata);
             await this.Graph.closeOpenMessageStep(metadata, modelEndAt);
           }
@@ -1996,6 +1999,7 @@ export class Run<_T extends t.BaseGraphState> {
     } catch (err) {
       terminalAt = Date.now();
       streamThrew = true;
+      streamErr = err;
       if (err instanceof HandoffLimitError)
         this._haltedReason = 'handoff_limit';
       await langfuseHandler?.handleChainError(
@@ -2071,6 +2075,13 @@ export class Run<_T extends t.BaseGraphState> {
        * content and session serialization.
        */
       if (!this.isAwaitingResume(streamThrew)) {
+        if (this.providerTextProtection == null && !isInlineFlushBlocked(streamErr)) {
+          try {
+            await flushInlineText(this.Graph);
+          } catch {
+            /* flush must not prevent step closure or mask the stream outcome */
+          }
+        }
         try {
           await this.Graph.closeUnfinishedRunSteps(
             this.resolveSweepStatus(streamThrew, streamAborted),

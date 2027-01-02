@@ -180,6 +180,7 @@ import { stableStringify } from '@/tools/eagerEventExecution';
 import { convertInjectedMessages } from '@/messages/injected';
 import { resolveClientOptionsModel } from '@/llm/request';
 import { composeAbortSignals } from '@/utils/misc';
+import { splitInlineContent } from '@/stream';
 import { HandlerRegistry } from '@/events';
 import { sleep } from '@/utils/run';
 
@@ -4878,6 +4879,13 @@ export function filterGraphSubagentResult(
  * Returns "Task completed" only when no AIMessage in the history contains
  * any text.
  */
+function stripInlineThinking(text: string): string {
+  const pieces = splitInlineContent(text);
+  if (pieces == null || !pieces.some((p) => p.type === ContentTypes.THINK)) return text;
+  const visible = pieces.filter((p) => p.type === ContentTypes.TEXT).map((p) => p.content).join('');
+  return visible.trim() !== '' ? visible : '';
+}
+
 export function filterSubagentResult(messages: BaseMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     if (messages[i]._getType() !== 'ai') {
@@ -4887,7 +4895,8 @@ export function filterSubagentResult(messages: BaseMessage[]): string {
     const content = messages[i].content;
 
     if (typeof content === 'string') {
-      if (content) return content;
+      const visible = stripInlineThinking(content);
+      if (visible) return visible;
       continue;
     }
 
@@ -4956,7 +4965,8 @@ export function filterSubagentResult(messages: BaseMessage[]): string {
     flushTextDeltaParts();
 
     if (textParts.length > 0) {
-      return textParts.join('\n');
+      const visible = stripInlineThinking(textParts.join('\n'));
+      if (visible) return visible;
     }
   }
 

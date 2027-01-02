@@ -229,6 +229,7 @@ import { isFadingTier, isInformativeFadingTier } from '@/messages/fading';
 import { createContextPressureMeter } from '@/llm/contextPressureMeter';
 import { safeDispatchCustomEvent, emitAgentLog } from '@/utils/events';
 import { createCloudflareCodingToolBundle } from '@/tools/cloudflare';
+import { dispatchInlinePieces, splitInlineContent } from '@/stream';
 import { resolveServingToolFiles } from '@/llm/toolFileDestination';
 import { calculateMaxToolCallInputChars } from '@/utils/truncation';
 import { prepareToolsForPromptCache } from '@/llm/promptCacheTools';
@@ -617,20 +618,29 @@ async function dispatchMessageCreationStep({
 
 async function dispatchTextMessageContent({
   graph,
+  agentContext,
   stepKey,
   provider,
   content,
   metadata,
 }: {
-  graph: Graph<t.BaseGraphState>;
+  graph: StandardGraph;
+  agentContext?: AgentContext;
   stepKey: string;
   provider?: t.ProviderName;
   content: t.MessageDelta['content'];
   metadata: Record<string, unknown>;
 }): Promise<boolean> {
-  const messageId = getMessageId(stepKey, graph) ?? '';
-  if (!messageId) {
-    return false;
+  const pieces = agentContext != null ? splitInlineContent(content) : undefined;
+  const inlinePieces = pieces?.some((piece) => piece.type === ContentTypes.THINK) === true ? pieces : undefined;
+  const messageId = inlinePieces != null ? '' : (getMessageId(stepKey, graph) ?? '');
+  if (inlinePieces == null && !messageId) return false;
+  if (agentContext?.inlineText != null) {
+    Object.assign(agentContext.inlineText, { held: '', metadata: undefined, started: true });
+  }
+  if (inlinePieces != null && agentContext != null) {
+    await dispatchInlinePieces(graph, agentContext, inlinePieces, metadata);
+    return true;
   }
   if (hasGoogleServerSideToolDeltaContent(provider, content)) {
     for (const contentPart of content) {
@@ -2912,7 +2922,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     if (agentContext.currentTokenType === ContentTypes.THINK) {
       // Reasoning resumed after text keeps its own part, so replayed blocks stay in order
       keyList.push(
-        agentContext.providerReasoningReplay &&
+        (agentContext.providerReasoningReplay || agentContext.tokenTypeSwitch === 'content') &&
           agentContext.reasoningTransitionCount > 0
           ? `reasoning-${agentContext.reasoningTransitionCount}`
           : 'reasoning'
@@ -3035,7 +3045,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     if (messages == null) {
       return undefined;
     }
-    return convertMessagesToContent(messages.slice(this.startIndex));
+    return convertMessagesToContent(messages.slice(this.startIndex), splitInlineContent);
   }
 
   getCalibrationRatio(): number {
@@ -4947,6 +4957,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         return true;
       };
 
+      let prevInlineText = agentContext.inlineText;
       try {
         if (preInvokeContextOverflowError != null) {
           throw preInvokeContextOverflowError;
@@ -4986,6 +4997,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           graph: this,
           metadata,
         });
+        prevInlineText = agentContext.inlineText;
         /**
          * A tripped stream circuit breaker is a deliberate abort, not a
          * provider failure: entering overflow recovery or the fallback chain
@@ -5546,6 +5558,10 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         graph: this,
         metadata,
       });
+      const hasStreamedInlineText =
+        agentContext.inlineText != null &&
+        agentContext.inlineText !== prevInlineText &&
+        agentContext.inlineText.started;
       const dispatchableFinalReasoningContent =
         getDispatchableFinalReasoningContent({
           agentContext,
@@ -5566,10 +5582,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         if (dispatchedReasoning) {
           markPostReasoningContent(agentContext);
         }
-        if (textMessageContent != null && !hasStreamedTextDeltaStep) {
+        if (textMessageContent != null && !hasStreamedTextDeltaStep && !hasStreamedInlineText) {
           const stepKey = this.getStepKey(metadata);
           const dispatchedText = await dispatchTextMessageContent({
             graph: this,
+            agentContext,
             stepKey,
             provider: agentContext.provider,
             content: textMessageContent,
@@ -5604,10 +5621,11 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         if (dispatchedReasoning && textMessageContent != null) {
           markPostReasoningContent(agentContext);
         }
-        if (textMessageContent != null && !hasStreamedTextDeltaStep) {
+        if (textMessageContent != null && !hasStreamedTextDeltaStep && !hasStreamedInlineText) {
           const stepKey = this.getStepKey(metadata);
           await dispatchTextMessageContent({
             graph: this,
+            agentContext,
             stepKey,
             provider: agentContext.provider,
             content: textMessageContent,
