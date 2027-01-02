@@ -18,6 +18,7 @@ import {
 } from './format';
 import { createSearchAPI, createSourceProcessor } from './search';
 import { createKeenableScraper } from './keenable-scraper';
+import { createTinyFishScraper } from './tinyfish-scraper';
 import { createSerperScraper } from './serper-scraper';
 import { createTavilyScraper } from './tavily-scraper';
 import { createFirecrawlScraper } from './firecrawl';
@@ -520,6 +521,11 @@ export const createSearchTool = (
     crwApiUrl,
     crwSearchOptions,
     crwScraperOptions,
+    tinyfishApiKey,
+    tinyfishSearchUrl,
+    tinyfishFetchUrl,
+    tinyfishSearchOptions,
+    tinyfishScraperOptions,
     scraperTimeout,
     jinaApiKey,
     jinaApiUrl,
@@ -552,7 +558,11 @@ export const createSearchTool = (
     news: newsSchema,
   };
 
-  if (searchProvider === 'serper' || searchProvider === 'tavily') {
+  if (
+    searchProvider === 'serper' ||
+    searchProvider === 'tavily' ||
+    searchProvider === 'tinyfish'
+  ) {
     schemaProperties.country = countrySchema;
   }
 
@@ -577,6 +587,9 @@ export const createSearchTool = (
     crwApiKey,
     crwApiUrl,
     crwSearchOptions,
+    tinyfishApiKey,
+    tinyfishSearchUrl,
+    tinyfishSearchOptions,
     httpAgent,
     httpsAgent,
   });
@@ -627,6 +640,19 @@ export const createSearchTool = (
         keenableSearchOptions?.attributionTitle,
       httpAgent: httpAgent ?? keenableScraperOptions?.httpAgent,
       httpsAgent: httpsAgent ?? keenableScraperOptions?.httpsAgent,
+      logger,
+    });
+  } else if (scraperProvider === 'tinyfish') {
+    scraperInstance = createTinyFishScraper({
+      ...tinyfishScraperOptions,
+      apiKey:
+        tinyfishScraperOptions?.apiKey ??
+        tinyfishApiKey ??
+        process.env.TINYFISH_API_KEY,
+      apiUrl: tinyfishScraperOptions?.apiUrl ?? tinyfishFetchUrl,
+      timeout: scraperTimeout ?? tinyfishScraperOptions?.timeout,
+      httpAgent: httpAgent ?? tinyfishScraperOptions?.httpAgent,
+      httpsAgent: httpsAgent ?? tinyfishScraperOptions?.httpsAgent,
       logger,
     });
   } else {
@@ -685,12 +711,15 @@ export const createSearchTool = (
     provider: searchProvider,
     safeSearch,
     // Keenable is organic-only: its API ignores `type`, so image/news
-    // sub-searches would spend rate limit and merge nothing.
-    supportsImages: searchProvider !== 'keenable',
+    // sub-searches would spend rate limit and merge nothing. TinyFish has
+    // web and news search but no image or video search.
+    supportsImages:
+      searchProvider !== 'keenable' && searchProvider !== 'tinyfish',
     supportsVideos:
       searchProvider !== 'tavily' &&
       searchProvider !== 'keenable' &&
-      searchProvider !== 'crw',
+      searchProvider !== 'crw' &&
+      searchProvider !== 'tinyfish',
     supportsNews: searchProvider !== 'keenable',
     sourceProcessor,
     onGetHighlights,

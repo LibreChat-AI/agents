@@ -167,3 +167,27 @@ export function getAttribution(
 
   return getDomainName(link, metadata, logger);
 }
+
+export const normalizeUrlKey = (url: string): string => {
+  try {
+    const parsedUrl = new URL(url);
+    parsedUrl.hash = '';
+    if (parsedUrl.pathname.length > 1) {
+      parsedUrl.pathname = parsedUrl.pathname.replace(/\/+$/, '');
+    }
+    return parsedUrl.toString();
+  } catch {
+    return url;
+  }
+};
+
+export const setUrlResult = <T extends { url: string }>(
+  map: Map<string, T>,
+  entry: T
+): void => {
+  map.set(entry.url, entry);
+  const normalizedUrl = normalizeUrlKey(entry.url);
+  if (!map.has(normalizedUrl)) {
+    map.set(normalizedUrl, entry);
+  }
+};
