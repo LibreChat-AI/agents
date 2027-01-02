@@ -15,6 +15,7 @@ import type {
   SubagentTaskStore,
   SubagentUpdateEvent,
 } from '@/types';
+import { SubagentExecutionError, SubagentTimeoutError } from './diagnostics';
 
 const DEFAULT_COMPLETED_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_ERROR_CHARS = 4 * 1024;
@@ -331,11 +332,7 @@ export class InMemorySubagentTaskStore implements SubagentTaskStore {
     this.runningTasks += 1;
     this.totalTasks += 1;
     task.timeout = setTimeout(() => {
-      this.finishWithError(
-        task,
-        'error',
-        new Error('Detached subagent task timed out.')
-      );
+      this.finishWithError(task, 'error', new SubagentTimeoutError());
     }, this.options.taskTimeoutMs);
     task.timeout.unref();
     const runtime = this.createRuntime(task);
@@ -687,7 +684,9 @@ export class InMemorySubagentTaskStore implements SubagentTaskStore {
       toErrorMessage(error),
       this.options.maxErrorChars
     );
-    const resolved = new Error(message);
+    /** The task's abort reason reaches the host, which trusts the typed error's words. */
+    const resolved =
+      error instanceof SubagentExecutionError ? error : new Error(message);
     task.status = status;
     this.runningTasks -= 1;
     task.acceptingControls = false;

@@ -622,6 +622,7 @@ export class Run<_T extends t.BaseGraphState> {
   private subagentTasks?: t.SubagentTaskConfig;
   private subagentContext?: t.SubagentContextAdapter;
   private onSubagentResolutionFailure?: t.StandardGraphInput['onSubagentResolutionFailure'];
+  private onSubagentExecutionFailure?: t.StandardGraphInput['onSubagentExecutionFailure'];
   private indexTokenCountMap?: Record<string, number>;
   calibrationRatio: number = 1;
   fadingTier?: t.FadingTier;
@@ -719,6 +720,7 @@ export class Run<_T extends t.BaseGraphState> {
     this.subagentTasks = config.subagentTasks;
     this.subagentContext = config.subagentContext;
     this.onSubagentResolutionFailure = config.onSubagentResolutionFailure;
+    this.onSubagentExecutionFailure = config.onSubagentExecutionFailure;
     this.preemption = config.preemption;
     this.maxStopContinuations = resolveMaxStopContinuations(
       config.maxStopContinuations
@@ -869,6 +871,7 @@ export class Run<_T extends t.BaseGraphState> {
         subagentTasks: this.subagentTasks,
         subagentContext: this.subagentContext,
         onSubagentResolutionFailure: this.onSubagentResolutionFailure,
+        onSubagentExecutionFailure: this.onSubagentExecutionFailure,
         preemption: this.preemption,
         streamLimits: this.streamLimits,
         providerTextProtection: this.providerTextProtection,
@@ -919,6 +922,7 @@ export class Run<_T extends t.BaseGraphState> {
         subagentTasks: this.subagentTasks,
         subagentContext: this.subagentContext,
         onSubagentResolutionFailure: this.onSubagentResolutionFailure,
+        onSubagentExecutionFailure: this.onSubagentExecutionFailure,
         preemption: this.preemption,
         streamLimits: this.streamLimits,
         providerTextProtection: this.providerTextProtection,

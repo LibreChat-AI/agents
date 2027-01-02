@@ -3,7 +3,11 @@ import { tool } from '@langchain/core/tools';
 import { MemorySaver } from '@langchain/langgraph';
 import { ChatGenerationChunk } from '@langchain/core/outputs';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
-import { AIMessage, AIMessageChunk, HumanMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  AIMessageChunk,
+  HumanMessage,
+} from '@langchain/core/messages';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { RuntimeProviderName } from '@/types';
@@ -330,7 +334,7 @@ describe('an agent that supplies its own model', () => {
 
   it.each([
     [true, 'from the fallback'],
-    [false, 'unavailable'],
+    [false, 'The subagent could not complete the request.'],
   ])(
     'falls back only to configured models: %s',
     async (configured, expected) => {
