@@ -2,6 +2,7 @@ import vm from 'node:vm';
 import fetch from 'node-fetch';
 import type * as t from '@/types';
 import { createToolSearch, performLocalSearch } from '../ToolSearch';
+import { tokenize } from '../toolSearchFit';
 
 jest.mock('node-fetch', () => ({
   __esModule: true,
@@ -129,6 +130,7 @@ describe('performLocalSearch: a match has to be good on its own', () => {
     ['merge_pull_request', 'merge_pull_request_mcp_github'],
     ['mergePullRequest', 'merge_pull_request_mcp_github'],
     ['get_te', 'get_team_mcp_linear'],
+    ['请使用 get_te 工具', 'get_team_mcp_linear'],
   ])('loads a tool the query names, whatever the limit: %s', (query, name) => {
     expect(loaded(search(query, NAMES, 1))[0]).toBe(name);
   });
@@ -181,6 +183,94 @@ describe('performLocalSearch: a match has to be good on its own', () => {
     expect(loaded(search('commits of the release branch', NAMES, 1))).toEqual(
       []
     );
+  });
+});
+
+/** Each description says what the tool's name says. */
+const WORLD: ReadonlyArray<readonly [string, string]> = [
+  ['add_calendar_event', 'Add an event to the calendar'],
+  ['weather_forecast', '查询指定城市的天气预报'],
+  ['search_flights', '都市間のフライトを検索する'],
+  ['track_parcel', '택배 배송 상태를 조회합니다'],
+  ['book_table', 'จองโต๊ะที่ร้านอาหาร'],
+  ['send_message', 'إرسال رسالة إلى جهة اتصال'],
+  ['create_invoice', 'ग्राहक के लिए चालान बनाएं'],
+  ['translate_text', 'Перевести текст на другой язык'],
+  ['find_recipe', 'Trouver une recette à base de légumes'],
+];
+
+describe('performLocalSearch in other languages than English', () => {
+  it.each([
+    ['天气预报', 'weather_forecast'],
+    ['フライト検索', 'search_flights'],
+    ['배송 조회', 'track_parcel'],
+    ['ร้านอาหาร', 'book_table'],
+    ['رسالة', 'send_message'],
+    ['चालान', 'create_invoice'],
+    ['перевести текст', 'translate_text'],
+    ['légumes', 'find_recipe'],
+  ])('loads only the tool described with these words: %s', (query, name) => {
+    expect(loaded(search(query, WORLD))).toEqual([name]);
+  });
+
+  it('loads nothing when no tool is described in the language', () => {
+    const result = search('创建问题');
+
+    expect(result.fit).toBe('none');
+    expect(loaded(result)).toEqual([]);
+  });
+
+  it.each([
+    ['帮我在 github 上创建一个新的 issue', 'github issue'],
+    ['أنشئ issue جديد في github', 'issue github'],
+    ['افتح الـissue', 'issue'],
+    ['打开 issue 42', 'issue 42'],
+  ])(
+    'searches tools described in English for the Latin words alone: %s',
+    (query, latin) => {
+      const result = search(latin);
+
+      expect(loaded(result)).toContain('create_issue_mcp_github');
+      expect(search(query)).toEqual({ ...result, pattern_used: query });
+    }
+  );
+
+  it('counts a number with the Latin words, as in an English query', () => {
+    expect(search('issue 42').fit).toBe('weak');
+    expect(search('打开 issue 42').fit).toBe('weak');
+  });
+
+  it('ranks descriptions without a single Latin word', () => {
+    const tools = createTools(WORLD.slice(1, 4));
+
+    expect(
+      loaded(performLocalSearch(tools, '天气预报', ['description'], 5))
+    ).toEqual(['weather_forecast']);
+  });
+});
+
+describe('tokenize', () => {
+  it.each([
+    [
+      'getUserById HTTPServer-v2',
+      ['get', 'user', 'by', 'id', 'http', 'server', 'v2'],
+    ],
+    ['Prévisions météo, caféMenu', ['prévisions', 'météo', 'café', 'menu']],
+    ['me\u0301te\u0301o', ['météo']],
+    ['ọ̀rọ̀', ['ọ̀rọ̀']],
+    ['हिन्दी में', ['हिन्दी', 'में']],
+    ['بالـSlack و3 رسائل', ['بالـ', 'slack', 'و', '3', 'رسائل']],
+    ['查询GitHub仓库', ['查询', 'git', 'hub', '仓库']],
+    ['サーバー、検索。', ['サーバー', '検索']],
+    ['すべてのファイル', ['すべて', 'の', 'ファイル']],
+    ['일정을 꼭 추가', ['일정', '정을', '꼭', '추가']],
+    ['คำแปล', ['คำ', 'แปล']],
+    ['ສົ່ງຂໍ້ຄວາມ', ['ສົ່ງ', 'ຂໍ້ຄວາມ']],
+    ['សារថ្មី', ['សារ', 'ថ្មី']],
+    ['စာအုပ်ဆိုင်', ['စာအုပ်', 'ဆိုင်']],
+    ['❤️ ☀️ *', []],
+  ])('splits %s', (text, words) => {
+    expect(tokenize(text)).toEqual(words);
   });
 });
 

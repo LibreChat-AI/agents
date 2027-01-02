@@ -2,13 +2,13 @@ import type * as t from '@/types';
 import { Constants } from '@/common';
 
 /**
- * Splits one alphanumeric identifier segment on case boundaries without
+ * Splits one segment of letters and digits on case boundaries without
  * emitting artificial one-character acronym fragments.
  */
 function splitCaseSegment(segment: string): string[] {
   const splitTokens = segment
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([\p{Ll}\p{Nd}])(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, '$1 $2')
     .toLowerCase()
     .split(/\s+/)
     .filter(Boolean);
@@ -32,17 +32,45 @@ function splitCaseSegment(segment: string): string[] {
   return mergedTokens.length > 0 ? mergedTokens : [prefix];
 }
 
+/** Latin letters and digits, or the letters of another script, with the marks on them. */
+const WORD =
+  /[\p{sc=Latin}\p{Nd}][\p{sc=Latin}\p{Nd}\p{M}]*|(?:(?!\p{sc=Latin})\p{L}\p{M}*)+/gu;
+
 /**
- * Tokenizes a string into lowercase words for BM25.
- * Splits camelCase, underscores, and non-alphanumeric characters for consistent matching.
+ * Letters of Korean and of the scripts that put no spaces between words. They are in a group, so
+ * that `split` returns them too: every second part is such a run.
+ */
+const UNSPACED_RUN =
+  /((?:[\p{sc=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}\p{sc=Hangul}](?<=\p{L})\p{M}*)+)/u;
+
+/** Finds words with a dictionary, which is the same one for every locale. */
+const WORD_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'word' });
+
+/** Korean ties particles to its words, so a run with Hangul becomes pairs of syllables. */
+function splitUnspacedRun(run: string): string[] {
+  if (!/\p{sc=Hangul}/u.test(run)) {
+    return Array.from(WORD_SEGMENTER.segment(run), ({ segment }) => segment);
+  }
+  const syllables = Array.from(run);
+  if (syllables.length < 2) return syllables;
+  return syllables.slice(1).map((syllable, i) => `${syllables[i]}${syllable}`);
+}
+
+/**
+ * Tokenizes a string into lowercase words of any script for BM25.
+ * Splits camelCase, underscores, and everything that is no letter or digit for consistent matching.
  * @param text - The text to tokenize
  * @returns Array of lowercase tokens
  */
 export function tokenize(text: string): string[] {
   return text
-    .split(/[^a-zA-Z0-9]+/)
-    .filter(Boolean)
-    .flatMap(splitCaseSegment);
+    .normalize('NFC')
+    .split(UNSPACED_RUN)
+    .flatMap((part, i) =>
+      i % 2 === 1
+        ? splitUnspacedRun(part)
+        : (part.match(WORD) ?? []).flatMap(splitCaseSegment)
+    );
 }
 
 /** Words that say nothing about which tool is meant. */
@@ -135,6 +163,8 @@ function matches(query: QueryWord, words: ReadonlySet<string>): boolean {
 /**
  * How much of the query each tool covers by itself, from 0 to 1. A ranking cannot tell: its best
  * hit is the best one even when no tool does what the query asks for.
+ * Latin words and numbers also count without the rest of the query, and the better share holds: a
+ * tool described in English cannot cover the words of another script.
  *
  * @param tools - The tools that were searched
  * @param query - The search query
@@ -167,7 +197,9 @@ export function getQueryCoverage(
   });
 
   const covered = new Array<number>(tools.length).fill(0);
+  const coveredInLatin = new Array<number>(tools.length).fill(0);
   let total = 0;
+  let totalInLatin = 0;
   for (const queryWord of readQueryWords(query)) {
     let count = 0;
     let namesServer = false;
@@ -191,12 +223,20 @@ export function getQueryCoverage(
     } else if (namesServer) {
       weight *= WORD_WEIGHT.server;
     }
+    const isLatin = /[\p{sc=Latin}\p{Nd}]/u.test(queryWord.word);
     total += weight;
+    totalInLatin += isLatin ? weight : 0;
     shares.forEach((share, i) => {
       covered[i] += share * weight;
+      coveredInLatin[i] += isLatin ? share * weight : 0;
     });
   }
-  return covered.map((weight) => (total > 0 ? weight / total : 0));
+  return covered.map((weight, i) =>
+    Math.max(
+      total > 0 ? weight / total : 0,
+      totalInLatin > 0 ? coveredInLatin[i] / totalInLatin : 0
+    )
+  );
 }
 
 export interface ToolCandidate {

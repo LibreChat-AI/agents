@@ -491,6 +491,10 @@ function simplifyParametersForSearch(
   return { type: parameters.type };
 }
 
+/** okapibm25 measures a document by its `\w+` words, so a word without any gets an underscore. */
+const toCountable = (word: string): string =>
+  /\w/.test(word) ? word : `${word}_`;
+
 /**
  * Creates a searchable document string from tool metadata.
  * @param tool - The tool metadata
@@ -514,7 +518,7 @@ function createToolDocument(tool: t.ToolMetadata, fields: string[]): string {
     parts.push(paramNames);
   }
 
-  return tokenize(parts.join(' ')).join(' ');
+  return tokenize(parts.join(' ')).map(toCountable).join(' ');
 }
 
 /**
@@ -566,11 +570,15 @@ function findMatchedField(
   return { field: 'unknown', snippet: fallbackSnippet };
 }
 
+/** A name, or a query that may hold one, reduced to its ASCII letters and digits. */
+const toIdentifier = (text: string): string =>
+  tokenize(text.replace(/\P{ASCII}+/gu, ' ')).join('');
+
 /** How exactly the query names the tool: 4 in full, 3 and 2 but for the server or the spelling,
  * 1 by the start of its name, 0 not at all. */
 function getIdentifierPriority(toolName: string, query: string): number {
   const queryLower = query.toLowerCase().trim();
-  const queryIdentifier = tokenize(query).join('');
+  const queryIdentifier = toIdentifier(query);
   if (queryIdentifier === '') {
     return 0;
   }
@@ -582,10 +590,10 @@ function getIdentifierPriority(toolName: string, query: string): number {
   if (baseName === queryLower) {
     return 3;
   }
-  const baseIdentifier = tokenize(baseName).join('');
+  const baseIdentifier = toIdentifier(baseName);
   if (
     baseIdentifier === queryIdentifier ||
-    tokenize(fullName).join('') === queryIdentifier
+    toIdentifier(fullName) === queryIdentifier
   ) {
     return 2;
   }
